@@ -1,105 +1,513 @@
 -- 3D Gravity Assist Simulator — Cassini, Saturn, and Titan in Three.js.
--- Titan runs the 3D Velocity Verlet orbital integrator and path predictor;
--- editable `bindings.js` owns Three.js meshes, orbit camera, and controls.
+-- Multi-module Titan architecture: `orbit` (3D Velocity Verlet physics & presets),
+-- `textures` (procedural RGBA textures & buffers), `scene` (Three.js scene, plume,
+-- mirrored 2W trail, orbit camera), `hud` (DOM, CSS, thruster indicator, Help modal),
+-- and `main` (fixed-timestep accumulator, focus-safe inputs, LIFO teardown).
 
 local async = import "async"
 local browser = import "browser"
 local math = import "math"
-local string = import "string"
+local strings = import "string"
 local orbit = import "orbit"
+local scene_mod = import "scene"
+local hud_mod = import "hud"
 
 local type Value = browser.BrowserValue
-local const TIME_SCALE: float = 1.4
+local type Handle = browser.BrowserHandle
 
-local record Scene
-  scene_init: browser.BrowserHandle
-  scene_pose: browser.BrowserHandle
-  trail_point: browser.BrowserHandle
-  scene_draw: browser.BrowserHandle
-  set_text: browser.BrowserHandle
-  control: browser.BrowserHandle
-  on_frame: browser.BrowserHandle
-  configure: browser.BrowserHandle
-  set_prediction: browser.BrowserHandle
-  read_param: browser.BrowserHandle
-  set_telemetry: browser.BrowserHandle
-  cue: browser.BrowserHandle
+local const IGNORE_KEY_SELECTOR: string = "input,button,select,textarea,[contenteditable]"
+local const PREVENT_KEY_CODES: string =
+  "Space,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,KeyB,KeyX,KeyQ,KeyE,KeyR,Enter,Digit1,Digit2,Digit3"
+
+local const SPEED_MULTS: const {float} = { 1.0, 2.0, 4.0, 0.5 }
+local const SPEED_LABELS: const {string} = { "1x", "2x", "4x", "0.5x" }
+local const MAX_STEPS_PER_FRAME: integer = 16
+local const TAP_PULSE_SECS: float = 0.22
+local const CAM_HINT_SECS: float = 1.25
+
+local function ignore_listener_error(...: Value): Value
+  browser.failure_text(...[1], ...[2])
+  return Value.is_nil()
 end
 
-local function Scene.open(): Scene
-  return Scene {
-    scene_init = browser.binding("scene_init"),
-    scene_pose = browser.binding("scene_pose"),
-    trail_point = browser.binding("trail_point"),
-    scene_draw = browser.binding("scene_draw"),
-    set_text = browser.binding("set_text"),
-    control = browser.binding("control"),
-    on_frame = browser.binding("on_frame"),
-    configure = browser.binding("configure_mission"),
-    set_prediction = browser.binding("set_prediction"),
-    read_param = browser.binding("read_param"),
-    set_telemetry = browser.binding("set_telemetry"),
-    cue = browser.binding("trigger_cue"),
-  }
+local function val_str(v: Value): string
+  case v when is_string(s) then return s else return "" end
 end
 
-local function Scene:close()
-  self.scene_init:close()
-  self.scene_pose:close()
-  self.trail_point:close()
-  self.scene_draw:close()
-  self.set_text:close()
-  self.control:close()
-  self.on_frame:close()
-  self.configure:close()
-  self.set_prediction:close()
-  self.read_param:close()
-  self.set_telemetry:close()
-  self.cue:close()
+local function val_bool(v: Value): boolean
+  case v when is_boolean(b) then return b else return false end
 end
 
-local function Scene:is_down(name: string): boolean
-  case self.control:call(Value.is_string(name))
-  when is_boolean(pressed) then return pressed
+local function val_float(v: Value): float
+  case v when is_float(f) then return f else return 0.0 end
+end
+
+local function val_int(v: Value): integer
+  case v when is_integer(n) then return n else return 0 end
+end
+
+local function close_handles(list: {Handle})
+  for i = #list, 1, -1 do list[i]:close() end
+end
+
+local function bind_tmp(list: {Handle}, name: string): Handle
+  local const h = browser.binding(name)
+  list[#list + 1] = h
+  return h
+end
+
+local function phase_info(phase: orbit.MissionPhase, dv: float): (string, string)
+  case phase
+  when planning() then
+    return "PLAN", "Adjust sliders or press Launch · ? Help"
+  when flying(_, assisted, ring_crossed) then
+    if assisted and ring_crossed then
+      return "ASSIST+RING", strings.format("Ring dive + gravity assist (Δv %+.2f)", dv)
+    elseif assisted then
+      return "ASSIST", strings.format("Titan gravity assist active (Δv %+.2f)", dv)
+    elseif ring_crossed then
+      return "RING DIVE", "Crossed Saturn ring plane"
+    end
+    return "CRUISE", "Space/B burn · Shift/X retro · Arrows orbit · ? Help"
+  when intercept(gain, _, score) then
+    return "INTERCEPT", strings.format("Gate threaded! Δv %+.2f · Score %d", gain, score)
+  when captured(body) then
+    return "CAPTURED", strings.format("Captured by %s · burn or adjust Speed in Plan", body)
+  when escaped(gain) then
+    return "ESCAPED", strings.format("Hyperbolic escape · Δv %+.2f · press Plan", gain)
   end
-  return false
 end
 
-local function Scene:param(name: string, fallback: float): float
-  case self.read_param:call(Value.is_string(name))
-  when is_float(v) then return v
+local record App
+  closed: boolean
+  const scene: scene_mod.Scene
+  const hud: hud_mod.Hud
+  const reqs: {browser.BrowserRequest}
+  const b_on_raf: Handle
+
+  preset_id: integer
+  best: integer
+  plan: orbit.MissionPlan
+  craft: orbit.Craft
+  const ctrl: orbit.Controls
+
+  playing: boolean
+  show_guide: boolean
+  speed_idx: integer
+  sim_accum: float
+  last_raf_ms: float
+  dirty: boolean
+
+  key_prograde: boolean
+  key_retro: boolean
+  key_up: boolean
+  key_down: boolean
+  btn_prograde: boolean
+  btn_retro: boolean
+  burn_pointer_used: boolean
+  retro_pointer_used: boolean
+  pulse_prograde: float
+  pulse_retro: float
+
+  cam_left: boolean
+  cam_right: boolean
+  cam_up: boolean
+  cam_down: boolean
+  cam_hint_timer: float
+end
+
+local function App:is_flying(): boolean
+  case self.craft.phase
+  when flying(_, _, _) then return true
+  else return false
   end
-  return fallback
 end
 
-local function Scene:read_controls(plan: orbit.MissionPlan): orbit.Controls
-  local preset = 0
-  if self:is_down("preset1") then preset = 1
-  elseif self:is_down("preset2") then preset = 2
-  elseif self:is_down("preset3") then preset = 3 end
-  return orbit.Controls {
-    prograde = self:is_down("burn"), retrograde = self:is_down("retro"),
-    normal_up = self:is_down("up"), normal_down = self:is_down("down"),
-    launch = self:is_down("launch"), reset = self:is_down("restart"),
-    preset = preset, sliders_dirty = self:is_down("adjust"),
-    angle_deg = self:param("angle", plan.angle_deg),
-    speed = self:param("speed", plan.speed),
-    pitch_deg = self:param("pitch", plan.pitch_deg),
-    titan_phase_deg = self:param("phase", plan.titan_phase_deg),
+local function App:sync_controls()
+  self.ctrl.prograde = self.key_prograde or self.btn_prograde or self.pulse_prograde > 0.0
+  self.ctrl.retrograde = self.key_retro or self.btn_retro or self.pulse_retro > 0.0
+  self.ctrl.normal_up = self.key_up
+  self.ctrl.normal_down = self.key_down
+end
+
+local function App:active_burn_mode(): integer
+  if not self:is_flying() or self.craft.fuel <= 0.0 then return 0 end
+  if self.ctrl.prograde then return 1 end
+  if self.ctrl.retrograde then return -1 end
+  if self.ctrl.normal_up then return 2 end
+  if self.ctrl.normal_down then return -2 end
+  return 0
+end
+
+local function App:refresh_thruster()
+  self:sync_controls()
+  local const want = self.ctrl.prograde or self.ctrl.retrograde or self.ctrl.normal_up or self.ctrl.normal_down
+  if self:is_flying() and want then
+    if self.craft.fuel <= 0.0 then self.hud:set_thruster("empty", "FUEL EMPTY")
+    elseif self.ctrl.prograde then self.hud:set_thruster("prograde", "▲ PROGRADE +Δv")
+    elseif self.ctrl.retrograde then self.hud:set_thruster("retro", "▼ RETRO BRAKE -Δv")
+    elseif self.ctrl.normal_up then self.hud:set_thruster("normal", "⇅ NORMAL +Y")
+    else self.hud:set_thruster("normal", "⇅ NORMAL -Y") end
+  else
+    self.hud:set_thruster("idle", "THRUST: IDLE")
+  end
+  self.scene:sync_plume(self.craft.pos, self.craft.vel, self:active_burn_mode())
+end
+
+local function App:sync_guide()
+  if self.show_guide then
+    local bytes, count = orbit.predict_path(self.plan, 130)
+    self.scene:set_guide(bytes, count)
+  else
+    self.scene:hide_guide()
+  end
+end
+
+local function App:render_now(animate_spins: boolean)
+  self:refresh_thruster()
+  local tag, phase_note = phase_info(self.craft.phase, self.craft.dv_gain)
+  local const cam_active = self.cam_left or self.cam_right or self.cam_up or self.cam_down
+    or self.cam_hint_timer > 0.0 or self.scene:is_dragging()
+  local const note = cam_active and "CAMERA ORBIT (Space/Shift = Burn/Retro)" or phase_note
+  local const hud_text = strings.format("%s | v %.2f | Δv %+.2f | Titan %.1f | Fuel %.0f%%",
+    tag, self.craft.vel:length(), self.craft.dv_gain, self.craft.titan_dist, self.craft.fuel)
+  self.hud:set_telemetry(hud_text, self.best, note)
+  self.scene:render(self.craft, self.plan, self:active_burn_mode(), animate_spins)
+  self.dirty = false
+end
+
+local function App:clear_all_holds()
+  self.key_prograde = false; self.key_retro = false; self.key_up = false; self.key_down = false
+  self.btn_prograde = false; self.btn_retro = false
+  self.pulse_prograde = 0.0; self.pulse_retro = 0.0
+  self.cam_left = false; self.cam_right = false; self.cam_up = false; self.cam_down = false
+  self.scene:end_drag()
+  self.hud:set_canvas_cursor("grab")
+  self:refresh_thruster()
+end
+
+local function App:select_preset(index: integer)
+  self.preset_id = index
+  self.plan = orbit.make_preset(index)
+  self.craft = orbit.Craft.from_plan(self.plan, true)
+  self.sim_accum = 0.0; self.playing = true
+  self.hud:dismiss_play_button(); self.hud:set_active_preset(index); self.hud:sync_sliders(self.plan)
+  self.scene:configure_gate(self.plan.gate, orbit.GATE_RADIUS)
+  self.scene:reset_trail(); self.scene:append_trail(self.craft.pos, self.craft.dv_gain)
+  self:sync_guide(); self:render_now(false)
+end
+
+local function App:enter_plan()
+  self.craft = orbit.Craft.from_plan(self.plan, false)
+  self.sim_accum = 0.0; self.playing = true
+  self.hud:dismiss_play_button(); self.scene:reset_trail()
+  self:sync_guide(); self:render_now(false)
+end
+
+local function App:launch_mission()
+  self.craft = orbit.Craft.from_plan(self.plan, true)
+  self.sim_accum = 0.0; self.playing = true
+  self.hud:dismiss_play_button()
+  self.scene:reset_trail(); self.scene:append_trail(self.craft.pos, self.craft.dv_gain)
+  self:render_now(false)
+end
+
+local function App:on_slider_change(index: integer, raw_text: string)
+  local const parsed? = math.tonumber(raw_text)
+  if parsed == nil then return end
+  if index == 1 then self.plan.angle_deg = parsed
+  elseif index == 2 then self.plan.speed = parsed
+  elseif index == 3 then self.plan.pitch_deg = parsed
+  else self.plan.titan_phase_deg = parsed end
+  self.hud:update_slider_label(index, parsed)
+  self:enter_plan()
+end
+
+local function App:on_key(ev_type: string, code: string, key: string,
+                          repeat_key: boolean, tag: string, ignored: boolean)
+  if ev_type == "keyup" then
+    if code == "Space" or code == "KeyB" then self.key_prograde = false
+    elseif code == "ShiftLeft" or code == "ShiftRight" or code == "KeyX" then self.key_retro = false
+    elseif code == "KeyQ" then self.key_up = false
+    elseif code == "KeyE" then self.key_down = false
+    elseif code == "ArrowLeft" then self.cam_left = false
+    elseif code == "ArrowRight" then self.cam_right = false
+    elseif code == "ArrowUp" then self.cam_up = false
+    elseif code == "ArrowDown" then self.cam_down = false end
+    self:refresh_thruster(); self.dirty = true
+    if not self.playing then self:render_now(false) end
+    return
+  end
+
+  if ev_type ~= "keydown" then return end
+  if key == "?" then
+    if (not ignored or tag == "BUTTON") and not repeat_key then
+      self.hud:set_help_open(not self.hud:is_help_open())
+    end
+    return
+  end
+  if ignored then return end
+  if code == "Space" or code == "KeyB" then
+    self.key_prograde = true; self.playing = true; self.hud:dismiss_play_button()
+    self:refresh_thruster(); self.dirty = true
+  elseif code == "ShiftLeft" or code == "ShiftRight" or code == "KeyX" then
+    self.key_retro = true; self.playing = true; self.hud:dismiss_play_button()
+    self:refresh_thruster(); self.dirty = true
+  elseif code == "KeyQ" then
+    self.key_up = true; self.playing = true; self.hud:dismiss_play_button()
+    self:refresh_thruster(); self.dirty = true
+  elseif code == "KeyE" then
+    self.key_down = true; self.playing = true; self.hud:dismiss_play_button()
+    self:refresh_thruster(); self.dirty = true
+  elseif code == "ArrowLeft" then
+    self.cam_left = true; self.cam_hint_timer = CAM_HINT_SECS
+    self.scene:orbit_by(-0.06, 0.0); self:render_now(false)
+  elseif code == "ArrowRight" then
+    self.cam_right = true; self.cam_hint_timer = CAM_HINT_SECS
+    self.scene:orbit_by(0.06, 0.0); self:render_now(false)
+  elseif code == "ArrowUp" then
+    self.cam_up = true; self.cam_hint_timer = CAM_HINT_SECS
+    self.scene:orbit_by(0.0, 0.05); self:render_now(false)
+  elseif code == "ArrowDown" then
+    self.cam_down = true; self.cam_hint_timer = CAM_HINT_SECS
+    self.scene:orbit_by(0.0, -0.05); self:render_now(false)
+  elseif not repeat_key then
+    if code == "Enter" then self:launch_mission()
+    elseif code == "KeyR" then self:enter_plan()
+    elseif code == "Digit1" then self:select_preset(1)
+    elseif code == "Digit2" then self:select_preset(2)
+    elseif code == "Digit3" then self:select_preset(3) end
+  end
+end
+
+local function App:on_raf_frame(now_ms: float)
+  local raw_dt = 0.0
+  if self.last_raf_ms >= 0.0 then
+    raw_dt = math.min(math.max((now_ms - self.last_raf_ms) / 1000.0, 0.0), 0.05)
+  end
+  self.last_raf_ms = now_ms
+
+  if self.pulse_prograde > 0.0 then self.pulse_prograde = math.max(0.0, self.pulse_prograde - raw_dt); self.dirty = true end
+  if self.pulse_retro > 0.0 then self.pulse_retro = math.max(0.0, self.pulse_retro - raw_dt); self.dirty = true end
+  if self.cam_hint_timer > 0.0 then
+    self.cam_hint_timer = math.max(0.0, self.cam_hint_timer - raw_dt)
+    if self.cam_hint_timer <= 0.0 then self.dirty = true end
+  end
+
+  if raw_dt > 0.0 then
+    local dyaw = 0.0; local dpitch = 0.0
+    if self.cam_left then dyaw = dyaw - 1.5 * raw_dt end
+    if self.cam_right then dyaw = dyaw + 1.5 * raw_dt end
+    if self.cam_up then dpitch = dpitch + 1.1 * raw_dt end
+    if self.cam_down then dpitch = dpitch - 1.1 * raw_dt end
+    if dyaw ~= 0.0 or dpitch ~= 0.0 then
+      self.scene:orbit_by(dyaw, dpitch); self.cam_hint_timer = CAM_HINT_SECS; self.dirty = true
+    end
+  end
+
+  if not self.playing then
+    if self.dirty then self:render_now(false) end
+    return
+  end
+
+  self:sync_controls()
+  if self:is_flying() and raw_dt > 0.0 then
+    self.sim_accum = self.sim_accum + raw_dt * orbit.BASE_TIME_SCALE * SPEED_MULTS[self.speed_idx]
+    local steps = 0
+    while self.sim_accum >= orbit.FIXED_TICK_DT and steps < MAX_STEPS_PER_FRAME do
+      self.sim_accum = self.sim_accum - orbit.FIXED_TICK_DT
+      steps = steps + 1
+      local const cue? = self.craft:step(orbit.FIXED_TICK_DT, self.plan, self.ctrl)
+      local should_append = false
+      case self.craft.phase
+      when flying(_, _, _) then should_append = true
+      when intercept(_, _, score) then
+        should_append = true
+        if score > self.best then self.best = score end
+      else
+        self.sim_accum = 0.0
+      end
+      if should_append then self.scene:append_trail(self.craft.pos, self.craft.dv_gain) end
+      if cue == "assist" then self.scene:trigger_assist_pulse()
+      elseif cue == "intercept" then self.scene:trigger_intercept_pulse(); break
+      elseif cue == "capture" or cue == "escape" then break end
+    end
+  end
+  self:render_now(true)
+end
+
+local function App:close()
+  if self.closed then return end
+  self.closed = true
+  for i = #self.reqs, 1, -1 do
+    self.reqs[i]:cancel(); self.reqs[i]:close()
+  end
+  self.b_on_raf:close()
+end
+
+local function App:bind_hold_button(b_ptr: Handle, b_clk: Handle, btn: Handle, is_prograde: boolean)
+  self.reqs[#self.reqs + 1] = b_ptr:listen(function (...: Value): Value
+    local const kind = val_str(...[1])
+    if kind == "pointerdown" then
+      if is_prograde then self.burn_pointer_used = true; self.btn_prograde = true
+      else self.retro_pointer_used = true; self.btn_retro = true end
+      self.playing = true; self.hud:dismiss_play_button(); self.hud:focus_canvas()
+    else
+      if is_prograde then self.btn_prograde = false else self.btn_retro = false end
+    end
+    self:refresh_thruster(); self.dirty = true
+    return Value.is_nil()
+  end, ignore_listener_error, Value.is_handle(btn), Value.is_boolean(false), Value.is_boolean(true))
+
+  self.reqs[#self.reqs + 1] = b_clk:listen(function (...: Value): Value
+    local const detail = val_int(...[1])
+    if is_prograde then
+      if detail ~= 0 and self.burn_pointer_used then self.burn_pointer_used = false; return Value.is_nil() end
+      self.burn_pointer_used = false; self.pulse_prograde = TAP_PULSE_SECS
+    else
+      if detail ~= 0 and self.retro_pointer_used then self.retro_pointer_used = false; return Value.is_nil() end
+      self.retro_pointer_used = false; self.pulse_retro = TAP_PULSE_SECS
+    end
+    self.playing = true; self.hud:dismiss_play_button()
+    self:refresh_thruster(); self.dirty = true
+    return Value.is_nil()
+  end, ignore_listener_error, Value.is_handle(btn))
+end
+
+local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
+  local const tmp: {Handle} = {}
+  local const b_on_raf = browser.binding("on_raf")
+  local const plan = orbit.make_preset(1)
+  local const craft = orbit.Craft.from_plan(plan, true)
+  local const self = App {
+    closed = false, scene = scene, hud = hud, reqs = {}, b_on_raf = b_on_raf,
+    preset_id = 1, best = 0, plan = plan, craft = craft,
+    ctrl = orbit.Controls(false, false, false, false),
+    playing = not hud.reduced_motion, show_guide = false, speed_idx = 1,
+    sim_accum = 0.0, last_raf_ms = -1.0, dirty = true,
+    key_prograde = false, key_retro = false, key_up = false, key_down = false,
+    btn_prograde = false, btn_retro = false,
+    burn_pointer_used = false, retro_pointer_used = false,
+    pulse_prograde = 0.0, pulse_retro = 0.0,
+    cam_left = false, cam_right = false, cam_up = false, cam_down = false, cam_hint_timer = 0.0,
   }
+  local ok = false
+  defer do
+    close_handles(tmp)
+    if not ok then self:close() end
+  end
+
+  local const b_resize = bind_tmp(tmp, "on_resize")
+  local const b_key = bind_tmp(tmp, "on_window_key")
+  local const b_ptr = bind_tmp(tmp, "on_pointer")
+  local const b_clk = bind_tmp(tmp, "on_click")
+  local const b_wheel = bind_tmp(tmp, "on_wheel")
+  local const b_input = bind_tmp(tmp, "on_input")
+  local const b_blur = bind_tmp(tmp, "on_focus_loss")
+
+  local const reg = function (req: browser.BrowserRequest) self.reqs[#self.reqs + 1] = req end
+  local const on_click = function (btn: Handle, fn: function ())
+    reg(b_clk:listen(function (...: Value): Value fn(); return Value.is_nil() end,
+      ignore_listener_error, Value.is_handle(btn)))
+  end
+
+  reg(b_key:listen(function (...: Value): Value
+    self:on_key(val_str(...[1]), val_str(...[2]), val_str(...[3]),
+      val_bool(...[4]), val_str(...[6]), val_bool(...[7]))
+    return Value.is_nil()
+  end, ignore_listener_error, Value.is_string(PREVENT_KEY_CODES), Value.is_string(IGNORE_KEY_SELECTOR)))
+
+  reg(b_blur:listen(function (...: Value): Value
+    self.sim_accum = 0.0; self.last_raf_ms = -1.0; self:clear_all_holds()
+    return Value.is_nil()
+  end, ignore_listener_error))
+
+  reg(b_resize:listen(function (...: Value): Value
+    self.scene:on_resize(val_float(...[1]), val_float(...[2])); self.dirty = true
+    return Value.is_nil()
+  end, ignore_listener_error, Value.is_handle(hud.canvas)))
+
+  reg(b_ptr:listen(function (...: Value): Value
+    local const kind = val_str(...[1])
+    local const cx = val_float(...[3]); local const cy = val_float(...[4])
+    if kind == "pointerdown" then
+      self.hud:focus_canvas(); self.scene:begin_drag(cx, cy)
+      self.hud:set_canvas_cursor("grabbing"); self.cam_hint_timer = CAM_HINT_SECS; self:render_now(false)
+    elseif kind == "pointermove" then
+      if self.scene:move_drag(cx, cy) then
+        self.cam_hint_timer = CAM_HINT_SECS; self.dirty = true
+        if not self.playing then self:render_now(false) end
+      end
+    elseif self.scene:is_dragging() then
+      self.scene:end_drag(); self.hud:set_canvas_cursor("grab"); self.dirty = true
+    end
+    return Value.is_nil()
+  end, ignore_listener_error, Value.is_handle(hud.canvas), Value.is_boolean(true), Value.is_boolean(true)))
+
+  reg(b_wheel:listen(function (...: Value): Value
+    self.scene:zoom_by(val_float(...[1])); self.dirty = true
+    if not self.playing then self:render_now(false) end
+    return Value.is_nil()
+  end, ignore_listener_error, Value.is_handle(hud.canvas), Value.is_boolean(true)))
+
+  on_click(hud.btn_preset1, function () self:select_preset(1) end)
+  on_click(hud.btn_preset2, function () self:select_preset(2) end)
+  on_click(hud.btn_preset3, function () self:select_preset(3) end)
+  on_click(hud.btn_launch, function () self:launch_mission() end)
+  on_click(hud.btn_restart, function () self:enter_plan() end)
+  on_click(hud.btn_speed, function ()
+    self.speed_idx = (self.speed_idx % #SPEED_MULTS) + 1
+    self.hud:set_speed_label(SPEED_LABELS[self.speed_idx])
+  end)
+  on_click(hud.btn_guide, function ()
+    self.show_guide = not self.show_guide
+    self.hud:set_guide_enabled(self.show_guide); self:sync_guide(); self:render_now(false)
+  end)
+  on_click(hud.btn_follow, function ()
+    local const next_state = not self.scene:is_following()
+    self.scene:set_follow(next_state); self.hud:set_follow_enabled(next_state); self:render_now(false)
+  end)
+  on_click(hud.btn_help, function () self.hud:set_help_open(not self.hud:is_help_open()) end)
+  on_click(hud.btn_help_close, function () self.hud:set_help_open(false) end)
+
+  local const play_btn? = hud.btn_play
+  if play_btn then
+    on_click(play_btn, function ()
+      self.sim_accum = 0.0; self.last_raf_ms = -1.0
+      self.playing = true; self.hud:dismiss_play_button()
+    end)
+  end
+
+  self:bind_hold_button(b_ptr, b_clk, hud.btn_burn, true)
+  self:bind_hold_button(b_ptr, b_clk, hud.btn_retro, false)
+
+  local const sliders: {Handle} = { hud.slider_angle, hud.slider_speed, hud.slider_pitch, hud.slider_phase }
+  for i = 1, #sliders do
+    local const idx = i
+    reg(b_input:listen(function (...: Value): Value
+      self:on_slider_change(idx, val_str(...[1])); return Value.is_nil()
+    end, ignore_listener_error, Value.is_handle(sliders[i])))
+  end
+
+  hud:set_active_preset(1); hud:sync_sliders(plan)
+  hud:set_speed_label(SPEED_LABELS[1]); hud:set_guide_enabled(false); hud:set_follow_enabled(false)
+  scene:configure_gate(plan.gate, orbit.GATE_RADIUS); scene:hide_guide()
+  scene:reset_trail(); scene:append_trail(craft.pos, craft.dv_gain)
+  self:render_now(false)
+  ok = true
+  return self
 end
 
-local function open_frames(source: browser.BrowserHandle):
-    async.CoalescingSubscription<|float, string|>
+local function open_frames(source: Handle): async.CoalescingSubscription<|float, string|>
   local req: browser.BrowserRequest? = nil
   return async.CoalescingSubscription<|float, string|>(
-    function (publish, fail, _finish): async.SubscriptionActions<|float|>
-      local actions = async.SubscriptionActions<|float|>(
-        function () local open? = req; if open then open:cancel() end end,
-        function (_drain) local open? = req; if open then req = nil; open:close() end end
+    function (publish, fail, _): async.SubscriptionActions<|float|>
+      local const actions = async.SubscriptionActions<|float|>(
+        function () local const open? = req; if open then open:cancel() end end,
+        function (_) local const open? = req; if open then req = nil; open:close() end end
       )
       req = source:listen(function (...: Value): Value
-        case ...[1] when is_float(dt) then publish(dt) end
+        case ...[1] when is_float(now_ms) then publish(now_ms) else end
         return Value.is_nil()
       end, function (...: Value): Value
         fail(browser.failure_text(...[1], ...[2]) or "animation frame failed")
@@ -110,119 +518,19 @@ local function open_frames(source: browser.BrowserHandle):
   )
 end
 
-local function phase_info(phase: orbit.MissionPhase, dv: float): (integer, string, string)
-  case phase
-  when planning() then
-    return 0, "PLAN", "Adjust sliders or press Launch"
-  when flying(_, assisted, ring_crossed) then
-    if assisted and ring_crossed then
-      return 1, "ASSIST+RING", string.format("Ring dive + gravity assist (Δv %+.2f)", dv)
-    elseif assisted then
-      return 1, "ASSIST", string.format("Titan gravity assist active (Δv %+.2f)", dv)
-    elseif ring_crossed then
-      return 1, "RING DIVE", "Crossed Saturn ring plane"
-    end
-    return 1, "CRUISE", "Space burn · Shift retro · Q/E plane · drag to orbit"
-  when intercept(gain, _, score) then
-    return 2, "INTERCEPT", string.format("Gate threaded! Δv %+.2f · Score %d", gain, score)
-  when captured(body) then
-    return 3, "CAPTURED", string.format("Captured by %s · press Reset", body)
-  when escaped(gain) then
-    return 4, "ESCAPED", string.format("Hyperbolic escape · Δv %+.2f · press Reset", gain)
-  end
-end
-
-local function Scene:sync_mission(plan: orbit.MissionPlan, preset_id: integer)
-  self.configure:call(
-    Value.is_integer(preset_id), Value.is_string(plan.name), Value.is_string(plan.goal_label),
-    Value.is_float(plan.angle_deg), Value.is_float(plan.speed),
-    Value.is_float(plan.pitch_deg), Value.is_float(plan.titan_phase_deg),
-    Value.is_float(plan.gate.x), Value.is_float(plan.gate.y), Value.is_float(plan.gate.z),
-    Value.is_float(orbit.GATE_RADIUS)
-  )
-  self.set_prediction:call(Value.is_string(orbit.predict_path(plan, 130)))
-end
-
-local function Scene:render(craft: orbit.Craft, plan: orbit.MissionPlan, best: integer,
-                            append_trail: boolean)
-  local titan = orbit.titan_position(craft.time, plan.titan_phase_deg)
-  local code, tag, note = phase_info(craft.phase, craft.dv_gain)
-  self.scene_pose:call(
-    Value.is_float(0.0), Value.is_float(0.0), Value.is_float(0.0),
-    Value.is_float(titan.x), Value.is_float(titan.y), Value.is_float(titan.z),
-    Value.is_float(craft.pos.x), Value.is_float(craft.pos.y), Value.is_float(craft.pos.z)
-  )
-  if append_trail then
-    self.trail_point:call(Value.is_float(craft.pos.x), Value.is_float(craft.pos.y),
-      Value.is_float(craft.pos.z))
-  end
-
-  local speed = craft.vel:length()
-  self.set_telemetry:call(Value.is_float(speed), Value.is_float(craft.dv_gain),
-    Value.is_float(craft.titan_dist), Value.is_float(craft.fuel),
-    Value.is_float(craft:specific_energy()), Value.is_integer(craft.burning),
-    Value.is_integer(code), Value.is_integer(best), Value.is_string(note))
-  self.set_text:call(Value.is_string(string.format(
-    "%s | v %.2f | Δv %+.2f | Titan %.1f | Fuel %.0f%%",
-    tag, speed, craft.dv_gain, craft.titan_dist, craft.fuel
-  )))
-  self.scene_draw:call()
-end
-
 function main(_args: {string}): integer
-  local scene = Scene.open()
+  local const scene = scene_mod.Scene.open()
   defer scene:close()
-  scene.scene_init:call()
-
-  local frames = open_frames(scene.on_frame)
+  local const hud = hud_mod.Hud.open()
+  defer hud:close()
+  local const app = App.open(scene, hud)
+  defer app:close()
+  local const frames = open_frames(app.b_on_raf)
   defer frames:close()
-
-  local preset_id = 1
-  local best = 0
-  local plan = orbit.make_preset(preset_id)
-  local craft = orbit.Craft.from_plan(plan, true)
-  scene:sync_mission(plan, preset_id)
-  scene.cue:call(Value.is_string("launch"))
-  scene:render(craft, plan, best, true)
 
   while true do
     case frames:next()
-    when item(raw_dt) then
-      local dt = math.min(math.max(raw_dt, 0.0), 0.05) * TIME_SCALE
-      local ctrl = scene:read_controls(plan)
-      local append_trail = false
-
-      if ctrl.preset >= 1 and ctrl.preset <= 3 then
-        preset_id = ctrl.preset
-        plan = orbit.make_preset(preset_id)
-        craft = orbit.Craft.from_plan(plan, true)
-        scene:sync_mission(plan, preset_id)
-        scene.cue:call(Value.is_string("launch"))
-        append_trail = true
-      elseif ctrl.sliders_dirty then
-        plan.angle_deg = ctrl.angle_deg; plan.speed = ctrl.speed
-        plan.pitch_deg = ctrl.pitch_deg; plan.titan_phase_deg = ctrl.titan_phase_deg
-        craft = orbit.Craft.from_plan(plan, false)
-        scene.set_prediction:call(Value.is_string(orbit.predict_path(plan, 130)))
-        scene.cue:call(Value.is_string("plan"))
-      elseif ctrl.reset then
-        craft = orbit.Craft.from_plan(plan, false)
-        scene.cue:call(Value.is_string("plan"))
-      elseif ctrl.launch then
-        craft = orbit.Craft.from_plan(plan, true)
-        scene.cue:call(Value.is_string("launch"))
-        append_trail = true
-      elseif dt > 0.0 then
-        local cue? = craft:step(dt, plan, ctrl)
-        case craft.phase
-        when flying(_, _, _) then append_trail = true
-        when intercept(_, _, score) then
-          append_trail = true
-          if score > best then best = score end
-        end
-        if cue then scene.cue:call(Value.is_string(cue)) end
-      end
-      scene:render(craft, plan, best, append_trail)
+    when item(now_ms) then app:on_raf_frame(now_ms)
     when error(message) then raise message
     else break
     end

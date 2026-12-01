@@ -1,0 +1,655 @@
+-- Three.js 3D scene graph, spherical orbit camera, thruster plume, optional
+-- ballistic guide, mirrored 2W flown trail, and deterministic GPU disposal.
+
+local browser = import "browser"
+local math = import "math"
+local strings = import "string"
+local orbit = import "orbit"
+local textures = import "textures"
+
+local type Value = browser.BrowserValue
+local type Handle = browser.BrowserHandle
+
+const TRAIL_WINDOW: integer = 1200
+const TRAIL_CAPACITY: integer = 2400
+const MAX_GUIDE_POINTS: integer = 260
+const CANVAS_W: integer = 640
+const CANVAS_H: integer = 400
+
+local const DEFAULT_TARGET_X: float = -2.5
+local const DEFAULT_TARGET_Y: float = 0.0
+local const DEFAULT_TARGET_Z: float = 0.0
+local const HALF_PI: float = math.pi * 0.5
+
+local const COLOR_PLUME_PROGRADE: integer = 0xffe082
+local const COLOR_PLUME_RETRO: integer = 0xff6e40
+local const COLOR_PLUME_NORMAL: integer = 0x80d8ff
+
+local function expect_handle(v: Value, label: string): Handle
+  case v
+  when is_handle(h) then return h
+  else raise "expected JS handle from " .. label
+  end
+end
+
+local function close_handles(list: {Handle})
+  for i = #list, 1, -1 do
+    list[i]:close()
+  end
+end
+
+local function bind_tmp(list: {Handle}, name: string): Handle
+  local const h = browser.binding(name)
+  list[#list + 1] = h
+  return h
+end
+
+local function track(list: {Handle}, v: Value, label: string): Handle
+  local const h = expect_handle(v, label)
+  list[#list + 1] = h
+  return h
+end
+
+local function clamp(v: float, lo: float, hi: float): float
+  if v < lo then return lo end
+  if v > hi then return hi end
+  return v
+end
+
+local record ScenePools
+  const geoms: {Handle}
+  const mats: {Handle}
+  const texs: {Handle}
+  const objs: {Handle}
+  const b_add: Handle
+  const b_pos: Handle
+  const b_rot: Handle
+  const b_vis: Handle
+  const b_write: Handle
+  const b_range: Handle
+end
+
+local function add_lights(scene: Handle, p: ScenePools)
+  local const tmp: {Handle} = {}; defer close_handles(tmp)
+  local const b_amb = bind_tmp(tmp, "light_ambient")
+  local const b_dir = bind_tmp(tmp, "light_directional")
+  local const b_pt = bind_tmp(tmp, "light_point")
+
+  local const amb = track(p.objs, b_amb:call(Value.is_integer(0x4b4638), Value.is_float(1.15)), "light_ambient")
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(amb))
+
+  local const sun = track(p.objs, b_dir:call(Value.is_integer(0xfff4d6), Value.is_float(2.3)), "light_directional")
+  p.b_pos:call(Value.is_handle(sun), Value.is_float(34.0), Value.is_float(24.0), Value.is_float(26.0))
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(sun))
+
+  local const fill = track(p.objs, b_dir:call(Value.is_integer(0x6e8599), Value.is_float(0.45)), "light_directional")
+  p.b_pos:call(Value.is_handle(fill), Value.is_float(-22.0), Value.is_float(-14.0), Value.is_float(-20.0))
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(fill))
+
+  local const glow = track(p.objs, b_pt:call(Value.is_integer(0xf0e3b8), Value.is_float(0.35), Value.is_float(32.0)), "light_point")
+  p.b_pos:call(Value.is_handle(glow), Value.is_float(0.0), Value.is_float(3.0), Value.is_float(0.0))
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(glow))
+end
+
+local function add_starfield(scene: Handle, p: ScenePools)
+  local const tmp: {Handle} = {}; defer close_handles(tmp)
+  local const b_buf = bind_tmp(tmp, "geom_buffer_new")
+  local const b_mat = bind_tmp(tmp, "mat_points")
+  local const b_pts = bind_tmp(tmp, "points_new")
+
+  local const geom = track(p.geoms, b_buf:call(Value.is_integer(textures.STAR_COUNT), Value.is_boolean(false)), "geom_buffer_new")
+  p.b_write:call(Value.is_handle(geom), Value.is_integer(0), Value.is_integer(textures.STAR_COUNT),
+    Value.is_bytes(textures.build_starfield_positions()), Value.is_nil())
+  local const mat = track(p.mats, b_mat:call(Value.is_integer(0xeae4d3), Value.is_float(0.42), Value.is_float(0.72)), "mat_points")
+  local const pts = track(p.objs, b_pts:call(Value.is_handle(geom), Value.is_handle(mat)), "points_new")
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(pts))
+end
+
+local function add_saturn(scene: Handle, p: ScenePools): Handle
+  local const tmp: {Handle} = {}; defer close_handles(tmp)
+  local const b_grp = bind_tmp(tmp, "group_new")
+  local const b_tex = bind_tmp(tmp, "texture_rgba")
+  local const b_sph = bind_tmp(tmp, "geom_sphere")
+  local const b_rng = bind_tmp(tmp, "geom_ring")
+  local const b_uv = bind_tmp(tmp, "geom_buffer_set_uv")
+  local const b_std = bind_tmp(tmp, "mat_standard")
+  local const b_bas = bind_tmp(tmp, "mat_basic")
+  local const b_msh = bind_tmp(tmp, "mesh_new")
+
+  local const grp = track(p.objs, b_grp:call(), "group_new")
+  local const s_tex = track(p.texs, b_tex:call(Value.is_integer(textures.SATURN_TEX_W),
+    Value.is_integer(textures.SATURN_TEX_H), Value.is_bytes(textures.build_saturn_rgba()),
+    Value.is_boolean(true)), "texture_rgba")
+  local const s_geom = track(p.geoms, b_sph:call(Value.is_float(orbit.SATURN_BODY_R),
+    Value.is_integer(36), Value.is_integer(24)), "geom_sphere")
+  local const s_mat = track(p.mats, b_std:call(Value.is_integer(0xffffff), Value.is_float(0.85),
+    Value.is_float(0.05), Value.is_integer(0), Value.is_float(0.0),
+    Value.is_handle(s_tex), Value.is_boolean(false)), "mat_standard")
+  p.b_add:call(Value.is_handle(grp), Value.is_handle(track(p.objs,
+    b_msh:call(Value.is_handle(s_geom), Value.is_handle(s_mat)), "mesh_new")))
+
+  local const r_tex = track(p.texs, b_tex:call(Value.is_integer(textures.RING_TEX_W),
+    Value.is_integer(textures.RING_TEX_H), Value.is_bytes(textures.build_ring_rgba()),
+    Value.is_boolean(false)), "texture_rgba")
+  local const r_geom = track(p.geoms, b_rng:call(Value.is_float(orbit.RING_INNER_R),
+    Value.is_float(orbit.RING_OUTER_R), Value.is_integer(textures.RING_SEGMENTS)), "geom_ring")
+  b_uv:call(Value.is_handle(r_geom), Value.is_bytes(textures.build_ring_radial_uvs(textures.RING_SEGMENTS)))
+  local const r_mat = track(p.mats, b_bas:call(Value.is_integer(0xffffff), Value.is_float(1.0),
+    Value.is_handle(r_tex), Value.is_integer(2), Value.is_boolean(false)), "mat_basic")
+  local const r_mesh = track(p.objs, b_msh:call(Value.is_handle(r_geom), Value.is_handle(r_mat)), "mesh_new")
+  p.b_rot:call(Value.is_handle(r_mesh), Value.is_float(HALF_PI), Value.is_float(0.0), Value.is_float(0.0))
+  p.b_add:call(Value.is_handle(grp), Value.is_handle(r_mesh))
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(grp))
+  return grp
+end
+
+local function add_titan(scene: Handle, p: ScenePools): (Handle, Handle)
+  local const tmp: {Handle} = {}; defer close_handles(tmp)
+  local const b_grp = bind_tmp(tmp, "group_new")
+  local const b_tex = bind_tmp(tmp, "texture_rgba")
+  local const b_sph = bind_tmp(tmp, "geom_sphere")
+  local const b_buf = bind_tmp(tmp, "geom_buffer_new")
+  local const b_std = bind_tmp(tmp, "mat_standard")
+  local const b_bas = bind_tmp(tmp, "mat_basic")
+  local const b_lmat = bind_tmp(tmp, "mat_line_basic")
+  local const b_msh = bind_tmp(tmp, "mesh_new")
+  local const b_line = bind_tmp(tmp, "line_new")
+
+  local const tr_geom = track(p.geoms, b_buf:call(Value.is_integer(textures.TITAN_TRACK_SEGMENTS),
+    Value.is_boolean(false)), "geom_buffer_new")
+  p.b_write:call(Value.is_handle(tr_geom), Value.is_integer(0), Value.is_integer(textures.TITAN_TRACK_SEGMENTS),
+    Value.is_bytes(textures.build_titan_track_positions(orbit.TITAN_ORBIT_R)), Value.is_nil())
+  local const tr_mat = track(p.mats, b_lmat:call(Value.is_integer(0xb9ad6b), Value.is_float(0.28),
+    Value.is_boolean(false)), "mat_line_basic")
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(track(p.objs,
+    b_line:call(Value.is_handle(tr_geom), Value.is_handle(tr_mat), Value.is_boolean(true)), "line_new")))
+
+  local const grp = track(p.objs, b_grp:call(), "group_new")
+  local const t_tex = track(p.texs, b_tex:call(Value.is_integer(textures.TITAN_TEX_W),
+    Value.is_integer(textures.TITAN_TEX_H), Value.is_bytes(textures.build_titan_rgba()),
+    Value.is_boolean(true)), "texture_rgba")
+  local const t_geom = track(p.geoms, b_sph:call(Value.is_float(orbit.TITAN_BODY_R),
+    Value.is_integer(24), Value.is_integer(18)), "geom_sphere")
+  local const t_mat = track(p.mats, b_std:call(Value.is_integer(0xffffff), Value.is_float(0.75),
+    Value.is_float(0.0), Value.is_integer(0x3b2206), Value.is_float(0.35),
+    Value.is_handle(t_tex), Value.is_boolean(false)), "mat_standard")
+  p.b_add:call(Value.is_handle(grp), Value.is_handle(track(p.objs,
+    b_msh:call(Value.is_handle(t_geom), Value.is_handle(t_mat)), "mesh_new")))
+
+  local const h_geom = track(p.geoms, b_sph:call(Value.is_float(0.78),
+    Value.is_integer(20), Value.is_integer(16)), "geom_sphere")
+  local const h_mat = track(p.mats, b_bas:call(Value.is_integer(0xe6a645), Value.is_float(0.28),
+    Value.is_nil(), Value.is_integer(1), Value.is_boolean(true)), "mat_basic")
+  p.b_add:call(Value.is_handle(grp), Value.is_handle(track(p.objs,
+    b_msh:call(Value.is_handle(h_geom), Value.is_handle(h_mat)), "mesh_new")))
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(grp))
+  return grp, h_mat
+end
+
+local function add_ship_and_plume(scene: Handle, p: ScenePools): (Handle, Handle, Handle)
+  local const tmp: {Handle} = {}; defer close_handles(tmp)
+  local const b_grp = bind_tmp(tmp, "group_new")
+  local const b_cyl = bind_tmp(tmp, "geom_cylinder")
+  local const b_con = bind_tmp(tmp, "geom_cone")
+  local const b_std = bind_tmp(tmp, "mat_standard")
+  local const b_bas = bind_tmp(tmp, "mat_basic")
+  local const b_msh = bind_tmp(tmp, "mesh_new")
+
+  local const ship = track(p.objs, b_grp:call(), "group_new")
+  local const bus_g = track(p.geoms, b_cyl:call(Value.is_float(0.14), Value.is_float(0.16),
+    Value.is_float(0.36), Value.is_integer(8)), "geom_cylinder")
+  local const bus_m = track(p.mats, b_std:call(Value.is_integer(0xe2d898), Value.is_float(0.30),
+    Value.is_float(0.65), Value.is_integer(0x3d3418), Value.is_float(1.0),
+    Value.is_nil(), Value.is_boolean(false)), "mat_standard")
+  local const bus = track(p.objs, b_msh:call(Value.is_handle(bus_g), Value.is_handle(bus_m)), "mesh_new")
+  p.b_rot:call(Value.is_handle(bus), Value.is_float(HALF_PI), Value.is_float(0.0), Value.is_float(0.0))
+  p.b_add:call(Value.is_handle(ship), Value.is_handle(bus))
+
+  local const dish_g = track(p.geoms, b_con:call(Value.is_float(0.24), Value.is_float(0.12),
+    Value.is_integer(14), Value.is_boolean(true)), "geom_cone")
+  local const dish_m = track(p.mats, b_std:call(Value.is_integer(0xf4edc4), Value.is_float(0.40),
+    Value.is_float(0.0), Value.is_integer(0), Value.is_float(0.0),
+    Value.is_nil(), Value.is_boolean(true)), "mat_standard")
+  local const dish = track(p.objs, b_msh:call(Value.is_handle(dish_g), Value.is_handle(dish_m)), "mesh_new")
+  p.b_rot:call(Value.is_handle(dish), Value.is_float(-HALF_PI), Value.is_float(0.0), Value.is_float(0.0))
+  p.b_pos:call(Value.is_handle(dish), Value.is_float(0.0), Value.is_float(0.0), Value.is_float(0.22))
+  p.b_add:call(Value.is_handle(ship), Value.is_handle(dish))
+
+  local const boom_g = track(p.geoms, b_cyl:call(Value.is_float(0.018), Value.is_float(0.018),
+    Value.is_float(0.65), Value.is_integer(6)), "geom_cylinder")
+  local const boom_m = track(p.mats, b_bas:call(Value.is_integer(0xb8b29b), Value.is_float(1.0),
+    Value.is_nil(), Value.is_integer(0), Value.is_boolean(true)), "mat_basic")
+  local const boom = track(p.objs, b_msh:call(Value.is_handle(boom_g), Value.is_handle(boom_m)), "mesh_new")
+  p.b_rot:call(Value.is_handle(boom), Value.is_float(0.0), Value.is_float(0.0), Value.is_float(HALF_PI))
+  p.b_pos:call(Value.is_handle(boom), Value.is_float(0.32), Value.is_float(0.0), Value.is_float(0.0))
+  p.b_add:call(Value.is_handle(ship), Value.is_handle(boom))
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(ship))
+
+  local const plume = track(p.objs, b_grp:call(), "group_new")
+  local const pl_g = track(p.geoms, b_con:call(Value.is_float(0.18), Value.is_float(0.75),
+    Value.is_integer(12), Value.is_boolean(false)), "geom_cone")
+  local const pl_m = track(p.mats, b_bas:call(Value.is_integer(COLOR_PLUME_PROGRADE), Value.is_float(0.92),
+    Value.is_nil(), Value.is_integer(0), Value.is_boolean(true)), "mat_basic")
+  local const pl_mesh = track(p.objs, b_msh:call(Value.is_handle(pl_g), Value.is_handle(pl_m)), "mesh_new")
+  p.b_rot:call(Value.is_handle(pl_mesh), Value.is_float(HALF_PI), Value.is_float(0.0), Value.is_float(0.0))
+  p.b_pos:call(Value.is_handle(pl_mesh), Value.is_float(0.0), Value.is_float(0.0), Value.is_float(0.50))
+  p.b_add:call(Value.is_handle(plume), Value.is_handle(pl_mesh))
+  p.b_vis:call(Value.is_handle(plume), Value.is_boolean(false))
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(plume))
+  return ship, plume, pl_m
+end
+
+local function add_gate_and_lines(scene: Handle, p: ScenePools): (Handle, Handle, Handle, Handle)
+  local const tmp: {Handle} = {}; defer close_handles(tmp)
+  local const b_grp = bind_tmp(tmp, "group_new")
+  local const b_tor = bind_tmp(tmp, "geom_torus")
+  local const b_buf = bind_tmp(tmp, "geom_buffer_new")
+  local const b_bas = bind_tmp(tmp, "mat_basic")
+  local const b_lmat = bind_tmp(tmp, "mat_line_basic")
+  local const b_msh = bind_tmp(tmp, "mesh_new")
+  local const b_line = bind_tmp(tmp, "line_new")
+  local const b_cull = bind_tmp(tmp, "obj_set_frustum_culled")
+
+  local const gate = track(p.objs, b_grp:call(), "group_new")
+  local const og_g = track(p.geoms, b_tor:call(Value.is_float(1.45), Value.is_float(0.08),
+    Value.is_integer(12), Value.is_integer(36)), "geom_torus")
+  local const og_m = track(p.mats, b_bas:call(Value.is_integer(0xa9d1be), Value.is_float(0.88),
+    Value.is_nil(), Value.is_integer(0), Value.is_boolean(true)), "mat_basic")
+  p.b_add:call(Value.is_handle(gate), Value.is_handle(track(p.objs,
+    b_msh:call(Value.is_handle(og_g), Value.is_handle(og_m)), "mesh_new")))
+
+  local const ig_g = track(p.geoms, b_tor:call(Value.is_float(1.05), Value.is_float(0.03),
+    Value.is_integer(8), Value.is_integer(28)), "geom_torus")
+  local const ig_m = track(p.mats, b_bas:call(Value.is_integer(0xf4edc4), Value.is_float(0.45),
+    Value.is_nil(), Value.is_integer(0), Value.is_boolean(true)), "mat_basic")
+  p.b_add:call(Value.is_handle(gate), Value.is_handle(track(p.objs,
+    b_msh:call(Value.is_handle(ig_g), Value.is_handle(ig_m)), "mesh_new")))
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(gate))
+
+  -- Mirrored 2W flown trail (W=1200, CAPACITY=2400, frustumCulled=false).
+  local const trail_g = track(p.geoms, b_buf:call(Value.is_integer(TRAIL_CAPACITY),
+    Value.is_boolean(true)), "geom_buffer_new")
+  p.b_range:call(Value.is_handle(trail_g), Value.is_integer(0), Value.is_integer(0))
+  local const trail_m = track(p.mats, b_lmat:call(Value.is_integer(0xffffff), Value.is_float(0.95),
+    Value.is_boolean(true)), "mat_line_basic")
+  local const trail_l = track(p.objs, b_line:call(Value.is_handle(trail_g), Value.is_handle(trail_m),
+    Value.is_boolean(false)), "line_new")
+  b_cull:call(Value.is_handle(trail_l), Value.is_boolean(false))
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(trail_l))
+
+  -- Optional ballistic guide (hidden and uncomputed by default, frustumCulled=false).
+  local const guide_g = track(p.geoms, b_buf:call(Value.is_integer(MAX_GUIDE_POINTS),
+    Value.is_boolean(false)), "geom_buffer_new")
+  p.b_range:call(Value.is_handle(guide_g), Value.is_integer(0), Value.is_integer(0))
+  local const guide_m = track(p.mats, b_lmat:call(Value.is_integer(0x9ab3a0), Value.is_float(0.52),
+    Value.is_boolean(false)), "mat_line_basic")
+  local const guide_l = track(p.objs, b_line:call(Value.is_handle(guide_g), Value.is_handle(guide_m),
+    Value.is_boolean(false)), "line_new")
+  b_cull:call(Value.is_handle(guide_l), Value.is_boolean(false))
+  p.b_vis:call(Value.is_handle(guide_l), Value.is_boolean(false))
+  p.b_add:call(Value.is_handle(scene), Value.is_handle(guide_l))
+  return gate, trail_g, guide_g, guide_l
+end
+
+record Scene
+  local closed: boolean
+  local const b_webgl_render: Handle
+  local const b_webgl_dispose: Handle
+  local const b_camera_set_aspect: Handle
+  local const b_texture_dispose: Handle
+  local const b_obj_set_pos: Handle
+  local const b_obj_set_rot: Handle
+  local const b_obj_set_scale: Handle
+  local const b_obj_set_visible: Handle
+  local const b_obj_look_at: Handle
+  local const b_geom_buffer_write: Handle
+  local const b_geom_set_draw_range: Handle
+  local const b_geom_dispose: Handle
+  local const b_mat_set_opacity: Handle
+  local const b_mat_set_color: Handle
+  local const b_mat_dispose: Handle
+
+  local const renderer: Handle
+  local const scene: Handle
+  local const camera: Handle
+  local const saturn_group: Handle
+  local const titan_group: Handle
+  local const titan_halo_mat: Handle
+  local const ship_group: Handle
+  local const plume_group: Handle
+  local const plume_mat: Handle
+  local const gate_group: Handle
+  local const trail_geom: Handle
+  local const guide_geom: Handle
+  local const guide_line: Handle
+
+  local const geoms: {Handle}
+  local const mats: {Handle}
+  local const texs: {Handle}
+  local const objs: {Handle}
+
+  local trail_total: integer
+  local saturn_rot_y: float
+  local titan_rot_y: float
+  local gate_rot_y: float
+  local gate_rot_x: float
+  local halo_pulse: float
+  local gate_pulse: float
+  local gate_base_scale: float
+  local last_halo_opacity: float
+  local last_gate_scale: float
+  local last_plume_color: integer
+  local plume_visible: boolean
+
+  local cam_yaw: float
+  local cam_pitch: float
+  local cam_dist: float
+  local cam_tx: float
+  local cam_ty: float
+  local cam_tz: float
+  local last_cam_x: float
+  local last_cam_y: float
+  local last_cam_z: float
+  local last_cam_tx: float
+  local last_cam_ty: float
+  local last_cam_tz: float
+  local follow_ship: boolean
+  local ship_x: float
+  local ship_y: float
+  local ship_z: float
+  local drag_active: boolean
+  local drag_x: float
+  local drag_y: float
+end
+
+function Scene.open(): Scene
+  local const tmp: {Handle} = {}
+  local const retained: {Handle} = {}
+  local const geoms: {Handle} = {}
+  local const mats: {Handle} = {}
+  local const texs: {Handle} = {}
+  local const objs: {Handle} = {}
+  local renderer_opt: Handle? = nil
+
+  local const b_webgl_render = bind_tmp(retained, "webgl_render")
+  local const b_webgl_dispose = bind_tmp(retained, "webgl_dispose")
+  local const b_camera_set_aspect = bind_tmp(retained, "camera_set_aspect")
+  local const b_texture_dispose = bind_tmp(retained, "texture_dispose")
+  local const b_obj_set_pos = bind_tmp(retained, "obj_set_pos")
+  local const b_obj_set_rot = bind_tmp(retained, "obj_set_rot")
+  local const b_obj_set_scale = bind_tmp(retained, "obj_set_scale")
+  local const b_obj_set_visible = bind_tmp(retained, "obj_set_visible")
+  local const b_obj_look_at = bind_tmp(retained, "obj_look_at")
+  local const b_geom_buffer_write = bind_tmp(retained, "geom_buffer_write")
+  local const b_geom_set_draw_range = bind_tmp(retained, "geom_set_draw_range")
+  local const b_geom_dispose = bind_tmp(retained, "geom_dispose")
+  local const b_mat_set_opacity = bind_tmp(retained, "mat_set_opacity")
+  local const b_mat_set_color = bind_tmp(retained, "mat_set_color")
+  local const b_mat_dispose = bind_tmp(retained, "mat_dispose")
+
+  local ok = false
+  defer do
+    close_handles(tmp)
+    if not ok then
+      for i = #geoms, 1, -1 do b_geom_dispose:call(Value.is_handle(geoms[i])) end
+      for i = #mats, 1, -1 do b_mat_dispose:call(Value.is_handle(mats[i])) end
+      for i = #texs, 1, -1 do b_texture_dispose:call(Value.is_handle(texs[i])) end
+      local const r? = renderer_opt
+      if r then b_webgl_dispose:call(Value.is_handle(r)); r:close() end
+      close_handles(geoms); close_handles(mats); close_handles(texs); close_handles(objs)
+      close_handles(retained)
+    end
+  end
+
+  local const b_canvas = bind_tmp(tmp, "host_canvas")
+  local const b_renderer = bind_tmp(tmp, "webgl_renderer")
+  local const b_scene = bind_tmp(tmp, "scene_new")
+  local const b_cam = bind_tmp(tmp, "camera_perspective")
+  local const b_add = bind_tmp(tmp, "obj_add")
+
+  local const canvas = expect_handle(b_canvas:call(), "host_canvas")
+  tmp[#tmp + 1] = canvas
+  local const renderer = expect_handle(b_renderer:call(Value.is_handle(canvas),
+    Value.is_integer(CANVAS_W), Value.is_integer(CANVAS_H), Value.is_integer(0x060807)), "webgl_renderer")
+  renderer_opt = renderer
+
+  local const scene = track(objs, b_scene:call(), "scene_new")
+  local const camera = track(objs, b_cam:call(Value.is_float(46.0),
+    Value.is_float(CANVAS_W / (CANVAS_H * 1.0)), Value.is_float(0.1), Value.is_float(260.0)), "camera_perspective")
+
+  local const pools = ScenePools(geoms, mats, texs, objs, b_add, b_obj_set_pos, b_obj_set_rot,
+    b_obj_set_visible, b_geom_buffer_write, b_geom_set_draw_range)
+  add_lights(scene, pools)
+  add_starfield(scene, pools)
+  local const saturn_group = add_saturn(scene, pools)
+  local titan_group, titan_halo_mat = add_titan(scene, pools)
+  local ship_group, plume_group, plume_mat = add_ship_and_plume(scene, pools)
+  local gate_group, trail_geom, guide_geom, guide_line = add_gate_and_lines(scene, pools)
+
+  local const self = Scene {
+    closed = false,
+    b_webgl_render = b_webgl_render, b_webgl_dispose = b_webgl_dispose,
+    b_camera_set_aspect = b_camera_set_aspect, b_texture_dispose = b_texture_dispose,
+    b_obj_set_pos = b_obj_set_pos, b_obj_set_rot = b_obj_set_rot,
+    b_obj_set_scale = b_obj_set_scale, b_obj_set_visible = b_obj_set_visible,
+    b_obj_look_at = b_obj_look_at, b_geom_buffer_write = b_geom_buffer_write,
+    b_geom_set_draw_range = b_geom_set_draw_range, b_geom_dispose = b_geom_dispose,
+    b_mat_set_opacity = b_mat_set_opacity, b_mat_set_color = b_mat_set_color,
+    b_mat_dispose = b_mat_dispose,
+    renderer = renderer, scene = scene, camera = camera,
+    saturn_group = saturn_group, titan_group = titan_group, titan_halo_mat = titan_halo_mat,
+    ship_group = ship_group, plume_group = plume_group, plume_mat = plume_mat,
+    gate_group = gate_group, trail_geom = trail_geom, guide_geom = guide_geom, guide_line = guide_line,
+    geoms = geoms, mats = mats, texs = texs, objs = objs,
+    trail_total = 0, saturn_rot_y = 0.0, titan_rot_y = 0.0, gate_rot_y = 0.0, gate_rot_x = 0.0,
+    halo_pulse = 0.0, gate_pulse = 0.0, gate_base_scale = 1.0,
+    last_halo_opacity = 0.28, last_gate_scale = 1.0,
+    last_plume_color = COLOR_PLUME_PROGRADE, plume_visible = false,
+    cam_yaw = 0.72, cam_pitch = 0.56, cam_dist = 27.5,
+    cam_tx = DEFAULT_TARGET_X, cam_ty = DEFAULT_TARGET_Y, cam_tz = DEFAULT_TARGET_Z,
+    last_cam_x = -9999.0, last_cam_y = -9999.0, last_cam_z = -9999.0,
+    last_cam_tx = -9999.0, last_cam_ty = -9999.0, last_cam_tz = -9999.0,
+    follow_ship = false, ship_x = orbit.LAUNCH_R, ship_y = 0.0, ship_z = 0.0,
+    drag_active = false, drag_x = 0.0, drag_y = 0.0,
+  }
+  self:apply_camera()
+  ok = true
+  return self
+end
+
+function Scene:close()
+  if self.closed then return end
+  self.closed = true
+  for i = #self.geoms, 1, -1 do self.b_geom_dispose:call(Value.is_handle(self.geoms[i])) end
+  for i = #self.mats, 1, -1 do self.b_mat_dispose:call(Value.is_handle(self.mats[i])) end
+  for i = #self.texs, 1, -1 do self.b_texture_dispose:call(Value.is_handle(self.texs[i])) end
+  self.b_webgl_dispose:call(Value.is_handle(self.renderer))
+  self.renderer:close()
+  close_handles(self.geoms); close_handles(self.mats)
+  close_handles(self.texs); close_handles(self.objs)
+  self.b_webgl_render:close(); self.b_webgl_dispose:close()
+  self.b_camera_set_aspect:close(); self.b_texture_dispose:close()
+  self.b_obj_set_pos:close(); self.b_obj_set_rot:close(); self.b_obj_set_scale:close()
+  self.b_obj_set_visible:close(); self.b_obj_look_at:close()
+  self.b_geom_buffer_write:close(); self.b_geom_set_draw_range:close(); self.b_geom_dispose:close()
+  self.b_mat_set_opacity:close(); self.b_mat_set_color:close(); self.b_mat_dispose:close()
+end
+
+function Scene:apply_camera()
+  local const goal_x = self.follow_ship and self.ship_x or DEFAULT_TARGET_X
+  local const goal_y = self.follow_ship and self.ship_y or DEFAULT_TARGET_Y
+  local const goal_z = self.follow_ship and self.ship_z or DEFAULT_TARGET_Z
+  self.cam_tx = self.cam_tx + (goal_x - self.cam_tx) * 0.08
+  self.cam_ty = self.cam_ty + (goal_y - self.cam_ty) * 0.08
+  self.cam_tz = self.cam_tz + (goal_z - self.cam_tz) * 0.08
+
+  local const cp = math.cos(self.cam_pitch)
+  local const cx = self.cam_tx + self.cam_dist * cp * math.sin(self.cam_yaw)
+  local const cy = self.cam_ty + self.cam_dist * math.sin(self.cam_pitch)
+  local const cz = self.cam_tz + self.cam_dist * cp * math.cos(self.cam_yaw)
+
+  if math.abs(cx - self.last_cam_x) > 1e-5 or math.abs(cy - self.last_cam_y) > 1e-5
+     or math.abs(cz - self.last_cam_z) > 1e-5 or math.abs(self.cam_tx - self.last_cam_tx) > 1e-5
+     or math.abs(self.cam_ty - self.last_cam_ty) > 1e-5 or math.abs(self.cam_tz - self.last_cam_tz) > 1e-5 then
+    self.b_obj_set_pos:call(Value.is_handle(self.camera), Value.is_float(cx), Value.is_float(cy), Value.is_float(cz))
+    self.b_obj_look_at:call(Value.is_handle(self.camera),
+      Value.is_float(self.cam_tx), Value.is_float(self.cam_ty), Value.is_float(self.cam_tz))
+    self.last_cam_x = cx; self.last_cam_y = cy; self.last_cam_z = cz
+    self.last_cam_tx = self.cam_tx; self.last_cam_ty = self.cam_ty; self.last_cam_tz = self.cam_tz
+  end
+end
+
+function Scene:orbit_by(dyaw: float, dpitch: float)
+  self.cam_yaw = self.cam_yaw + dyaw
+  self.cam_pitch = clamp(self.cam_pitch + dpitch, -1.35, 1.35)
+end
+
+function Scene:zoom_by(delta_y: float)
+  self.cam_dist = clamp(self.cam_dist * (1.0 + delta_y * 0.001), 8.0, 58.0)
+end
+
+function Scene:set_follow(on: boolean) self.follow_ship = on end
+function Scene:is_following(): boolean return self.follow_ship end
+function Scene:begin_drag(x: float, y: float) self.drag_active = true; self.drag_x = x; self.drag_y = y end
+function Scene:end_drag() self.drag_active = false end
+function Scene:is_dragging(): boolean return self.drag_active end
+function Scene:trigger_assist_pulse() self.halo_pulse = 1.0 end
+function Scene:trigger_intercept_pulse() self.gate_pulse = 1.0 end
+
+function Scene:move_drag(x: float, y: float): boolean
+  if not self.drag_active then return false end
+  self:orbit_by(-(x - self.drag_x) * 0.008, (y - self.drag_y) * 0.008)
+  self.drag_x = x; self.drag_y = y
+  return true
+end
+
+function Scene:on_resize(width: float, height: float)
+  if width < 32.0 or height < 32.0 then return end
+  self.b_camera_set_aspect:call(Value.is_handle(self.camera), Value.is_float(width / height))
+end
+
+function Scene:configure_gate(gate: orbit.Vec3, gate_radius: float)
+  self.gate_base_scale = gate_radius / 1.45
+  self.last_gate_scale = self.gate_base_scale
+  self.b_obj_set_pos:call(Value.is_handle(self.gate_group), Value.is_float(gate.x), Value.is_float(gate.y), Value.is_float(gate.z))
+  self.b_obj_look_at:call(Value.is_handle(self.gate_group), Value.is_float(0.0), Value.is_float(0.0), Value.is_float(0.0))
+  self.b_obj_set_scale:call(Value.is_handle(self.gate_group),
+    Value.is_float(self.gate_base_scale), Value.is_float(self.gate_base_scale), Value.is_float(self.gate_base_scale))
+end
+
+function Scene:hide_guide()
+  self.b_obj_set_visible:call(Value.is_handle(self.guide_line), Value.is_boolean(false))
+  self.b_geom_set_draw_range:call(Value.is_handle(self.guide_geom), Value.is_integer(0), Value.is_integer(0))
+end
+
+function Scene:set_guide(pos_bytes: string, count: integer)
+  local const clamped = count > MAX_GUIDE_POINTS and MAX_GUIDE_POINTS or count
+  if clamped <= 0 then self:hide_guide(); return end
+  self.b_geom_buffer_write:call(Value.is_handle(self.guide_geom), Value.is_integer(0),
+    Value.is_integer(clamped), Value.is_bytes(pos_bytes), Value.is_nil())
+  self.b_geom_set_draw_range:call(Value.is_handle(self.guide_geom), Value.is_integer(0), Value.is_integer(clamped))
+  self.b_obj_set_visible:call(Value.is_handle(self.guide_line), Value.is_boolean(true))
+end
+
+function Scene:reset_trail()
+  self.trail_total = 0
+  self.b_geom_set_draw_range:call(Value.is_handle(self.trail_geom), Value.is_integer(0), Value.is_integer(0))
+end
+
+-- Append one vertex to the O(1) mirrored 2W trail ring buffer (2 x 24 B = 48 B GPU upload).
+function Scene:append_trail(pos: orbit.Vec3, dv_gain: float)
+  local const pos_bytes = strings.pack("<fff", pos.x, pos.y, pos.z)
+  local cr = 0.89; local cg = 0.84; local cb = 0.59
+  if dv_gain > 0.35 then cr = 0.66; cg = 0.85; cb = 0.76
+  elseif dv_gain < -0.25 then cr = 0.88; cg = 0.58; cb = 0.45 end
+  local const col_bytes = strings.pack("<fff", cr, cg, cb)
+
+  local slot, mirror, draw_start, draw_count = orbit.trail_ring_step(self.trail_total, TRAIL_WINDOW)
+  self.trail_total = self.trail_total + 1
+
+  self.b_geom_buffer_write:call(Value.is_handle(self.trail_geom), Value.is_integer(slot),
+    Value.is_integer(1), Value.is_bytes(pos_bytes), Value.is_bytes(col_bytes))
+  self.b_geom_buffer_write:call(Value.is_handle(self.trail_geom), Value.is_integer(mirror),
+    Value.is_integer(1), Value.is_bytes(pos_bytes), Value.is_bytes(col_bytes))
+  self.b_geom_set_draw_range:call(Value.is_handle(self.trail_geom),
+    Value.is_integer(draw_start), Value.is_integer(draw_count))
+end
+
+function Scene:sync_plume(pos: orbit.Vec3, vel: orbit.Vec3, burn_mode: integer)
+  if burn_mode == 0 then
+    if self.plume_visible then
+      self.plume_visible = false
+      self.b_obj_set_visible:call(Value.is_handle(self.plume_group), Value.is_boolean(false))
+    end
+    return
+  end
+
+  local color = COLOR_PLUME_PROGRADE
+  if burn_mode == -1 then color = COLOR_PLUME_RETRO
+  elseif burn_mode == 2 or burn_mode == -2 then color = COLOR_PLUME_NORMAL end
+  if color ~= self.last_plume_color then
+    self.last_plume_color = color
+    self.b_mat_set_color:call(Value.is_handle(self.plume_mat), Value.is_integer(color))
+  end
+  if not self.plume_visible then
+    self.plume_visible = true
+    self.b_obj_set_visible:call(Value.is_handle(self.plume_group), Value.is_boolean(true))
+  end
+
+  self.b_obj_set_pos:call(Value.is_handle(self.plume_group), Value.is_float(pos.x), Value.is_float(pos.y), Value.is_float(pos.z))
+  if burn_mode == 1 then
+    self.b_obj_look_at:call(Value.is_handle(self.plume_group),
+      Value.is_float(pos.x - vel.x), Value.is_float(pos.y - vel.y), Value.is_float(pos.z - vel.z))
+  elseif burn_mode == -1 then
+    self.b_obj_look_at:call(Value.is_handle(self.plume_group),
+      Value.is_float(pos.x + vel.x), Value.is_float(pos.y + vel.y), Value.is_float(pos.z + vel.z))
+  elseif burn_mode == 2 then
+    self.b_obj_set_rot:call(Value.is_handle(self.plume_group), Value.is_float(HALF_PI), Value.is_float(0.0), Value.is_float(0.0))
+  else
+    self.b_obj_set_rot:call(Value.is_handle(self.plume_group), Value.is_float(-HALF_PI), Value.is_float(0.0), Value.is_float(0.0))
+  end
+end
+
+function Scene:render(craft: orbit.Craft, plan: orbit.MissionPlan, burn_mode: integer, animate_spins: boolean)
+  local const titan = orbit.titan_position(craft.time, plan.titan_phase_deg)
+  if animate_spins then
+    self.saturn_rot_y = self.saturn_rot_y + 0.002
+    self.titan_rot_y = self.titan_rot_y + 0.008
+    self.gate_rot_y = self.gate_rot_y + 0.015
+    self.gate_rot_x = self.gate_rot_x + 0.006
+  end
+
+  self.b_obj_set_rot:call(Value.is_handle(self.saturn_group), Value.is_float(0.0), Value.is_float(self.saturn_rot_y), Value.is_float(0.0))
+  self.b_obj_set_pos:call(Value.is_handle(self.titan_group), Value.is_float(titan.x), Value.is_float(titan.y), Value.is_float(titan.z))
+  self.b_obj_set_rot:call(Value.is_handle(self.titan_group), Value.is_float(0.0), Value.is_float(self.titan_rot_y), Value.is_float(0.0))
+
+  self.ship_x = craft.pos.x; self.ship_y = craft.pos.y; self.ship_z = craft.pos.z
+  self.b_obj_set_pos:call(Value.is_handle(self.ship_group), Value.is_float(craft.pos.x), Value.is_float(craft.pos.y), Value.is_float(craft.pos.z))
+  if craft.vel:length() > 1e-4 then
+    self.b_obj_look_at:call(Value.is_handle(self.ship_group),
+      Value.is_float(craft.pos.x + craft.vel.x), Value.is_float(craft.pos.y + craft.vel.y), Value.is_float(craft.pos.z + craft.vel.z))
+  end
+
+  self:sync_plume(craft.pos, craft.vel, burn_mode)
+  self.b_obj_set_rot:call(Value.is_handle(self.gate_group), Value.is_float(self.gate_rot_x), Value.is_float(self.gate_rot_y), Value.is_float(0.0))
+
+  if self.halo_pulse > 0.0 then
+    self.halo_pulse = math.max(0.0, self.halo_pulse - 0.03)
+    local const op = 0.28 + self.halo_pulse * 0.55
+    if math.abs(op - self.last_halo_opacity) > 1e-4 then
+      self.last_halo_opacity = op
+      self.b_mat_set_opacity:call(Value.is_handle(self.titan_halo_mat), Value.is_float(op))
+    end
+  end
+  if self.gate_pulse > 0.0 then
+    self.gate_pulse = math.max(0.0, self.gate_pulse - 0.025)
+    local const s = self.gate_base_scale * (1.0 + self.gate_pulse * 0.35)
+    if math.abs(s - self.last_gate_scale) > 1e-4 then
+      self.last_gate_scale = s
+      self.b_obj_set_scale:call(Value.is_handle(self.gate_group), Value.is_float(s), Value.is_float(s), Value.is_float(s))
+    end
+  end
+
+  self:apply_camera()
+  self.b_webgl_render:call(Value.is_handle(self.renderer), Value.is_handle(self.scene), Value.is_handle(self.camera))
+end
