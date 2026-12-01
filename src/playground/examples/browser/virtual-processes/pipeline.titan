@@ -1,0 +1,147 @@
+local async = import "async"
+local os = import "os"
+local strings = import "string"
+local timer = import "timer"
+
+--- Captured outputs and exit status from one bounded virtual-process run.
+record ProcessOutput
+  const status: os.ExitStatus
+  const stdout: string
+  const stderr: string
+end
+
+--- Read every chunk from an `os.InputStream` into a single string.
+function drain_stream(stream: os.InputStream): string
+  const out = strings.writer()
+  defer out:close()
+  for chunk in stream:read do
+    out:write(chunk)
+  end
+  return out:drain()
+end
+
+local function spawn_filter(tag: string?): os.Process
+  if tag ~= nil then
+    return os.spawn("pipe-worker", { "filter" }, os.with_env("TAG", tag))
+  end
+  return os.spawn("pipe-worker", { "filter" })
+end
+
+--- Spawn `"pipe-worker"` in `"filter"` mode with concurrent stdin write and pipe drains.
+function run_filter(tag: string?, input: string): ProcessOutput
+  const proc = spawn_filter(tag)
+  const pin? = proc.stdin
+  const pout? = proc.stdout
+  const perr? = proc.stderr
+  if pin == nil or pout == nil or perr == nil then
+    raise "expected captured stdin, stdout, and stderr pipes"
+  end
+  defer pin:close()
+  defer pout:close()
+  defer perr:close()
+
+  const writer = async.run<|nil, value|>(function (): nil
+    defer pin:close()
+    pin:write(input)
+    return nil
+  end)
+  local writer_done = false
+  defer if not writer_done then
+    writer:cancel(async.CancellationReason.simple("filter-cleanup"))
+  end
+
+  local out_text, err_text = async.all_two(
+    async.run<|string, value|>(function (): string return drain_stream(pout) end),
+    async.run<|string, value|>(function (): string return drain_stream(perr) end)
+  )
+  const writer_status = async.join(writer)
+  writer_done = true
+  case writer_status
+  when succeeded(_) then
+  when failed(err) then
+    raise err.error, err.traceback
+  when cancelled(reason) then
+    raise reason
+  else
+    raise "unexpected writer task status"
+  end
+
+  const status = proc:wait()
+  return ProcessOutput(status, out_text, err_text)
+end
+
+--- Spawn `"pipe-worker"` in `"daemon"` mode, await `"READY"`, send SIGTERM, and wait.
+function run_daemon(on_ready: function (string): ()): ProcessOutput
+  const proc = os.spawn("pipe-worker", { "daemon" })
+  const pin? = proc.stdin
+  const pout? = proc.stdout
+  const perr? = proc.stderr
+  if pin == nil or pout == nil or perr == nil then
+    raise "expected captured stdin, stdout, and stderr pipes"
+  end
+  defer pin:close()
+  defer pout:close()
+  defer perr:close()
+
+  local waited = false
+  defer if not waited then
+    proc:kill("kill")
+  catch
+  end
+
+  pin:close()
+  const ready? = pout:read_until("\n", true)
+  if ready ~= "READY" then
+    raise "expected daemon READY banner, got " .. (ready or "nil")
+  end
+  on_ready(ready)
+
+  -- Brief pause while the daemon Worker is live so a mid-run Stop test can
+  -- interrupt an active child virtual process before SIGTERM completes.
+  timer.sleep(250)
+  proc:kill("term")
+
+  local out_tail, err_text = async.all_two(
+    async.run<|string, value|>(function (): string return drain_stream(pout) end),
+    async.run<|string, value|>(function (): string return drain_stream(perr) end)
+  )
+  const status = proc:wait()
+  waited = true
+  return ProcessOutput(status, out_tail, err_text)
+end
+
+--- Assert that `os.spawn(program, args)` raises `async.OperationError` with `expected_name`.
+function expect_spawn_error(
+  program: string,
+  args: {string},
+  expected_name: string
+): async.OperationError
+  local caught: async.OperationError? = nil
+  do
+    const proc = os.spawn(program, args)
+    const pin? = proc.stdin
+    const pout? = proc.stdout
+    const perr? = proc.stderr
+    defer if pin ~= nil then pin:close() end
+    defer if pout ~= nil then pout:close() end
+    defer if perr ~= nil then perr:close() end
+    do proc:kill("kill") catch end
+    proc:wait()
+  catch
+    if not (error is async.OperationError) then
+      raise
+    end
+    const failure: async.OperationError = error
+    caught = failure
+  end
+
+  if caught == nil then
+    raise strings.format("expected %s from os.spawn(%s), but spawn succeeded",
+      expected_name, program)
+  end
+  if caught.name ~= expected_name then
+    raise strings.format("expected %s from os.spawn(%s), got %s (%s)",
+      expected_name, program, caught.name, caught.message)
+  end
+  return caught
+end

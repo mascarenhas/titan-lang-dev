@@ -1,0 +1,148 @@
+local fs = import "fs"
+local io = import "io"
+local sqlite3 = import "sqlite3"
+local store = import "store"
+local strings = import "string"
+
+-- The browser playground mounts an ephemeral in-memory VFS per run: files and
+-- SQLite databases share `/tmp` inside the run, with no cross-run OPFS persistence.
+local const WORK_DIR = "/tmp/cassini-vfs"
+local const MANIFEST_PATH = WORK_DIR .. "/manifest.txt"
+local const NOTES_PATH = WORK_DIR .. "/sensor-notes.txt"
+local const DB_PATH = WORK_DIR .. "/telemetry.db"
+
+local function format_ids(ids: const? {integer}): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #ids do
+    if i > 1 then
+      out:write(", ")
+    end
+    out:write(strings.format("%d", ids[i]))
+  end
+  return out:drain()
+end
+
+local function list_sorted(dir: string): {string}
+  const entries = fs.list(dir)
+  store.sort_names(entries)
+  return entries
+end
+
+local function run_database_demo()
+  const db = sqlite3.connect(DB_PATH)
+  defer db:close()
+
+  store.init_schema(db)
+
+  -- Valid transaction returning assigned row IDs, including NULL and binary BLOB cells.
+  const valid_batch: {store.ReadingInput} = {
+    store.ReadingInput("radar", 142.5, true, "surface lock", sqlite3.Blob("\0\1\2\255")),
+    store.ReadingInput("hasi", 54.0, true, nil, sqlite3.Blob("\16\32\48")),
+    store.ReadingInput("gcms", 18.2, false, "methane spike", sqlite3.Blob("\222\173\190\239")),
+  }
+  const committed_ids = store.insert_batch(db, valid_batch)
+  if #committed_ids ~= 3 or committed_ids[1] ~= 1 or committed_ids[2] ~= 2 or committed_ids[3] ~= 3 then
+    raise "unexpected committed row ids"
+  end
+  io.print(strings.format("[tx] committed %d readings (ids: %s)",
+    #committed_ids, format_ids(committed_ids)))
+
+  -- Intentional invalid batch: row 1 is valid, row 2 violates altitude_km >= 0.0,
+  -- so the entire transaction rolls back and neither row persists.
+  const invalid_batch: {store.ReadingInput} = {
+    store.ReadingInput("disr", 31.0, true, "must roll back", sqlite3.Blob("\7\8")),
+    store.ReadingInput("radar", -12.5, false, "below surface", sqlite3.Blob("\9\10")),
+  }
+  local rolled_back = false
+  local rollback_msg = ""
+  do
+    store.insert_batch(db, invalid_batch)
+  catch
+    if not (error is sqlite3.Error) then
+      raise
+    end
+    const failure: sqlite3.Error = error
+    rolled_back = true
+    rollback_msg = failure.message
+  end
+  if not rolled_back then
+    raise "expected invalid batch to fail CHECK constraint"
+  end
+  if not db:get_autocommit() then
+    raise "connection stayed inside a transaction after rollback"
+  end
+  io.print("[tx] rolled back invalid batch (" .. rollback_msg .. ")")
+
+  const with_db = list_sorted(WORK_DIR)
+  io.print("[vfs] directory with sqlite db: " .. store.join_names(with_db, ", "))
+
+  const db_stat? = fs.stat(DB_PATH)
+  if db_stat == nil or db_stat.kind ~= "file" or db_stat.size <= 0 then
+    raise "expected non-empty SQLite database file in shared VFS"
+  end
+  io.print(strings.format("[vfs] stat %s: kind=%s size=%d bytes",
+    DB_PATH, db_stat.kind, db_stat.size))
+
+  -- Reuse one mutable DraftReading record across all rows via Row:fill.
+  io.print("")
+  io.print("ID  Instrument  Altitude   Nominal  Note           Frame")
+  io.print("------------------------------------------------------------")
+  const draft = store.DraftReading(0, "", 0.0, false, nil, sqlite3.Blob(""))
+  const total_rows = store.for_each_reading(db, draft, function (row: store.DraftReading)
+    io.print(strings.format(
+      "%2d  %-10s  %6.1f km  %-7s  %-13s  %s",
+      row.id,
+      row.instrument,
+      row.altitude_km,
+      row.nominal and "true" or "false",
+      row.note or "-",
+      store.format_hex(row.frame.bytes)
+    ))
+  end)
+  if total_rows ~= 3 then
+    raise strings.format("expected 3 persisted readings after rollback, got %d", total_rows)
+  end
+  io.print(strings.format("[query] streamed %d rows via reusable Row:fill target", total_rows))
+end
+
+function main(_args: {string}): integer
+  io.print("Cassini VFS + SQLite (ephemeral in-memory VFS; no cross-run OPFS persistence)")
+
+  -- Register directory cleanup first so LIFO defer removes every file and the
+  -- directory after the database connection closes, even on error.
+  fs.mkdir(WORK_DIR)
+  defer store.cleanup_dir(WORK_DIR)
+
+  const manifest_body = "mission=cassini-huygens\nmode=ephemeral-vfs\n"
+  fs.write_file(MANIFEST_PATH, manifest_body)
+  fs.write_file(NOTES_PATH, "altitude_min_km=0.0\n")
+
+  const initial_entries = list_sorted(WORK_DIR)
+  const expected_listing = "manifest.txt, sensor-notes.txt"
+  const actual_listing = store.join_names(initial_entries, ", ")
+  if actual_listing ~= expected_listing then
+    raise "unexpected sorted VFS listing: " .. actual_listing
+  end
+  io.print("[vfs] sorted entries: " .. actual_listing)
+
+  const manifest_stat? = fs.stat(MANIFEST_PATH)
+  if manifest_stat == nil or manifest_stat.kind ~= "file" or manifest_stat.size ~= #manifest_body then
+    raise "unexpected manifest stat metadata"
+  end
+  const read_back = fs.read_file(MANIFEST_PATH)
+  if read_back ~= manifest_body then
+    raise "manifest read_file mismatch"
+  end
+  io.print(strings.format("[vfs] verified %s (%d bytes)", MANIFEST_PATH, manifest_stat.size))
+
+  run_database_demo()
+
+  -- Explicit teardown verifies clean unlink-then-rmdir removal before exit.
+  store.cleanup_dir(WORK_DIR)
+  if fs.stat(WORK_DIR) ~= nil then
+    raise "expected " .. WORK_DIR .. " to be removed"
+  end
+  io.print("[cleanup] unlinked files and removed " .. WORK_DIR)
+  return 0
+end

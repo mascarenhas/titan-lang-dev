@@ -1,0 +1,83 @@
+local io = import "io"
+local os = import "os"
+local pipeline = import "pipeline"
+local strings = import "string"
+
+function main(_args: {string}): integer
+  io.print("Browser virtual processes via titan.os (registered command: pipe-worker, cap=8)")
+
+  -- Admission #1: filter mode with custom TAG env, concurrent stdin write, and split pipes.
+  const payload = "telemetry nominal\ndownlink locked\n"
+  const first = pipeline.run_filter("cassini-bus", payload)
+  const expected_stdout =
+    "[cassini-bus:1] TELEMETRY NOMINAL\n" ..
+    "[cassini-bus:2] DOWNLINK LOCKED\n"
+  const expected_stderr = strings.format("[filter] tag=cassini-bus lines=2 bytes=%d\n", #payload)
+  if first.status.code ~= 0 or first.status.signal ~= nil or first.status.signal_number ~= 0 then
+    raise strings.format("filter #1 exited unexpectedly (code=%d)", first.status.code)
+  end
+  if first.stdout ~= expected_stdout then
+    raise "filter #1 stdout mismatch: " .. first.stdout
+  end
+  if first.stderr ~= expected_stderr then
+    raise "filter #1 stderr mismatch: " .. first.stderr
+  end
+  os.stdout:write(first.stdout)
+  os.stderr:write(first.stderr)
+
+  -- Admission #2: daemon readiness handshake and cooperative SIGTERM termination.
+  const daemon = pipeline.run_daemon(function (banner: string)
+    io.print("[daemon] " .. banner)
+  end)
+  const daemon_status = daemon.status
+  if daemon_status.code ~= 0
+    or daemon_status.signal ~= "term"
+    or daemon_status.signal_number ~= 15
+  then
+    raise strings.format("daemon status mismatch: code=%d sig=%s num=%d",
+      daemon_status.code, daemon_status.signal or "nil", daemon_status.signal_number)
+  end
+  if daemon.stdout ~= "" then
+    raise "unexpected trailing daemon stdout: " .. daemon.stdout
+  end
+  if daemon.stderr ~= "[daemon:sig] term\n" then
+    raise "daemon stderr mismatch: " .. daemon.stderr
+  end
+  os.stderr:write(daemon.stderr)
+  io.print(strings.format(
+    "[daemon] exited code=%d sig=%s num=%d",
+    daemon_status.code, daemon_status.signal or "nil", daemon_status.signal_number
+  ))
+
+  -- Unregistered command fails deterministically with ENOENT without using an admission.
+  const missing = pipeline.expect_spawn_error("unregistered-tool", {}, "ENOENT")
+  io.print(strings.format("[enoent] unregistered-tool rejected with %s (%s)",
+    missing.name, missing.operation))
+
+  -- Admissions #3..#8 succeed within the per-run cap of 8 child processes.
+  for slot = 3, 8 do
+    const tag = strings.format("slot-%d", slot)
+    const line = strings.format("frame-%d\n", slot)
+    const run = pipeline.run_filter(tag, line)
+    if run.status.code ~= 0 then
+      raise strings.format("filter #%d exited with code %d", slot, run.status.code)
+    end
+    const want_out = strings.format("[%s:1] FRAME-%d\n", tag, slot)
+    const want_err = strings.format("[filter] tag=%s lines=1 bytes=%d\n", tag, #line)
+    if run.stdout ~= want_out then
+      raise strings.format("filter #%d stdout mismatch: %s", slot, run.stdout)
+    end
+    if run.stderr ~= want_err then
+      raise strings.format("filter #%d stderr mismatch: %s", slot, run.stderr)
+    end
+  end
+  io.print("[batch] admissions #3..#8 succeeded (6/6)")
+
+  -- Admission #9 hits the pre-construction cap and surfaces EIO from process.spawn.
+  const capped = pipeline.expect_spawn_error("pipe-worker", { "filter" }, "EIO")
+  if capped.operation ~= "process.spawn" then
+    raise "expected process.spawn operation on 9th spawn, got " .. capped.operation
+  end
+  io.print("[cap] 9th spawn rejected with EIO")
+  return 0
+end
