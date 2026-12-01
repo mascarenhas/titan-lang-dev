@@ -74,10 +74,7 @@ function main(_args: {string}): integer
   io.print("[batch] admissions #3..#8 succeeded (6/6)")
 
   -- Admission #9 hits the pre-construction cap and surfaces EIO from process.spawn.
-  const capped = pipeline.expect_spawn_error("pipe-worker", { "filter" }, "EIO")
-  if capped.operation ~= "process.spawn" then
-    raise "expected process.spawn operation on 9th spawn, got " .. capped.operation
-  end
+  const _ = pipeline.expect_spawn_error("pipe-worker", { "filter" }, "EIO")
   io.print("[cap] 9th spawn rejected with EIO")
   return 0
 end

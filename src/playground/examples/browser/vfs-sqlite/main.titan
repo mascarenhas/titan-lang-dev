@@ -10,6 +10,8 @@ local const WORK_DIR = "/tmp/cassini-vfs"
 local const MANIFEST_PATH = WORK_DIR .. "/manifest.txt"
 local const NOTES_PATH = WORK_DIR .. "/sensor-notes.txt"
 local const DB_PATH = WORK_DIR .. "/telemetry.db"
+local const SQLITE_CONSTRAINT = 19
+local const SQLITE_CONSTRAINT_CHECK = 275
 
 local function format_ids(ids: const? {integer}): string
   const out = strings.writer()
@@ -63,6 +65,12 @@ local function run_database_demo()
       raise
     end
     const failure: sqlite3.Error = error
+    if failure.operation ~= "query"
+      or failure.code ~= SQLITE_CONSTRAINT
+      or failure.extended_code ~= SQLITE_CONSTRAINT_CHECK
+    then
+      raise
+    end
     rolled_back = true
     rollback_msg = failure.message
   end
@@ -72,7 +80,10 @@ local function run_database_demo()
   if not db:get_autocommit() then
     raise "connection stayed inside a transaction after rollback"
   end
-  io.print("[tx] rolled back invalid batch (" .. rollback_msg .. ")")
+  io.print(strings.format(
+    "[tx] rolled back invalid batch (code=%d extended=%d: %s)",
+    SQLITE_CONSTRAINT, SQLITE_CONSTRAINT_CHECK, rollback_msg
+  ))
 
   const with_db = list_sorted(WORK_DIR)
   io.print("[vfs] directory with sqlite db: " .. store.join_names(with_db, ", "))
@@ -88,8 +99,16 @@ local function run_database_demo()
   io.print("")
   io.print("ID  Instrument  Altitude   Nominal  Note           Frame")
   io.print("------------------------------------------------------------")
+  const expected_instruments: const {string} = { "radar", "hasi", "gcms" }
   const draft = store.DraftReading(0, "", 0.0, false, nil, sqlite3.Blob(""))
   const total_rows = store.for_each_reading(db, draft, function (row: store.DraftReading)
+    if row.id < 1
+      or row.id > #expected_instruments
+      or row.instrument ~= expected_instruments[row.id]
+    then
+      raise strings.format("unexpected persisted reading id=%d instrument=%s",
+        row.id, row.instrument)
+    end
     io.print(strings.format(
       "%2d  %-10s  %6.1f km  %-7s  %-13s  %s",
       row.id,
@@ -100,8 +119,9 @@ local function run_database_demo()
       store.format_hex(row.frame.bytes)
     ))
   end)
-  if total_rows ~= 3 then
-    raise strings.format("expected 3 persisted readings after rollback, got %d", total_rows)
+  if total_rows ~= #expected_instruments then
+    raise strings.format("expected %d persisted readings after rollback, got %d",
+      #expected_instruments, total_rows)
   end
   io.print(strings.format("[query] streamed %d rows via reusable Row:fill target", total_rows))
 end

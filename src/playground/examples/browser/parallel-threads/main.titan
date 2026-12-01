@@ -32,6 +32,24 @@ local function parked_worker(
   return hold_rx:receive()
 end
 
+local function await_task_terminal<|T|>(task: async.Task<|T, value|>)
+  if task:status():has_finished() then
+    return
+  end
+  local remove: (function (): ())? = nil
+  defer if remove ~= nil then
+    remove()
+  end
+  async.await_cleanup<|boolean, value|>(function (resolve, _reject, _fatal)
+    remove = task:add_terminal_listener(function (_: async.TaskStatus<|T, value|>)
+      resolve(true)
+    end)
+    if task:status():has_finished() then
+      resolve(true)
+    end
+  end)
+end
+
 local function run_cancellation_demo()
   local ready_tx, ready_rx = thread.channel<|string|>(1)
   defer ready_tx:close()
@@ -42,14 +60,46 @@ local function run_cancellation_demo()
   defer hold_rx:close()
 
   const worker = thread.spawn_two(parked_worker, ready_tx, hold_rx)
-  local joined = false
-  defer if not joined then
+  const worker_task = worker:task()
+  local retired = false
+  defer if not retired then
     worker:cancel(async.CancellationReason.simple("demo-cleanup"))
+    await_task_terminal(worker_task)
   end
 
-  const ready = ready_rx:receive()
+  -- Close ready_tx if the worker terminates early before signaling "active".
+  -- Sender:close() preserves any buffered message already sent by the worker.
+  const unwatch = worker_task:add_terminal_listener(function (_: async.TaskStatus<|string, value|>)
+    ready_tx:close()
+  end)
+  defer unwatch()
+  if worker_task:status():has_finished() then
+    ready_tx:close()
+  end
+
+  local ready: string? = nil
+  case ready_rx:receive_result()
+  when message(signal) then
+    ready = signal
+  when closed() then
+    const early_status = worker:join()
+    retired = true
+    case early_status
+    when failed(err) then
+      raise err.error, err.traceback
+    when cancelled(reason) then
+      raise reason
+    when succeeded(val) then
+      raise "child worker exited before signaling active: " .. val
+    else
+      raise "child worker ended before signaling active (" .. early_status:as_string() .. ")"
+    end
+  else
+    raise "unexpected ready channel receive result"
+  end
+
   if ready ~= "active" then
-    raise "unexpected child readiness signal: " .. ready
+    raise "unexpected child readiness signal: " .. (ready or "nil")
   end
 
   -- Hold briefly while the child is parked at hold_rx:receive() so an external
@@ -58,7 +108,7 @@ local function run_cancellation_demo()
   worker:cancel(async.CancellationReason.simple("demo-cancel"))
 
   const status = worker:join()
-  joined = true
+  retired = true
   case status
   when cancelled(reason) then
     case reason
