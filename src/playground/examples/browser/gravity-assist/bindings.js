@@ -67,7 +67,7 @@ export default function createBindings(host) {
     light_directional: (hex, intensity) => new THREE.DirectionalLight(Number(hex), intensity),
     light_point: (hex, intensity, dist) => new THREE.PointLight(Number(hex), intensity, dist),
     texture_rgba(w, h, bytes, repeatX) {
-      const tex = new THREE.DataTexture(new Uint8Array(bytes), Number(w), Number(h), THREE.RGBAFormat);
+      const tex = new THREE.DataTexture(bytes, Number(w), Number(h), THREE.RGBAFormat);
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.magFilter = tex.minFilter = THREE.LinearFilter;
       tex.wrapS = repeatX ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;

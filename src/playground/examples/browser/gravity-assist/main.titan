@@ -78,6 +78,22 @@ local function phase_info(phase: orbit.MissionPhase, dv: float): (string, string
   end
 end
 
+local const FLIGHT_AND_CAM_KEYS: const {string} = {
+  "Space", "KeyB", "ShiftLeft", "ShiftRight", "KeyX", "KeyQ", "KeyE",
+  "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
+}
+
+local function is_key_down(keys: {string: boolean}, code: string): boolean
+  local const v? = keys[code]
+  return v == true
+end
+
+local function clear_keys(keys: {string: boolean})
+  for i = 1, #FLIGHT_AND_CAM_KEYS do
+    keys[FLIGHT_AND_CAM_KEYS[i]] = nil
+  end
+end
+
 local record App
   closed: boolean
   const scene: scene_mod.Scene
@@ -97,22 +113,15 @@ local record App
   sim_accum: float
   last_raf_ms: float
   dirty: boolean
+  help_opened_by_key: boolean
 
-  key_prograde: boolean
-  key_retro: boolean
-  key_up: boolean
-  key_down: boolean
-  btn_prograde: boolean
-  btn_retro: boolean
+  const keys_down: {string: boolean}
+  burn_ptr_id: integer?
+  retro_ptr_id: integer?
   burn_pointer_used: boolean
   retro_pointer_used: boolean
   pulse_prograde: float
   pulse_retro: float
-
-  cam_left: boolean
-  cam_right: boolean
-  cam_up: boolean
-  cam_down: boolean
   cam_hint_timer: float
 end
 
@@ -124,10 +133,13 @@ local function App:is_flying(): boolean
 end
 
 local function App:sync_controls()
-  self.ctrl.prograde = self.key_prograde or self.btn_prograde or self.pulse_prograde > 0.0
-  self.ctrl.retrograde = self.key_retro or self.btn_retro or self.pulse_retro > 0.0
-  self.ctrl.normal_up = self.key_up
-  self.ctrl.normal_down = self.key_down
+  local const kd = self.keys_down
+  self.ctrl.prograde = is_key_down(kd, "Space") or is_key_down(kd, "KeyB")
+    or self.burn_ptr_id ~= nil or self.pulse_prograde > 0.0
+  self.ctrl.retrograde = is_key_down(kd, "ShiftLeft") or is_key_down(kd, "ShiftRight")
+    or is_key_down(kd, "KeyX") or self.retro_ptr_id ~= nil or self.pulse_retro > 0.0
+  self.ctrl.normal_up = is_key_down(kd, "KeyQ")
+  self.ctrl.normal_down = is_key_down(kd, "KeyE")
 end
 
 local function App:active_burn_mode(): integer
@@ -139,7 +151,7 @@ local function App:active_burn_mode(): integer
   return 0
 end
 
-local function App:refresh_thruster()
+local function App:sync_thruster_hud()
   self:sync_controls()
   local const want = self.ctrl.prograde or self.ctrl.retrograde or self.ctrl.normal_up or self.ctrl.normal_down
   if self:is_flying() and want then
@@ -151,6 +163,10 @@ local function App:refresh_thruster()
   else
     self.hud:set_thruster("idle", "THRUST: IDLE")
   end
+end
+
+local function App:refresh_thruster()
+  self:sync_thruster_hud()
   self.scene:sync_plume(self.craft.pos, self.craft.vel, self:active_burn_mode())
 end
 
@@ -164,9 +180,11 @@ local function App:sync_guide()
 end
 
 local function App:render_now(animate_spins: boolean)
-  self:refresh_thruster()
+  self:sync_thruster_hud()
   local tag, phase_note = phase_info(self.craft.phase, self.craft.dv_gain)
-  local const cam_active = self.cam_left or self.cam_right or self.cam_up or self.cam_down
+  local const kd = self.keys_down
+  local const cam_active = is_key_down(kd, "ArrowLeft") or is_key_down(kd, "ArrowRight")
+    or is_key_down(kd, "ArrowUp") or is_key_down(kd, "ArrowDown")
     or self.cam_hint_timer > 0.0 or self.scene:is_dragging()
   local const note = cam_active and "CAMERA ORBIT (Space/Shift = Burn/Retro)" or phase_note
   local const hud_text = strings.format("%s | v %.2f | Δv %+.2f | Titan %.1f | Fuel %.0f%%",
@@ -177,13 +195,26 @@ local function App:render_now(animate_spins: boolean)
 end
 
 local function App:clear_all_holds()
-  self.key_prograde = false; self.key_retro = false; self.key_up = false; self.key_down = false
-  self.btn_prograde = false; self.btn_retro = false
+  clear_keys(self.keys_down)
+  self.burn_ptr_id = nil; self.retro_ptr_id = nil
   self.pulse_prograde = 0.0; self.pulse_retro = 0.0
-  self.cam_left = false; self.cam_right = false; self.cam_up = false; self.cam_down = false
-  self.scene:end_drag()
+  self.scene:clear_drag()
   self.hud:set_canvas_cursor("grab")
   self:refresh_thruster()
+end
+
+local function App:open_help(by_key: boolean)
+  if self.hud:is_help_open() then return end
+  self.help_opened_by_key = by_key
+  self:clear_all_holds()
+  self.hud:set_help_open(true, false)
+end
+
+local function App:close_help()
+  if not self.hud:is_help_open() then return end
+  local const to_canvas = self.help_opened_by_key
+  self.help_opened_by_key = false
+  self.hud:set_help_open(false, to_canvas)
 end
 
 local function App:select_preset(index: integer)
@@ -193,7 +224,7 @@ local function App:select_preset(index: integer)
   self.sim_accum = 0.0; self.playing = true
   self.hud:dismiss_play_button(); self.hud:set_active_preset(index); self.hud:sync_sliders(self.plan)
   self.scene:configure_gate(self.plan.gate, orbit.GATE_RADIUS)
-  self.scene:reset_trail(); self.scene:append_trail(self.craft.pos, self.craft.dv_gain)
+  self.scene:reset_trail()
   self:sync_guide(); self:render_now(false)
 end
 
@@ -208,7 +239,7 @@ local function App:launch_mission()
   self.craft = orbit.Craft.from_plan(self.plan, true)
   self.sim_accum = 0.0; self.playing = true
   self.hud:dismiss_play_button()
-  self.scene:reset_trail(); self.scene:append_trail(self.craft.pos, self.craft.dv_gain)
+  self.scene:reset_trail()
   self:render_now(false)
 end
 
@@ -224,52 +255,42 @@ local function App:on_slider_change(index: integer, raw_text: string)
 end
 
 local function App:on_key(ev_type: string, code: string, key: string,
-                          repeat_key: boolean, tag: string, ignored: boolean)
+                          repeat_key: boolean, ignored: boolean)
   if ev_type == "keyup" then
-    if code == "Space" or code == "KeyB" then self.key_prograde = false
-    elseif code == "ShiftLeft" or code == "ShiftRight" or code == "KeyX" then self.key_retro = false
-    elseif code == "KeyQ" then self.key_up = false
-    elseif code == "KeyE" then self.key_down = false
-    elseif code == "ArrowLeft" then self.cam_left = false
-    elseif code == "ArrowRight" then self.cam_right = false
-    elseif code == "ArrowUp" then self.cam_up = false
-    elseif code == "ArrowDown" then self.cam_down = false end
-    self:refresh_thruster(); self.dirty = true
-    if not self.playing then self:render_now(false) end
+    if is_key_down(self.keys_down, code) then
+      self.keys_down[code] = nil
+      self:refresh_thruster(); self.dirty = true
+      if not self.playing then self:render_now(false) end
+    end
     return
   end
 
   if ev_type ~= "keydown" then return end
-  if key == "?" then
-    if (not ignored or tag == "BUTTON") and not repeat_key then
-      self.hud:set_help_open(not self.hud:is_help_open())
-    end
+  if self.hud:is_help_open() then
+    if key == "?" and not repeat_key then self:close_help() end
     return
   end
   if ignored then return end
-  if code == "Space" or code == "KeyB" then
-    self.key_prograde = true; self.playing = true; self.hud:dismiss_play_button()
-    self:refresh_thruster(); self.dirty = true
-  elseif code == "ShiftLeft" or code == "ShiftRight" or code == "KeyX" then
-    self.key_retro = true; self.playing = true; self.hud:dismiss_play_button()
-    self:refresh_thruster(); self.dirty = true
-  elseif code == "KeyQ" then
-    self.key_up = true; self.playing = true; self.hud:dismiss_play_button()
-    self:refresh_thruster(); self.dirty = true
-  elseif code == "KeyE" then
-    self.key_down = true; self.playing = true; self.hud:dismiss_play_button()
+  if key == "?" then
+    if not repeat_key then self:open_help(true) end
+    return
+  end
+
+  if code == "Space" or code == "KeyB" or code == "ShiftLeft" or code == "ShiftRight"
+     or code == "KeyX" or code == "KeyQ" or code == "KeyE" then
+    self.keys_down[code] = true; self.playing = true; self.hud:dismiss_play_button()
     self:refresh_thruster(); self.dirty = true
   elseif code == "ArrowLeft" then
-    self.cam_left = true; self.cam_hint_timer = CAM_HINT_SECS
+    self.keys_down[code] = true; self.cam_hint_timer = CAM_HINT_SECS
     self.scene:orbit_by(-0.06, 0.0); self:render_now(false)
   elseif code == "ArrowRight" then
-    self.cam_right = true; self.cam_hint_timer = CAM_HINT_SECS
+    self.keys_down[code] = true; self.cam_hint_timer = CAM_HINT_SECS
     self.scene:orbit_by(0.06, 0.0); self:render_now(false)
   elseif code == "ArrowUp" then
-    self.cam_up = true; self.cam_hint_timer = CAM_HINT_SECS
+    self.keys_down[code] = true; self.cam_hint_timer = CAM_HINT_SECS
     self.scene:orbit_by(0.0, 0.05); self:render_now(false)
   elseif code == "ArrowDown" then
-    self.cam_down = true; self.cam_hint_timer = CAM_HINT_SECS
+    self.keys_down[code] = true; self.cam_hint_timer = CAM_HINT_SECS
     self.scene:orbit_by(0.0, -0.05); self:render_now(false)
   elseif not repeat_key then
     if code == "Enter" then self:launch_mission()
@@ -295,11 +316,12 @@ local function App:on_raf_frame(now_ms: float)
   end
 
   if raw_dt > 0.0 then
+    local const kd = self.keys_down
     local dyaw = 0.0; local dpitch = 0.0
-    if self.cam_left then dyaw = dyaw - 1.5 * raw_dt end
-    if self.cam_right then dyaw = dyaw + 1.5 * raw_dt end
-    if self.cam_up then dpitch = dpitch + 1.1 * raw_dt end
-    if self.cam_down then dpitch = dpitch - 1.1 * raw_dt end
+    if is_key_down(kd, "ArrowLeft") then dyaw = dyaw - 1.5 * raw_dt end
+    if is_key_down(kd, "ArrowRight") then dyaw = dyaw + 1.5 * raw_dt end
+    if is_key_down(kd, "ArrowUp") then dpitch = dpitch + 1.1 * raw_dt end
+    if is_key_down(kd, "ArrowDown") then dpitch = dpitch - 1.1 * raw_dt end
     if dyaw ~= 0.0 or dpitch ~= 0.0 then
       self.scene:orbit_by(dyaw, dpitch); self.cam_hint_timer = CAM_HINT_SECS; self.dirty = true
     end
@@ -348,14 +370,29 @@ end
 local function App:bind_hold_button(b_ptr: Handle, b_clk: Handle, btn: Handle, is_prograde: boolean)
   self.reqs[#self.reqs + 1] = b_ptr:listen(function (...: Value): Value
     local const kind = val_str(...[1])
+    local const pid = val_int(...[5])
     if kind == "pointerdown" then
-      if is_prograde then self.burn_pointer_used = true; self.btn_prograde = true
-      else self.retro_pointer_used = true; self.btn_retro = true end
+      if is_prograde then
+        if self.burn_ptr_id ~= nil then return Value.is_nil() end
+        self.burn_ptr_id = pid; self.burn_pointer_used = true
+      else
+        if self.retro_ptr_id ~= nil then return Value.is_nil() end
+        self.retro_ptr_id = pid; self.retro_pointer_used = true
+      end
       self.playing = true; self.hud:dismiss_play_button(); self.hud:focus_canvas()
+      self:refresh_thruster(); self.dirty = true
     else
-      if is_prograde then self.btn_prograde = false else self.btn_retro = false end
+      if is_prograde then
+        local const cur? = self.burn_ptr_id
+        if cur == nil or cur ~= pid then return Value.is_nil() end
+        self.burn_ptr_id = nil
+      else
+        local const cur? = self.retro_ptr_id
+        if cur == nil or cur ~= pid then return Value.is_nil() end
+        self.retro_ptr_id = nil
+      end
+      self:refresh_thruster(); self.dirty = true
     end
-    self:refresh_thruster(); self.dirty = true
     return Value.is_nil()
   end, ignore_listener_error, Value.is_handle(btn), Value.is_boolean(false), Value.is_boolean(true))
 
@@ -384,12 +421,10 @@ local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
     preset_id = 1, best = 0, plan = plan, craft = craft,
     ctrl = orbit.Controls(false, false, false, false),
     playing = not hud.reduced_motion, show_guide = false, speed_idx = 1,
-    sim_accum = 0.0, last_raf_ms = -1.0, dirty = true,
-    key_prograde = false, key_retro = false, key_up = false, key_down = false,
-    btn_prograde = false, btn_retro = false,
+    sim_accum = 0.0, last_raf_ms = -1.0, dirty = true, help_opened_by_key = false,
+    keys_down = {}, burn_ptr_id = nil, retro_ptr_id = nil,
     burn_pointer_used = false, retro_pointer_used = false,
-    pulse_prograde = 0.0, pulse_retro = 0.0,
-    cam_left = false, cam_right = false, cam_up = false, cam_down = false, cam_hint_timer = 0.0,
+    pulse_prograde = 0.0, pulse_retro = 0.0, cam_hint_timer = 0.0,
   }
   local ok = false
   defer do
@@ -412,8 +447,7 @@ local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
   end
 
   reg(b_key:listen(function (...: Value): Value
-    self:on_key(val_str(...[1]), val_str(...[2]), val_str(...[3]),
-      val_bool(...[4]), val_str(...[6]), val_bool(...[7]))
+    self:on_key(val_str(...[1]), val_str(...[2]), val_str(...[3]), val_bool(...[4]), val_bool(...[7]))
     return Value.is_nil()
   end, ignore_listener_error, Value.is_string(PREVENT_KEY_CODES), Value.is_string(IGNORE_KEY_SELECTOR)))
 
@@ -430,16 +464,19 @@ local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
   reg(b_ptr:listen(function (...: Value): Value
     local const kind = val_str(...[1])
     local const cx = val_float(...[3]); local const cy = val_float(...[4])
+    local const pid = val_int(...[5])
     if kind == "pointerdown" then
-      self.hud:focus_canvas(); self.scene:begin_drag(cx, cy)
-      self.hud:set_canvas_cursor("grabbing"); self.cam_hint_timer = CAM_HINT_SECS; self:render_now(false)
+      if self.scene:begin_drag(pid, cx, cy) then
+        self.hud:focus_canvas(); self.hud:set_canvas_cursor("grabbing")
+        self.cam_hint_timer = CAM_HINT_SECS; self:render_now(false)
+      end
     elseif kind == "pointermove" then
-      if self.scene:move_drag(cx, cy) then
+      if self.scene:move_drag(pid, cx, cy) then
         self.cam_hint_timer = CAM_HINT_SECS; self.dirty = true
         if not self.playing then self:render_now(false) end
       end
-    elseif self.scene:is_dragging() then
-      self.scene:end_drag(); self.hud:set_canvas_cursor("grab"); self.dirty = true
+    elseif self.scene:end_drag(pid) then
+      self.hud:set_canvas_cursor("grab"); self.dirty = true
     end
     return Value.is_nil()
   end, ignore_listener_error, Value.is_handle(hud.canvas), Value.is_boolean(true), Value.is_boolean(true)))
@@ -467,8 +504,10 @@ local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
     local const next_state = not self.scene:is_following()
     self.scene:set_follow(next_state); self.hud:set_follow_enabled(next_state); self:render_now(false)
   end)
-  on_click(hud.btn_help, function () self.hud:set_help_open(not self.hud:is_help_open()) end)
-  on_click(hud.btn_help_close, function () self.hud:set_help_open(false) end)
+  on_click(hud.btn_help, function ()
+    if self.hud:is_help_open() then self:close_help() else self:open_help(false) end
+  end)
+  on_click(hud.btn_help_close, function () self:close_help() end)
 
   local const play_btn? = hud.btn_play
   if play_btn then
@@ -492,7 +531,7 @@ local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
   hud:set_active_preset(1); hud:sync_sliders(plan)
   hud:set_speed_label(SPEED_LABELS[1]); hud:set_guide_enabled(false); hud:set_follow_enabled(false)
   scene:configure_gate(plan.gate, orbit.GATE_RADIUS); scene:hide_guide()
-  scene:reset_trail(); scene:append_trail(craft.pos, craft.dv_gain)
+  scene:reset_trail()
   self:render_now(false)
   ok = true
   return self

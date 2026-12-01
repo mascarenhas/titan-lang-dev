@@ -357,7 +357,7 @@ record Scene
   local ship_x: float
   local ship_y: float
   local ship_z: float
-  local drag_active: boolean
+  local drag_ptr_id: integer?
   local drag_x: float
   local drag_y: float
 end
@@ -450,7 +450,7 @@ function Scene.open(): Scene
     last_cam_x = -9999.0, last_cam_y = -9999.0, last_cam_z = -9999.0,
     last_cam_tx = -9999.0, last_cam_ty = -9999.0, last_cam_tz = -9999.0,
     follow_ship = false, ship_x = orbit.LAUNCH_R, ship_y = 0.0, ship_z = 0.0,
-    drag_active = false, drag_x = 0.0, drag_y = 0.0,
+    drag_ptr_id = nil, drag_x = 0.0, drag_y = 0.0,
   }
   self:apply_camera()
   ok = true
@@ -510,14 +510,27 @@ end
 
 function Scene:set_follow(on: boolean) self.follow_ship = on end
 function Scene:is_following(): boolean return self.follow_ship end
-function Scene:begin_drag(x: float, y: float) self.drag_active = true; self.drag_x = x; self.drag_y = y end
-function Scene:end_drag() self.drag_active = false end
-function Scene:is_dragging(): boolean return self.drag_active end
+function Scene:begin_drag(pointer_id: integer, x: float, y: float): boolean
+  if self.drag_ptr_id ~= nil then return false end
+  self.drag_ptr_id = pointer_id; self.drag_x = x; self.drag_y = y
+  return true
+end
+
+function Scene:end_drag(pointer_id: integer): boolean
+  local const cur? = self.drag_ptr_id
+  if cur == nil or cur ~= pointer_id then return false end
+  self.drag_ptr_id = nil
+  return true
+end
+
+function Scene:clear_drag() self.drag_ptr_id = nil end
+function Scene:is_dragging(): boolean return self.drag_ptr_id ~= nil end
 function Scene:trigger_assist_pulse() self.halo_pulse = 1.0 end
 function Scene:trigger_intercept_pulse() self.gate_pulse = 1.0 end
 
-function Scene:move_drag(x: float, y: float): boolean
-  if not self.drag_active then return false end
+function Scene:move_drag(pointer_id: integer, x: float, y: float): boolean
+  local const cur? = self.drag_ptr_id
+  if cur == nil or cur ~= pointer_id then return false end
   self:orbit_by(-(x - self.drag_x) * 0.008, (y - self.drag_y) * 0.008)
   self.drag_x = x; self.drag_y = y
   return true

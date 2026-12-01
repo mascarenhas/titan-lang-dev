@@ -160,9 +160,9 @@ local function build_help_modal(db: DomBuilder, root: Handle): (Handle, Handle)
   db.b_attr:call(Value.is_handle(overlay), Value.is_string("id"), Value.is_string("ga-help-modal"))
   db.b_attr:call(Value.is_handle(overlay), Value.is_string("data-role"), Value.is_string("help-overlay"))
   db.b_attr:call(Value.is_handle(overlay), Value.is_string("role"), Value.is_string("dialog"))
+  db.b_attr:call(Value.is_handle(overlay), Value.is_string("aria-modal"), Value.is_string("true"))
   db.b_attr:call(Value.is_handle(overlay), Value.is_string("aria-label"), Value.is_string("Gravity Assist Help"))
   db.b_attr:call(Value.is_handle(overlay), Value.is_string("aria-hidden"), Value.is_string("true"))
-
   local const card = db:el("div", "ga-help-card")
   local const head = db:el("div", "ga-help-head")
   local const title = db:el("span", "ga-help-title")
@@ -198,6 +198,7 @@ record Hud
   local const b_dom_set_text: Handle
   local const b_dom_set_attr: Handle
   local const b_dom_set_prop_str: Handle
+  local const b_dom_set_prop_bool: Handle
   local const b_dom_set_css: Handle
   local const b_dom_remove: Handle
   local const b_dom_focus: Handle
@@ -229,9 +230,9 @@ record Hud
   local const help_overlay: Handle
   local const sliders: {SliderDom}
   local const preset_btns: {Handle}
+  local const bg_elements: {Handle}
   local const mounted_roots: {Handle}
   local const owned_handles: {Handle}
-
   local help_open: boolean
   local play_removed: boolean
   local last_hud_text: string
@@ -251,6 +252,7 @@ function Hud.open(): Hud
   local const b_text = bind_list(retained, "dom_set_text")
   local const b_attr = bind_list(retained, "dom_set_attr")
   local const b_prop_str = bind_list(retained, "dom_set_prop_str")
+  local const b_prop_bool = bind_list(retained, "dom_set_prop_bool")
   local const b_css = bind_list(retained, "dom_set_css")
   local const b_remove = bind_list(retained, "dom_remove")
   local const b_focus = bind_list(retained, "dom_focus")
@@ -361,12 +363,15 @@ function Hud.open(): Hud
   mounted[#mounted + 1] = controls_panel
 
   local help_overlay, btn_help_close = build_help_modal(db, root)
+  b_prop_bool:call(Value.is_handle(help_overlay), Value.is_string("inert"), Value.is_boolean(true))
+  b_css:call(Value.is_handle(help_overlay), Value.is_string("display:none;"))
   mounted[#mounted + 1] = help_overlay
 
   ok = true
   return Hud {
     closed = false, reduced_motion = reduced,
-    b_dom_set_text = b_text, b_dom_set_attr = b_attr, b_dom_set_prop_str = b_prop_str,
+    b_dom_set_text = b_text, b_dom_set_attr = b_attr,
+    b_dom_set_prop_str = b_prop_str, b_dom_set_prop_bool = b_prop_bool,
     b_dom_set_css = b_css, b_dom_remove = b_remove, b_dom_focus = b_focus,
     canvas = canvas, btn_preset1 = btn_preset1, btn_preset2 = btn_preset2, btn_preset3 = btn_preset3,
     btn_launch = btn_launch, btn_burn = btn_burn, btn_retro = btn_retro, btn_restart = btn_restart,
@@ -378,6 +383,7 @@ function Hud.open(): Hud
     best_badge = best_badge, help_overlay = help_overlay,
     sliders = { s_angle, s_speed, s_pitch, s_phase },
     preset_btns = { btn_preset1, btn_preset2, btn_preset3 },
+    bg_elements = { top_bar, canvas, note_line, controls_panel },
     mounted_roots = mounted, owned_handles = handles,
     help_open = false, play_removed = false,
     last_hud_text = "", last_thruster_state = "idle", last_thruster_text = "THRUST: IDLE",
@@ -388,11 +394,16 @@ end
 function Hud:close()
   if self.closed then return end
   self.closed = true
+  if self.help_open then
+    self.b_dom_set_prop_bool:call(Value.is_handle(self.canvas), Value.is_string("inert"), Value.is_boolean(false))
+    self.b_dom_set_attr:call(Value.is_handle(self.canvas), Value.is_string("aria-hidden"), Value.is_nil())
+  end
   for i = #self.mounted_roots, 1, -1 do
     self.b_dom_remove:call(Value.is_handle(self.mounted_roots[i]))
   end
   close_handles(self.owned_handles)
-  self.b_dom_set_text:close(); self.b_dom_set_attr:close(); self.b_dom_set_prop_str:close()
+  self.b_dom_set_text:close(); self.b_dom_set_attr:close()
+  self.b_dom_set_prop_str:close(); self.b_dom_set_prop_bool:close()
   self.b_dom_set_css:close(); self.b_dom_remove:close(); self.b_dom_focus:close()
 end
 
@@ -448,13 +459,24 @@ function Hud:set_follow_enabled(on: boolean)
   self.b_dom_set_text:call(Value.is_handle(self.btn_follow), Value.is_string(on and "◎ Follow Probe" or "◎ Orbit Saturn"))
 end
 
-function Hud:set_help_open(open: boolean)
+function Hud:set_help_open(open: boolean, return_to_canvas: boolean)
   if open == self.help_open then return end
   self.help_open = open
+  for i = 1, #self.bg_elements do
+    local const bg = self.bg_elements[i]
+    self.b_dom_set_prop_bool:call(Value.is_handle(bg), Value.is_string("inert"), Value.is_boolean(open))
+    self.b_dom_set_attr:call(Value.is_handle(bg), Value.is_string("aria-hidden"),
+      open and Value.is_string("true") or Value.is_nil())
+  end
+  self.b_dom_set_prop_bool:call(Value.is_handle(self.help_overlay), Value.is_string("inert"), Value.is_boolean(not open))
   self.b_dom_set_css:call(Value.is_handle(self.help_overlay), Value.is_string(open and "display:flex;" or "display:none;"))
   self.b_dom_set_attr:call(Value.is_handle(self.help_overlay), Value.is_string("aria-hidden"), Value.is_string(open and "false" or "true"))
   self.b_dom_set_attr:call(Value.is_handle(self.btn_help), Value.is_string("aria-expanded"), Value.is_string(open and "true" or "false"))
-  self.b_dom_focus:call(Value.is_handle(open and self.btn_help_close or self.btn_help))
+  if open then
+    self.b_dom_focus:call(Value.is_handle(self.btn_help_close))
+  else
+    self.b_dom_focus:call(Value.is_handle(return_to_canvas and self.canvas or self.btn_help))
+  end
 end
 
 function Hud:set_thruster(state: string, text: string)
