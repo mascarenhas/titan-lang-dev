@@ -216,7 +216,17 @@ function Renderer.open(): Renderer
   local ok = false
   const handles: {browser.BrowserHandle} = {}
   local art_ref: assets.Assets? = nil
+  local remove_ref: browser.BrowserHandle? = nil
+  local hud_attached: browser.BrowserHandle? = nil
+  local controls_attached: browser.BrowserHandle? = nil
   defer if not ok then
+    const rem? = remove_ref
+    if rem ~= nil then
+      const ca? = controls_attached
+      if ca ~= nil then rem:call(Val.is_handle(ca)) catch end
+      const ha? = hud_attached
+      if ha ~= nil then rem:call(Val.is_handle(ha)) catch end
+    end
     const a? = art_ref
     if a ~= nil then a:close() end
     for i = #handles, 1, -1 do handles[i]:close() end
@@ -236,6 +246,7 @@ function Renderer.open(): Renderer
   const b_append = track(browser.binding("dom_append"))
   const b_prepend = track(browser.binding("dom_prepend"))
   const b_remove = track(browser.binding("dom_remove"))
+  remove_ref = b_remove
   const b_focus = track(browser.binding("dom_focus"))
 
   const b_get_2d = track(browser.binding("canvas_get_2d"))
@@ -313,13 +324,15 @@ function Renderer.open(): Renderer
   b_append:call(Val.is_handle(controls_bar), Val.is_handle(btn_right))
   b_append:call(Val.is_handle(controls_bar), Val.is_handle(btn_restart))
 
-  b_prepend:call(Val.is_handle(root_el), Val.is_handle(hud_el))
-  b_append:call(Val.is_handle(root_el), Val.is_handle(controls_bar))
-
   const pool: {Particle} = {}
   for i = 1, MAX_PARTICLES do
     pool[i] = Particle(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, COLOR_AMBER)
   end
+
+  b_prepend:call(Val.is_handle(root_el), Val.is_handle(hud_el))
+  hud_attached = hud_el
+  b_append:call(Val.is_handle(root_el), Val.is_handle(controls_bar))
+  controls_attached = controls_bar
 
   ok = true
   return Renderer {
@@ -671,9 +684,9 @@ function Renderer:close()
   if self.closed then return end
   self.closed = true
 
-  -- Remove Titan-mounted DOM chrome before closing handles.
-  self.dom_remove:call(Val.is_handle(self.hud_el))
-  self.dom_remove:call(Val.is_handle(self.controls_bar))
+  -- Remove Titan-mounted DOM chrome before closing handles without masking errors.
+  do self.dom_remove:call(Val.is_handle(self.hud_el)) catch end
+  do self.dom_remove:call(Val.is_handle(self.controls_bar)) catch end
   self.btn_play = nil
 
   self.art:close()

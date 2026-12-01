@@ -15,16 +15,54 @@ local const PREVENT_KEYS: string = "ArrowLeft,KeyA,ArrowRight,KeyD,ArrowUp,KeyW,
 local const IGNORE_SELECTOR: string = "input,button,select,textarea,[contenteditable]"
 local const TAP_PULSE_S: float = 0.18
 
+local record PointerHold
+  active: {integer: boolean}
+  count: integer
+  latch: integer
+end
+
+local function PointerHold.new(): PointerHold
+  return { active = {}, count = 0, latch = 0 }
+end
+
+local function PointerHold:press(pointer_id: integer)
+  if self.active[pointer_id] == nil then
+    self.active[pointer_id] = true
+    self.count = self.count + 1
+  end
+  self.latch = 2
+end
+
+local function PointerHold:release(pointer_id: integer)
+  if self.active[pointer_id] ~= nil then
+    self.active[pointer_id] = nil
+    if self.count > 0 then self.count = self.count - 1 end
+  end
+end
+
+local function PointerHold:tick_latch()
+  if self.count == 0 and self.latch > 0 then
+    self.latch = self.latch - 1
+  end
+end
+
+local function PointerHold:clear()
+  self.active = {}
+  self.count = 0
+  self.latch = 0
+end
+
 local record InputState
-  key_left: boolean
-  key_right: boolean
-  key_thrust: boolean
-  ptr_left: boolean
-  ptr_right: boolean
-  ptr_thrust: boolean
-  latch_left: integer
-  latch_right: integer
-  latch_thrust: integer
+  key_arrow_left: boolean
+  key_a: boolean
+  key_arrow_right: boolean
+  key_d: boolean
+  key_arrow_up: boolean
+  key_w: boolean
+  key_space: boolean
+  const ptr_left: PointerHold
+  const ptr_right: PointerHold
+  const ptr_thrust: PointerHold
   pulse_left: float
   pulse_right: float
   pulse_thrust: float
@@ -35,24 +73,26 @@ end
 
 local function InputState.new(playing: boolean): InputState
   return {
-    key_left = false, key_right = false, key_thrust = false,
-    ptr_left = false, ptr_right = false, ptr_thrust = false,
-    latch_left = 0, latch_right = 0, latch_thrust = 0,
+    key_arrow_left = false, key_a = false,
+    key_arrow_right = false, key_d = false,
+    key_arrow_up = false, key_w = false, key_space = false,
+    ptr_left = PointerHold(), ptr_right = PointerHold(), ptr_thrust = PointerHold(),
     pulse_left = 0.0, pulse_right = 0.0, pulse_thrust = 0.0,
     reset_requested = false, playing = playing, focus_lost = false,
   }
 end
 
 local function InputState:clear_held()
-  self.key_left = false
-  self.key_right = false
-  self.key_thrust = false
-  self.ptr_left = false
-  self.ptr_right = false
-  self.ptr_thrust = false
-  self.latch_left = 0
-  self.latch_right = 0
-  self.latch_thrust = 0
+  self.key_arrow_left = false
+  self.key_a = false
+  self.key_arrow_right = false
+  self.key_d = false
+  self.key_arrow_up = false
+  self.key_w = false
+  self.key_space = false
+  self.ptr_left:clear()
+  self.ptr_right:clear()
+  self.ptr_thrust:clear()
   self.pulse_left = 0.0
   self.pulse_right = 0.0
   self.pulse_thrust = 0.0
@@ -120,17 +160,21 @@ local function bind_hold_control(
   renderer: render.Renderer,
   reqs: {browser.BrowserRequest},
   btn: browser.BrowserHandle,
-  on_down: function (): (),
-  on_up: function (): (),
+  on_down: function (integer): (),
+  on_up: function (integer): (),
   on_click: function (integer): ()
 )
   reqs[#reqs + 1] = renderer.on_pointer:listen(function (...: Val): Val
     const ev_type = string_arg(...[1])
+    const button = int_arg(...[2])
+    const pointer_id = int_arg(...[5])
     if ev_type == "pointerdown" then
-      on_down()
-      renderer:focus_canvas()
+      if button == 0 then
+        on_down(pointer_id)
+        renderer:focus_canvas()
+      end
     elseif ev_type == "pointerup" or ev_type == "pointerleave" or ev_type == "pointercancel" then
-      on_up()
+      on_up(pointer_id)
     end
     return Val.is_nil()
   end, ignore_failure, Val.is_handle(btn), Val.is_boolean(false), Val.is_boolean(true))
@@ -166,22 +210,27 @@ function main(_args: {string}): integer
     const ignored = bool_arg(...[7])
 
     if ev_type == "keyup" then
-      if code == "ArrowLeft" or code == "KeyA" then input.key_left = false
-      elseif code == "ArrowRight" or code == "KeyD" then input.key_right = false
-      elseif code == "ArrowUp" or code == "KeyW" or code == "Space" then input.key_thrust = false end
+      if code == "ArrowLeft" then input.key_arrow_left = false
+      elseif code == "KeyA" then input.key_a = false
+      elseif code == "ArrowRight" then input.key_arrow_right = false
+      elseif code == "KeyD" then input.key_d = false
+      elseif code == "ArrowUp" then input.key_arrow_up = false
+      elseif code == "KeyW" then input.key_w = false
+      elseif code == "Space" then input.key_space = false end
     elseif ev_type == "keydown" then
       if code == "Space" or code == "Enter" then
-        input.latch_left = 0
-        input.latch_right = 0
-        input.latch_thrust = 0
+        input.ptr_left.latch = 0
+        input.ptr_right.latch = 0
+        input.ptr_thrust.latch = 0
       end
       if ignored then return Val.is_nil() end
-      if code == "ArrowLeft" or code == "KeyA" then
-        input.key_left = true; input.playing = true
-      elseif code == "ArrowRight" or code == "KeyD" then
-        input.key_right = true; input.playing = true
-      elseif code == "ArrowUp" or code == "KeyW" or code == "Space" then
-        input.key_thrust = true; input.playing = true
+      if code == "ArrowLeft" then input.key_arrow_left = true; input.playing = true
+      elseif code == "KeyA" then input.key_a = true; input.playing = true
+      elseif code == "ArrowRight" then input.key_arrow_right = true; input.playing = true
+      elseif code == "KeyD" then input.key_d = true; input.playing = true
+      elseif code == "ArrowUp" then input.key_arrow_up = true; input.playing = true
+      elseif code == "KeyW" then input.key_w = true; input.playing = true
+      elseif code == "Space" then input.key_space = true; input.playing = true
       elseif code == "KeyR" and not repeat_key then
         input.reset_requested = true; input.playing = true
       end
@@ -204,30 +253,30 @@ function main(_args: {string}): integer
   end, ignore_failure, Val.is_handle(renderer.canvas), Val.is_boolean(false), Val.is_boolean(false))
 
   bind_hold_control(renderer, reqs, renderer.btn_left,
-    function () input.ptr_left = true; input.latch_left = 2; input.playing = true end,
-    function () input.ptr_left = false end,
+    function (pid: integer) input.ptr_left:press(pid); input.playing = true end,
+    function (pid: integer) input.ptr_left:release(pid) end,
     function (detail: integer)
       input.playing = true
-      if detail == 0 and input.latch_left == 0 then input.pulse_left = TAP_PULSE_S end
-      input.latch_left = 0
+      if detail == 0 and input.ptr_left.latch == 0 then input.pulse_left = TAP_PULSE_S end
+      input.ptr_left.latch = 0
     end)
 
   bind_hold_control(renderer, reqs, renderer.btn_thrust,
-    function () input.ptr_thrust = true; input.latch_thrust = 2; input.playing = true end,
-    function () input.ptr_thrust = false end,
+    function (pid: integer) input.ptr_thrust:press(pid); input.playing = true end,
+    function (pid: integer) input.ptr_thrust:release(pid) end,
     function (detail: integer)
       input.playing = true
-      if detail == 0 and input.latch_thrust == 0 then input.pulse_thrust = TAP_PULSE_S end
-      input.latch_thrust = 0
+      if detail == 0 and input.ptr_thrust.latch == 0 then input.pulse_thrust = TAP_PULSE_S end
+      input.ptr_thrust.latch = 0
     end)
 
   bind_hold_control(renderer, reqs, renderer.btn_right,
-    function () input.ptr_right = true; input.latch_right = 2; input.playing = true end,
-    function () input.ptr_right = false end,
+    function (pid: integer) input.ptr_right:press(pid); input.playing = true end,
+    function (pid: integer) input.ptr_right:release(pid) end,
     function (detail: integer)
       input.playing = true
-      if detail == 0 and input.latch_right == 0 then input.pulse_right = TAP_PULSE_S end
-      input.latch_right = 0
+      if detail == 0 and input.ptr_right.latch == 0 then input.pulse_right = TAP_PULSE_S end
+      input.ptr_right.latch = 0
     end)
 
   reqs[#reqs + 1] = renderer.on_click:listen(function (...: Val): Val
@@ -289,13 +338,13 @@ function main(_args: {string}): integer
         end
         last_raf_ms = now_ms
 
-        if not input.ptr_left and input.latch_left > 0 then input.latch_left = input.latch_left - 1 end
-        if not input.ptr_right and input.latch_right > 0 then input.latch_right = input.latch_right - 1 end
-        if not input.ptr_thrust and input.latch_thrust > 0 then input.latch_thrust = input.latch_thrust - 1 end
+        input.ptr_left:tick_latch()
+        input.ptr_right:tick_latch()
+        input.ptr_thrust:tick_latch()
 
-        ctrl.left = input.key_left or input.ptr_left or input.pulse_left > 0.0
-        ctrl.right = input.key_right or input.ptr_right or input.pulse_right > 0.0
-        ctrl.thrust = input.key_thrust or input.ptr_thrust or input.pulse_thrust > 0.0
+        ctrl.left = input.key_arrow_left or input.key_a or input.ptr_left.count > 0 or input.pulse_left > 0.0
+        ctrl.right = input.key_arrow_right or input.key_d or input.ptr_right.count > 0 or input.pulse_right > 0.0
+        ctrl.thrust = input.key_arrow_up or input.key_w or input.key_space or input.ptr_thrust.count > 0 or input.pulse_thrust > 0.0
         ctrl.reset = input.reset_requested
         input.reset_requested = false
 

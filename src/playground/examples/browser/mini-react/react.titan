@@ -125,6 +125,8 @@ end
 -- Titan-mounted application shell (`<style>`, `.mr-stage`, `.mr-app`, `.mr-status`).
 local record Shell
   const host_root: browser.BrowserHandle
+  const style_el: browser.BrowserHandle
+  const stage_el: browser.BrowserHandle
   const app_root: browser.BrowserHandle
   const status_text: browser.BrowserHandle
   const handles: {browser.BrowserHandle}
@@ -133,7 +135,17 @@ end
 local function Shell.mount(dom: Dom): Shell
   local ok = false
   const handles: {browser.BrowserHandle} = {}
+  local host_root_ref: browser.BrowserHandle? = nil
+  local style_attached: browser.BrowserHandle? = nil
+  local stage_attached: browser.BrowserHandle? = nil
   defer if not ok then
+    const hr? = host_root_ref
+    if hr ~= nil then
+      const stg? = stage_attached
+      if stg ~= nil then dom.remove:call(Value.is_handle(hr), Value.is_handle(stg)) catch end
+      const sty? = style_attached
+      if sty ~= nil then dom.remove:call(Value.is_handle(hr), Value.is_handle(sty)) catch end
+    end
     for i = #handles, 1, -1 do handles[i]:close() end
   end
   const track = function (h: browser.BrowserHandle): browser.BrowserHandle
@@ -143,7 +155,7 @@ local function Shell.mount(dom: Dom): Shell
   const nil_v = Value.is_nil()
 
   const host_root = track(expect_handle(dom.root:call()))
-  dom.clear:call(Value.is_handle(host_root))
+  host_root_ref = host_root
 
   const style_el = track(expect_handle(dom.element:call(Value.is_string("style"))))
   const style_text = track(expect_handle(dom.text:call(Value.is_string(styles.CSS))))
@@ -165,14 +177,18 @@ local function Shell.mount(dom: Dom): Shell
   dom.insert:call(Value.is_handle(stage_el), Value.is_handle(app_root), nil_v)
   dom.insert:call(Value.is_handle(stage_el), Value.is_handle(status_el), nil_v)
   dom.insert:call(Value.is_handle(host_root), Value.is_handle(style_el), nil_v)
+  style_attached = style_el
   dom.insert:call(Value.is_handle(host_root), Value.is_handle(stage_el), nil_v)
+  stage_attached = stage_el
 
   ok = true
-  return Shell(host_root, app_root, status_text, handles)
+  return Shell(host_root, style_el, stage_el, app_root, status_text, handles)
 end
 
 local function Shell:close(dom: Dom)
-  dom.clear:call(Value.is_handle(self.host_root))
+  do dom.clear:call(Value.is_handle(self.stage_el)) catch end
+  do dom.remove:call(Value.is_handle(self.host_root), Value.is_handle(self.stage_el)) catch end
+  do dom.remove:call(Value.is_handle(self.host_root), Value.is_handle(self.style_el)) catch end
   for i = #self.handles, 1, -1 do
     self.handles[i]:close()
   end
@@ -189,7 +205,7 @@ local record Mounted
   const dom: browser.BrowserHandle
   vnode: VNode
   const listeners: {string: ActiveListener}
-  children: {Mounted}
+  const children: {Mounted}
   is_checkbox: boolean
   dom_value: string?
   dom_checked: boolean?
@@ -562,20 +578,30 @@ local function mount(dom: Dom, vnode: VNode): (Mounted, integer)
   when element { tag, props, listeners, children } then
     const node = expect_handle(dom.element:call(Value.is_string(tag)))
     const mounted = Mounted(node, vnode, {}, {}, false, nil, nil)
+    local ok = false
+    defer if not ok then
+      unmount(mounted)
+    end
     local ops = 1
     for i = 1, #props do
       ops = ops + apply_prop(dom, mounted, props[i].name, props[i].value)
     end
     for i = 1, #listeners do
       const item = listeners[i]
+      const prev_listener? = mounted.listeners[item.event]
+      if prev_listener ~= nil then
+        prev_listener.alive = false
+        prev_listener.request:close()
+      end
       mounted.listeners[item.event] = attach_listener(dom, mounted, item.event, item.handler)
     end
     for i = 1, #children do
       const child, child_ops = mount(dom, children[i])
-      dom.insert:call(Value.is_handle(node), Value.is_handle(child.dom), Value.is_nil())
       mounted.children[i] = child
+      dom.insert:call(Value.is_handle(node), Value.is_handle(child.dom), Value.is_nil())
       ops = ops + child_ops + 1
     end
+    ok = true
     return mounted, ops
   end
 end
@@ -643,6 +669,18 @@ local function diff_listeners(
   end
 end
 
+local function mount_and_append(dom: Dom, parent: Mounted, vnode: VNode): integer
+  const child, child_ops = mount(dom, vnode)
+  local ok = false
+  defer if not ok then
+    unmount(child)
+  end
+  dom.insert:call(Value.is_handle(parent.dom), Value.is_handle(child.dom), Value.is_nil())
+  parent.children[#parent.children + 1] = child
+  ok = true
+  return child_ops + 1
+end
+
 local function replace_node(
   dom: Dom,
   parent: browser.BrowserHandle,
@@ -650,9 +688,20 @@ local function replace_node(
   next_vnode: VNode
 ): (Mounted, integer)
   const fresh, ops = mount(dom, next_vnode)
+  local inserted = false
+  local committed = false
+  defer if not committed then
+    if inserted then
+      dom.remove:call(Value.is_handle(parent), Value.is_handle(fresh.dom))
+    catch
+    end
+    unmount(fresh)
+  end
   dom.insert:call(Value.is_handle(parent), Value.is_handle(fresh.dom), Value.is_handle(prev.dom))
+  inserted = true
   dom.remove:call(Value.is_handle(parent), Value.is_handle(prev.dom))
   unmount(prev)
+  committed = true
   return fresh, ops + 2
 end
 
@@ -664,7 +713,12 @@ local function patch(
 ): (Mounted, integer)
   if prev == nil then
     const fresh, ops = mount(dom, next_vnode)
+    local ok = false
+    defer if not ok then
+      unmount(fresh)
+    end
     dom.insert:call(Value.is_handle(parent), Value.is_handle(fresh.dom), Value.is_nil())
+    ok = true
     return fresh, ops + 1
   end
 
@@ -689,30 +743,27 @@ local function patch(
         local ops = diff_props(dom, prev, old_props, new_props)
         diff_listeners(dom, prev, new_listeners)
 
-        const old_kids = prev.children
-        local shared = #old_kids
+        local shared = #prev.children
         if #new_children < shared then shared = #new_children end
 
-        const updated: {Mounted} = {}
         for i = 1, shared do
-          const child, child_ops = patch(dom, prev.dom, old_kids[i], new_children[i])
-          updated[i] = child
+          const child, child_ops = patch(dom, prev.dom, prev.children[i], new_children[i])
+          prev.children[i] = child
           ops = ops + child_ops
         end
         for i = shared + 1, #new_children do
-          const child, child_ops = mount(dom, new_children[i])
-          dom.insert:call(Value.is_handle(prev.dom), Value.is_handle(child.dom), Value.is_nil())
-          updated[i] = child
-          ops = ops + child_ops + 1
+          ops = ops + mount_and_append(dom, prev, new_children[i])
         end
-        for i = shared + 1, #old_kids do
-          dom.remove:call(Value.is_handle(prev.dom), Value.is_handle(old_kids[i].dom))
-          unmount(old_kids[i])
+        while #prev.children > #new_children do
+          const idx = #prev.children
+          const stale = prev.children[idx]
+          dom.remove:call(Value.is_handle(prev.dom), Value.is_handle(stale.dom))
+          prev.children[idx] = nil
+          unmount(stale)
           ops = ops + 1
         end
 
         prev.vnode = next_vnode
-        prev.children = updated
         return prev, ops
       end
     end
