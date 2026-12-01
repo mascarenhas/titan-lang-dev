@@ -124,6 +124,26 @@ function isExternalOrDataUri(raw) {
   );
 }
 
+function parseHeadersRules(text) {
+  const rules = new Map();
+  let current = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (!/^\s/.test(rawLine)) {
+      current = rules.get(trimmed) ?? new Map();
+      rules.set(trimmed, current);
+      continue;
+    }
+    if (!current || trimmed.startsWith("!")) continue;
+    const colon = trimmed.indexOf(":");
+    if (colon === -1) continue;
+    const name = trimmed.slice(0, colon).trim().toLowerCase();
+    const value = trimmed.slice(colon + 1).trim();
+    current.set(name, value);
+  }
+  return rules;
+}
 function main() {
   if (!fs.existsSync(DIST_DIR)) {
     console.error(`[verify-site] ERROR: dist directory does not exist: ${DIST_DIR}`);
@@ -176,6 +196,32 @@ function main() {
     }
   }
 
+  // 1b. Verify COOP/COEP/CORP isolation rules in dist/_headers
+  if (allFilesSet.has("_headers")) {
+    const rules = parseHeadersRules(fs.readFileSync(path.join(DIST_DIR, "_headers"), "utf8"));
+    const requireHeader = (route, name, expected) => {
+      const actual = rules.get(route)?.get(name);
+      if (actual !== expected) {
+        errors.push(`dist/_headers route ${route} expected ${name}: ${expected} (got ${actual ?? "missing"})`);
+      }
+    };
+    const forbidHeader = (route, name) => {
+      const actual = rules.get(route)?.get(name);
+      if (actual !== undefined) {
+        errors.push(`dist/_headers route ${route} must not set ${name} (got ${actual})`);
+      }
+    };
+    forbidHeader("/*", "cross-origin-opener-policy");
+    forbidHeader("/*", "cross-origin-embedder-policy");
+    requireHeader("/play", "cross-origin-opener-policy", "same-origin");
+    requireHeader("/play", "cross-origin-embedder-policy", "require-corp");
+    requireHeader("/play/*", "cross-origin-opener-policy", "same-origin");
+    requireHeader("/play/*", "cross-origin-embedder-policy", "require-corp");
+    requireHeader("/_astro/*", "cross-origin-embedder-policy", "require-corp");
+    requireHeader("/_astro/*", "cross-origin-resource-policy", "cross-origin");
+    requireHeader("/play/data/*", "access-control-allow-origin", "*");
+    requireHeader("/play/data/*", "cross-origin-resource-policy", "cross-origin");
+  }
   // 2. Scan HTML/CSS/SVG for Google Fonts leaks
   let fontLeaks = 0;
   for (const f of allFiles) {

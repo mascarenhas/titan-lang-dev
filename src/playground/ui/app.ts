@@ -576,10 +576,11 @@ export function startPlayground(app: HTMLElement): void {
   async function loadManifestSizes() {
     try {
       const manifest: unknown = await (await fetch(MANIFEST_URL)).json();
-      if (typeof manifest !== "object" || manifest === null || !("assets" in manifest) || !Array.isArray(manifest.assets)) return;
+      if (typeof manifest !== "object" || manifest === null || !("schema" in manifest) || manifest.schema !== 2 ||
+          !("assets" in manifest) || !Array.isArray(manifest.assets)) return;
       const bytes = new Map<string, number>();
       for (const asset of manifest.assets) {
-        if (typeof asset?.path === "string" && typeof asset.bytes === "number") bytes.set(asset.path, asset.bytes);
+        if (typeof asset?.path === "string" && typeof asset.wireBytes === "number") bytes.set(asset.path, asset.wireBytes);
       }
       for (const [tier, paths] of [[1, TIER1_PATHS], [2, TIER2_PATHS]] as const) {
         for (const path of paths) {

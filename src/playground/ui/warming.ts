@@ -4,7 +4,7 @@ import { copy } from "../content/copy";
 import { el } from "./dom";
 import { formatBytes, formatMiB } from "./format";
 
-/** One eager toolchain asset; `total` comes from the manifest, `loaded` from progress events. */
+/** One eager toolchain asset; `total` is the manifest wire size, `loaded` comes from progress events. */
 export interface AssetProgress {
   tier: 1 | 2;
   path: string;

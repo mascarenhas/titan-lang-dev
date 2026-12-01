@@ -5,11 +5,12 @@ import type {
   Engine, EngineRequestError, Image, Op, Operations, PlaygroundManifest, Progress, Project, Reply, Request, RunEvent,
   RunOptions,
 } from '../types.ts';
-import { AssetManager } from './assets.ts';
+import { AssetManager, verifyManifest } from './assets.ts';
 import { buildBundle } from './bundle.ts';
 import { startPreview, type ThreeSources } from './preview.ts';
 import type { RunnerEvent, RunnerStart } from './runner-worker.ts';
 import { decodeShare, encodeShare, SHARE_WARN_BYTES } from './share.ts';
+import virtualProcessSource from './virtual-process.js?raw';
 
 export { decodeShare, encodeShare, SHARE_WARN_BYTES };
 export { pathProblem, projectProblem } from './paths.ts';
@@ -38,7 +39,9 @@ let manifestPromise: Promise<PlaygroundManifest> | null = null;
 function loadManifest(): Promise<PlaygroundManifest> {
   manifestPromise ??= fetch(new URL(MANIFEST_URL, location.href), { cache: 'no-cache' }).then(async response => {
     if (!response.ok) throw new Error(`the playground asset manifest is unavailable (${response.status})`);
-    return await response.json() as PlaygroundManifest;
+    const manifest: unknown = await response.json();
+    if (!await verifyManifest(manifest)) throw new Error('the playground asset manifest is invalid');
+    return manifest as PlaygroundManifest;
   });
   manifestPromise.catch(() => { manifestPromise = null; });
   return manifestPromise;
@@ -142,13 +145,33 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
   function runConsole(options: RunOptions, env: Record<string, string>, stdin: Uint8Array | undefined): { stop(): void } {
     const worker = spare ?? spawnRunner();
     spare = disposed ? null : spawnRunner();
+    const blobUrls: string[] = [];
+    const makeBlobUrl = (bytes: BlobPart, type: string): string => {
+      const url = URL.createObjectURL(new Blob([bytes], { type }));
+      blobUrls.push(url);
+      return url;
+    };
+    const image = options.build.image;
+    const wasmUrl = makeBlobUrl(image.wasm as Uint8Array<ArrayBuffer>, 'application/wasm');
+    const traceUrl = makeBlobUrl(image.trace as Uint8Array<ArrayBuffer>, 'application/octet-stream');
+    const mjsUrl = makeBlobUrl(image.mjs, 'text/javascript');
+    const companionUrls: Record<string, string> = {};
+    for (const [name, bytes] of Object.entries(image.companions ?? {})) {
+      const type = name.endsWith('.wasm') ? 'application/wasm' :
+        name.endsWith('.mjs') || name.endsWith('.js') ? 'text/javascript' : 'application/octet-stream';
+      companionUrls[name] = makeBlobUrl(bytes as Uint8Array<ArrayBuffer>, type);
+    }
+    const processModuleUrl = image.capabilities?.process ? makeBlobUrl(virtualProcessSource, 'text/javascript') : undefined;
     let finished = false;
-    // Stop, a finished run and a failed Worker all end here: one terminate.
+    // Stop, a finished run and a failed Worker all end here: one terminate
+    // followed synchronously by revoking every parent-owned blob URL.
     const handle = {
       stop() {
         if (finished) return;
         finished = true;
         worker.terminate();
+        for (const url of blobUrls) URL.revokeObjectURL(url);
+        blobUrls.length = 0;
         options.onEvent({ type: 'stopped' });
       },
     };
@@ -163,9 +186,16 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
       options.onEvent({ type: 'error', message: event.message || 'the runner Worker failed' });
       handle.stop();
     };
-    const start: RunnerStart = { type: 'run', mjs: options.build.image.mjs, wasm: options.build.image.wasm,
-      trace: options.build.image.trace, env, ...(stdin ? { stdin } : {}) };
-    // Structured clone copies the image: the build keeps its own bytes.
+    const start: RunnerStart = {
+      type: 'run',
+      mjsUrl,
+      wasmUrl,
+      traceUrl,
+      companionUrls,
+      ...(processModuleUrl ? { processModuleUrl } : {}),
+      env,
+      ...(stdin ? { stdin } : {}),
+    };
     worker.postMessage(start);
     return handle;
   }

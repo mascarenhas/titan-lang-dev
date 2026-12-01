@@ -23,9 +23,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import zlib from 'node:zlib';
+import { gzipSync } from 'fflate';
 import { readTar, writeTar } from '../src/playground/engine/tar.ts';
 import { Toolchain } from '../src/playground/engine/toolchain.ts';
-
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 // The pinned YoWASP release, the exact generated resource table its bundle
@@ -129,13 +129,16 @@ const WASI_LIBRARIES = ['crt1-reactor.o', 'libc.a', 'libsetjmp.a', 'libwasi-emul
   'libc-printscan-long-double.a'];
 const WASI_CXX_DIRECTORIES = new Set(['c++', 'eh', 'noeh']);
 
+const FFLATE_VERSION = '0.8.3';
+const MAX_WIRE_BYTES = 25 * 1024 * 1024;
+const MAX_DECODED_BYTES = 128 * 1024 * 1024;
 const TITAN_TIER1 = ['titanc.mjs', 'titanc.wasm', 'stdlib_catalog.bin', 'analysis-target', 'absent-modules',
   'stdlib-sources.json'];
-const TITAN_TIER2 = ['titan.a', 'liblua.a', 'libtitan.a', 'libtitan-lpeglabel.a', 'headers.tar', 'link-plan.json',
-  'titan-browser.mjs', 'titan-wasm-factory.mjs'];
+const TITAN_TIER2 = ['liblua.a', 'libtitan.a', 'libtitan-lpeglabel.a', 'headers.tar', 'link-plan.json',
+  'titan-browser.mjs', 'titan-wasm-factory.mjs', 'titan-browser-vfs.mjs', 'titan-browser-sql.mjs',
+  'titan-storage-worker.mjs', 'titan-sqlite3-service.wasm', 'titan-browser-process.mjs', 'titan-browser-thread.mjs'];
 const SDK_ARCHIVES = ['titan.a', 'libtitan-lpeglabel.a', 'libtitan.a', 'liblua.a'];
 const PLAYGROUND_MAX_MEMORY = 268435456;
-
 // Upstream notice texts, verbatim: wasi-libc (WebAssembly/wasi-libc
 // 2e6fb9d8ee0c, the revision in wasi-sdk 34's VERSION), LLVM release/22.x
 // LICENSE.TXT, YoWASP/clang and YoWASP/runtime-js LICENSE.txt, and the
@@ -166,6 +169,7 @@ function fail(message) {
 }
 
 export function mimeOf(name) {
+  if (name.endsWith('.gz')) return 'application/gzip';
   if (name.endsWith('.wasm')) return 'application/wasm';
   if (name.endsWith('.mjs') || name.endsWith('.js')) return 'text/javascript';
   if (name.endsWith('.json')) return 'application/json';
@@ -173,6 +177,12 @@ export function mimeOf(name) {
   return 'application/octet-stream';
 }
 
+function encodingOf(name) {
+  if (name.endsWith('.wasm') || name.endsWith('.a') || name.endsWith('.tar') || name === 'stdlib_catalog.bin') {
+    return 'gzip';
+  }
+  return 'identity';
+}
 function read(file) {
   try {
     return new Uint8Array(fs.readFileSync(file));
@@ -384,7 +394,7 @@ async function loadAdaptedLlvm(staging, assets) {
 }
 
 function manifestHash(titanRevision, rows) {
-  return sha256(text.encode(JSON.stringify({ schema: 1, titanRevision, profile: 'validation', assets: rows })));
+  return sha256(text.encode(JSON.stringify({ schema: 2, titanRevision, profile: 'validation', assets: rows })));
 }
 
 async function pack(options) {
@@ -392,14 +402,17 @@ async function pack(options) {
     if (!options[key]) fail(`missing --${key}`);
   }
   if (!/^[0-9a-f]{7,40}$/.test(options['titan-revision'])) fail('--titan-revision must be a git commit id');
+  const fflateVersion = readJson(path.join(ROOT, 'node_modules', 'fflate', 'package.json')).version;
+  if (fflateVersion !== FFLATE_VERSION) fail(`fflate ${FFLATE_VERSION} required, found ${fflateVersion}`);
   const bundle = path.resolve(options['titan-bundle']);
   const out = path.resolve(options.out);
   const assets = new Map();
   const add = (name, tier, bytes) => {
+    if (name.endsWith('.gz')) fail(`${name}: logical asset path must not end in .gz`);
+    if (bytes.length > MAX_DECODED_BYTES) fail(`${name}: decoded size ${bytes.length} exceeds ${MAX_DECODED_BYTES} bytes`);
     if (assets.has(name)) fail(`duplicate asset ${name}`);
     assets.set(name, { tier, bytes });
   };
-
   const yowasp = path.join(ROOT, 'node_modules', '@yowasp', 'clang');
   const yowaspVersion = readJson(path.join(yowasp, 'package.json')).version;
   if (yowaspVersion !== YOWASP_VERSION) fail(`@yowasp/clang ${YOWASP_VERSION} required, found ${yowaspVersion}`);
@@ -431,6 +444,26 @@ async function pack(options) {
 
   for (const name of TITAN_TIER1) add(name, 1, read(path.join(bundle, name)));
   for (const name of TITAN_TIER2) add(name, 2, read(path.join(bundle, name)));
+  const linkPlan = readJson(path.join(bundle, 'link-plan.json'));
+  const providerPlan = linkPlan.provider_archive;
+  if (!providerPlan || providerPlan.path !== 'titan.a.gz' || providerPlan.encoding !== 'gzip') {
+    fail('link-plan.json must describe gzip provider_archive titan.a.gz');
+  }
+  const providerGz = read(path.join(bundle, 'titan.a.gz'));
+  let providerRaw;
+  try {
+    providerRaw = new Uint8Array(zlib.gunzipSync(providerGz, { maxOutputLength: MAX_DECODED_BYTES }));
+  } catch (error) {
+    fail(`cannot gunzip titan.a.gz: ${error.message}`);
+  }
+  const providerSha = sha256(providerRaw);
+  if (providerRaw.length !== providerPlan.bytes || providerSha !== providerPlan.sha256) {
+    fail(`titan.a.gz decoded payload (${providerRaw.length} B, ${providerSha}) does not match link-plan.json`);
+  }
+  if (!Buffer.from(assets.get('analysis-target').bytes).includes(Buffer.from(providerSha, 'utf8'))) {
+    fail(`analysis-target does not bind titan.a sha256 ${providerSha}`);
+  }
+  add('titan.a', 2, providerRaw);
   const titanNotices = [['LICENSE', 'licenses/titan-LICENSE.txt'], ['THIRD_PARTY_NOTICES.md', 'licenses/titan-THIRD_PARTY_NOTICES.md']];
   const licenseDir = path.join(bundle, 'LICENSES');
   for (const name of fs.readdirSync(licenseDir).sort()) titanNotices.push([`LICENSES/${name}`, `licenses/titan/${name}.txt`]);
@@ -462,25 +495,43 @@ async function pack(options) {
   const staging = fs.mkdtempSync(path.join(out, '.staging-'));
   try {
     const llvm = await loadAdaptedLlvm(staging, assets);
-    const recipe = await expandRecipe(llvm, readJson(path.join(bundle, 'link-plan.json')));
+    const recipe = await expandRecipe(llvm, linkPlan);
     add('llvm-recipe.json', 2, text.encode(JSON.stringify(recipe, null, 2) + '\n'));
     await probeToolchain(staging, assets);
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
 
+  const wires = new Map();
   const rows = [...assets.keys()].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map(name => {
     const { tier, bytes } = assets.get(name);
-    return { path: name, tier, bytes: bytes.length, sha256: sha256(bytes), mime: mimeOf(name) };
+    const encoding = encodingOf(name);
+    const wire = encoding === 'gzip' ? gzipSync(bytes, { level: 9, mtime: 0 }) : bytes;
+    if (wire.length >= MAX_WIRE_BYTES) {
+      fail(`${name}: wire size ${wire.length} bytes reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
+    }
+    wires.set(name, wire);
+    return {
+      path: name,
+      tier,
+      bytes: bytes.length,
+      sha256: sha256(bytes),
+      mime: mimeOf(name),
+      encoding,
+      wireBytes: wire.length,
+      wireSha256: sha256(wire),
+    };
   });
   const hash = manifestHash(options['titan-revision'], rows);
-  const manifest = text.encode(JSON.stringify({ schema: 1, hash, titanRevision: options['titan-revision'],
+  const manifest = text.encode(JSON.stringify({ schema: 2, hash, titanRevision: options['titan-revision'],
     profile: 'validation', assets: rows }, null, 2) + '\n');
+  if (manifest.length >= MAX_WIRE_BYTES) fail(`playground-assets.json reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
   const version = path.join(out, hash);
   for (const row of rows) {
-    const file = path.join(version, row.path);
+    const physical = row.encoding === 'gzip' ? `${row.path}.gz` : row.path;
+    const file = path.join(version, physical);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, assets.get(row.path).bytes);
+    fs.writeFileSync(file, wires.get(row.path));
   }
   fs.writeFileSync(path.join(version, 'playground-assets.json'), manifest);
   fs.writeFileSync(path.join(out, 'playground-assets.json'), manifest);
@@ -489,9 +540,9 @@ async function pack(options) {
     fs.writeFileSync(path.resolve(options['site-manifest']), manifest);
   }
 
-  console.log(`playground assets ${hash} (${rows.length} files) in ${version}`);
+  console.log(`playground assets ${hash} (${rows.length} files, schema 2) in ${version}`);
   for (const row of rows) {
-    let line = `  tier ${row.tier}  ${String(row.bytes).padStart(10)}  ${row.path}`;
+    let line = `  tier ${row.tier}  wire ${String(row.wireBytes).padStart(10)}  raw ${String(row.bytes).padStart(10)}  ${row.encoding.padEnd(8)}  ${row.path}`;
     if (options.measure) {
       const br = zlib.brotliCompressSync(assets.get(row.path).bytes, {
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: row.bytes },
@@ -500,8 +551,8 @@ async function pack(options) {
     }
     console.log(line);
   }
-  const total = tier => rows.filter(row => row.tier === tier).reduce((sum, row) => sum + row.bytes, 0);
-  console.log(`  tier 1 raw ${total(1)} bytes, tier 2 raw ${total(2)} bytes`);
+  const total = (tier, field) => rows.filter(row => row.tier === tier).reduce((sum, row) => sum + row[field], 0);
+  console.log(`  tier 1 wire ${total(1, 'wireBytes')} / raw ${total(1, 'bytes')} bytes, tier 2 wire ${total(2, 'wireBytes')} / raw ${total(2, 'bytes')} bytes`);
 }
 
 /** Serves `directory` under `/playground/` like the CDN; resolves to the server. */
@@ -509,7 +560,7 @@ export function serveAssets(directory, port, host = '127.0.0.1') {
   const root = path.resolve(directory);
   const server = http.createServer((request, response) => {
     const url = new URL(request.url, 'http://localhost');
-    const headers = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
+    const headers = { 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'no-store' };
     const relative = decodeURIComponent(url.pathname).replace(/^\/playground\//, '');
     const file = path.join(root, relative);
     if (request.method === 'OPTIONS') {

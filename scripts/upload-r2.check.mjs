@@ -10,32 +10,40 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
+import { gzipSync } from "fflate";
 
 const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "upload-r2.mjs");
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 const REV = "9649f852e9e21046fc574e5c11d81f68b6393e24";
 
-function stage(dir, { pretty = true } = {}) {
+function stage(dir, { pretty = true, schema = 2, extraRow = null } = {}) {
   const files = {
-    "a.wasm": [Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]), "application/wasm", 1],
-    "b.mjs": [Buffer.from("export default 1;\n"), "text/javascript", 1],
-    "vendor/c.json": [Buffer.from('{"ok":true}\n'), "application/json", 2],
+    "a.wasm": [Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]), "application/wasm", 1, "gzip"],
+    "b.mjs": [Buffer.from("export default 1;\n"), "text/javascript", 1, "identity"],
+    "vendor/c.json": [Buffer.from('{"ok":true}\n'), "application/json", 2, "identity"],
   };
-  const assets = Object.keys(files).sort().map((p) => ({ path: p, tier: files[p][2], bytes: files[p][0].length, sha256: sha(files[p][0]), mime: files[p][1] }));
-  const hash = sha(JSON.stringify({ schema: 1, titanRevision: REV, profile: "validation", assets }));
-  const body = { schema: 1, hash, titanRevision: REV, profile: "validation", assets };
+  const wires = new Map();
+  const assets = Object.keys(files).sort().map((p) => {
+    const [raw, mime, tier, encoding] = files[p];
+    const wire = encoding === "gzip" ? Buffer.from(gzipSync(raw, { level: 9, mtime: 0 })) : raw;
+    wires.set(p, { wire, encoding });
+    return { path: p, tier, bytes: raw.length, sha256: sha(raw), mime, encoding, wireBytes: wire.length, wireSha256: sha(wire) };
+  });
+  if (extraRow) assets.push(extraRow);
+  const hash = sha(JSON.stringify({ schema, titanRevision: REV, profile: "validation", assets }));
+  const body = { schema, hash, titanRevision: REV, profile: "validation", assets };
   const manifest = Buffer.from(pretty ? `${JSON.stringify(body, null, 2)}\n` : JSON.stringify(body));
   fs.rmSync(dir, { recursive: true, force: true });
   for (const p of Object.keys(files)) {
-    const f = path.join(dir, hash, p);
+    const { wire, encoding } = wires.get(p);
+    const f = path.join(dir, hash, encoding === "gzip" ? `${p}.gz` : p);
     fs.mkdirSync(path.dirname(f), { recursive: true });
-    fs.writeFileSync(f, files[p][0]);
+    fs.writeFileSync(f, wire);
   }
   fs.writeFileSync(path.join(dir, "playground-assets.json"), manifest);
   fs.writeFileSync(path.join(dir, hash, "playground-assets.json"), manifest);
-  return { hash, manifest };
+  return { hash, manifest, assets };
 }
-
 // Fake bucket: key -> { body, headers }. Hooks let a test act between requests.
 const bucket = new Map();
 const hooks = { onHead: null, onPut: null };
@@ -64,10 +72,11 @@ const s3 = http.createServer((req, res) => {
   });
 });
 // Static CDN over the fake bucket.
+let cdnExtraHeaders = () => ({ "cross-origin-resource-policy": "cross-origin" });
 const cdn = http.createServer((req, res) => {
   const obj = bucket.get(decodeURIComponent(req.url.slice(1)));
   if (!obj) return res.writeHead(404).end();
-  res.writeHead(200, { ...obj.headers, "access-control-allow-origin": "*" }).end(obj.body);
+  res.writeHead(200, { ...obj.headers, "access-control-allow-origin": "*", ...cdnExtraHeaders(req.url) }).end(obj.body);
 });
 await new Promise((r) => s3.listen(0, "127.0.0.1", r));
 await new Promise((r) => cdn.listen(0, "127.0.0.1", r));
@@ -90,6 +99,7 @@ const results = [];
 async function check(name, fn) {
   bucket.clear();
   hooks.onHead = hooks.onPut = null;
+  cdnExtraHeaders = () => ({ "cross-origin-resource-policy": "cross-origin" });
   await fn();
   results.push(name);
   console.log(`ok - ${name}`);
@@ -147,32 +157,32 @@ await check("staged payload changed between preflight and send is never publishe
   };
   const r = await cli("--dir", dir);
   assert.equal(r.status, 1, r.out);
-  assert.match(r.out, /b\.mjs: sha256 [0-9a-f]{64}, manifest says/);
+  assert.match(r.out, /b\.mjs: wireSha256 [0-9a-f]{64}, manifest says/);
   assert.ok(!bucket.has(`playground/${hash}/b.mjs`));
   assert.ok(!bucket.has(`playground/${hash}/playground-assets.json`));
 });
 
 await check("losing a create race to identical content counts as present", async () => {
   const { hash } = stage(dir);
-  const key = `playground/${hash}/a.wasm`;
-  const bytes = fs.readFileSync(path.join(dir, hash, "a.wasm"));
+  const key = `playground/${hash}/a.wasm.gz`;
+  const bytes = fs.readFileSync(path.join(dir, hash, "a.wasm.gz"));
   hooks.onPut = (k) => {
-    if (k === key && !bucket.has(key)) bucket.set(key, { body: bytes, headers: { "content-type": "application/wasm", "cache-control": "public, max-age=31536000, immutable", "x-amz-meta-sha256": sha(bytes) } });
+    if (k === key && !bucket.has(key)) bucket.set(key, { body: bytes, headers: { "content-type": "application/gzip", "cache-control": "public, max-age=31536000, immutable", "x-amz-meta-sha256": sha(bytes) } });
   };
   const r = await cli("--dir", dir);
   assert.equal(r.status, 0, r.out);
-  assert.match(r.out, /present {2}playground\/[0-9a-f]+\/a\.wasm \(created concurrently\)/);
+  assert.match(r.out, /present {2}playground\/[0-9a-f]+\/a\.wasm\.gz \(created concurrently\)/);
 });
 
 await check("losing a create race to different content fails", async () => {
   const { hash } = stage(dir);
-  const key = `playground/${hash}/a.wasm`;
+  const key = `playground/${hash}/a.wasm.gz`;
   hooks.onPut = (k) => {
-    if (k === key && !bucket.has(key)) bucket.set(key, { body: Buffer.from("garbage!"), headers: { "content-type": "application/wasm", "cache-control": "public, max-age=31536000, immutable", "x-amz-meta-sha256": sha(Buffer.from("garbage!")) } });
+    if (k === key && !bucket.has(key)) bucket.set(key, { body: Buffer.from("garbage!"), headers: { "content-type": "application/gzip", "cache-control": "public, max-age=31536000, immutable", "x-amz-meta-sha256": sha(Buffer.from("garbage!")) } });
   };
   const r = await cli("--dir", dir);
   assert.equal(r.status, 1, r.out);
-  assert.match(r.out, /a\.wasm already exists with different content/);
+  assert.match(r.out, /a\.wasm\.gz already exists with different content/);
   assert.equal(bucket.get(key).body.toString(), "garbage!");
 });
 
@@ -196,6 +206,89 @@ await check("verify-live reports an unpublished version with exit 3", async () =
   assert.equal(r.status, 3, r.out);
 });
 
+await check("verify-live checks CORP cross-origin and rejects Content-Encoding on application/gzip", async () => {
+  stage(dir);
+  assert.equal((await cli("--dir", dir)).status, 0);
+  const pointer = path.join(dir, "playground-assets.json");
+  cdnExtraHeaders = () => ({});
+  const noCorp = await cli("--verify-live", "--manifest", pointer, "--titan-revision", REV, "--base", cdnBase);
+  assert.equal(noCorp.status, 1, noCorp.out);
+  assert.match(noCorp.out, /Cross-Origin-Resource-Policy/);
+  cdnExtraHeaders = (url) => ({
+    "cross-origin-resource-policy": "cross-origin",
+    ...(url.endsWith(".gz") ? { "content-encoding": "gzip" } : {}),
+  });
+  const badCe = await cli("--verify-live", "--manifest", pointer, "--titan-revision", REV, "--base", cdnBase);
+  assert.equal(badCe.status, 1, badCe.out);
+  assert.match(badCe.out, /Content-Encoding.*must be absent/);
+});
+
+await check("verify-live --download reproduces schema 2 physical layout", async () => {
+  const { hash } = stage(dir);
+  assert.equal((await cli("--dir", dir)).status, 0);
+  const dl = path.join(tmp, "downloaded");
+  fs.rmSync(dl, { recursive: true, force: true });
+  const ok = await cli("--verify-live", "--manifest", path.join(dir, "playground-assets.json"), "--titan-revision", REV, "--base", cdnBase, "--download", dl);
+  assert.equal(ok.status, 0, ok.out);
+  assert.ok(fs.existsSync(path.join(dl, hash, "a.wasm.gz")));
+  assert.ok(!fs.existsSync(path.join(dl, hash, "a.wasm")));
+  assert.ok(fs.readFileSync(path.join(dl, hash, "a.wasm.gz")).equals(fs.readFileSync(path.join(dir, hash, "a.wasm.gz"))));
+  assert.ok(fs.readFileSync(path.join(dl, "playground-assets.json")).equals(fs.readFileSync(path.join(dir, "playground-assets.json"))));
+});
+
+await check("rejects schema 1, .gz logical paths, >= 25 MiB wireBytes, and gzip payload corruption", async () => {
+  stage(dir, { schema: 1 });
+  const s1 = await cli("--dir", dir);
+  assert.equal(s1.status, 1, s1.out);
+  assert.match(s1.out, /schema must be 2/);
+
+  stage(dir, {
+    extraRow: { path: "z.wasm.gz", tier: 2, bytes: 1, sha256: sha(Buffer.from("x")), mime: "application/gzip", encoding: "identity", wireBytes: 1, wireSha256: sha(Buffer.from("x")) },
+  });
+  const gzCollision = await cli("--dir", dir);
+  assert.equal(gzCollision.status, 1, gzCollision.out);
+  assert.match(gzCollision.out, /must not end in \.gz/);
+
+  stage(dir, {
+    extraRow: { path: "z.bin", tier: 2, bytes: 25 * 1024 * 1024, sha256: "a".repeat(64), mime: "application/octet-stream", encoding: "gzip", wireBytes: 25 * 1024 * 1024, wireSha256: "b".repeat(64) },
+  });
+  const cap = await cli("--dir", dir);
+  assert.equal(cap.status, 1, cap.out);
+  assert.match(cap.out, /wireBytes must be in/);
+
+  // Valid gzip with matching wireSha256 whose decoded bytes do not match sha256
+  const badDecoded = Buffer.from(gzipSync(Buffer.from("tampered"), { level: 9, mtime: 0 }));
+  stage(dir, {
+    extraRow: { path: "z.wasm", tier: 2, bytes: 8, sha256: "0".repeat(64), mime: "application/wasm", encoding: "gzip", wireBytes: badDecoded.length, wireSha256: sha(badDecoded) },
+  });
+  const badManifest = JSON.parse(fs.readFileSync(path.join(dir, "playground-assets.json"), "utf8"));
+  fs.writeFileSync(path.join(dir, badManifest.hash, "z.wasm.gz"), badDecoded);
+  const badDecRes = await cli("--dir", dir);
+  assert.equal(badDecRes.status, 1, badDecRes.out);
+  assert.match(badDecRes.out, /sha256 .* manifest says 0{64}/);
+
+  // Truncated gzip stream whose wireBytes/wireSha256 match the truncated file
+  const trunc = badDecoded.subarray(0, 8);
+  stage(dir, {
+    extraRow: { path: "z.wasm", tier: 2, bytes: 8, sha256: sha(Buffer.from("tampered")), mime: "application/wasm", encoding: "gzip", wireBytes: trunc.length, wireSha256: sha(trunc) },
+  });
+  const truncManifest = JSON.parse(fs.readFileSync(path.join(dir, "playground-assets.json"), "utf8"));
+  fs.writeFileSync(path.join(dir, truncManifest.hash, "z.wasm.gz"), trunc);
+  const truncRes = await cli("--dir", dir);
+  assert.equal(truncRes.status, 1, truncRes.out);
+  assert.match(truncRes.out, /invalid or oversized gzip payload/);
+
+  // Oversized gzip bomb (64 KiB of zeros compressed, manifest claims 16 bytes)
+  const bomb = Buffer.from(gzipSync(Buffer.alloc(65536), { level: 9, mtime: 0 }));
+  stage(dir, {
+    extraRow: { path: "z.wasm", tier: 2, bytes: 16, sha256: sha(Buffer.alloc(16)), mime: "application/wasm", encoding: "gzip", wireBytes: bomb.length, wireSha256: sha(bomb) },
+  });
+  const bombManifest = JSON.parse(fs.readFileSync(path.join(dir, "playground-assets.json"), "utf8"));
+  fs.writeFileSync(path.join(dir, bombManifest.hash, "z.wasm.gz"), bomb);
+  const bombRes = await cli("--dir", dir);
+  assert.equal(bombRes.status, 1, bombRes.out);
+  assert.match(bombRes.out, /invalid or oversized gzip payload/);
+});
 s3.close();
 cdn.close();
 fs.rmSync(tmp, { recursive: true, force: true });
