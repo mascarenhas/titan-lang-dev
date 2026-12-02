@@ -227,6 +227,8 @@ body:has(.pg-app) > .site-header {
   align-items: baseline;
   gap: 0.55rem;
   height: 2rem;
+  flex: 0 0 auto;
+  max-width: 17rem;
   min-width: 0;
   padding: 0.3rem 0.55rem 0;
   border: 1px solid transparent;
@@ -1999,6 +2001,49 @@ body:has(.pg-app) > .site-header {
   display: none;
 }
 
+@container pg (max-width: 1120px) {
+  .pg-strip {
+    gap: 0.5rem;
+    padding: 0 0.85rem 0 0.6rem;
+  }
+
+  .pg-strip kbd {
+    display: none;
+  }
+
+  .pg-stage small {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+}
+
+@container pg (max-width: 960px) {
+  .pg-example-btn > .pg-kicker {
+    display: none;
+  }
+
+  .pg-pipeline {
+    padding: 0 0.15rem;
+  }
+
+  .pg-stage {
+    padding: 0 0.35rem;
+  }
+
+  .pg-stage-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+}
+
 @container pg (max-width: 1020px) {
   .pg-gallery {
     left: 1rem;
@@ -2033,6 +2078,11 @@ body:has(.pg-app) > .site-header {
     gap: 0.4rem;
     padding: 0 0.75rem;
   }
+  .pg-example-btn {
+    flex: 0 1 auto;
+    max-width: none;
+  }
+
 
   .pg-pipeline {
     padding: 0 0.15rem;

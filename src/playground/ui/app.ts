@@ -793,6 +793,11 @@ export function startPlayground(app: HTMLElement): void {
       case "ready":
         return;
       case "stop-request":
+        if (previewExpanded) {
+          setPreviewExpanded(false);
+          previewExpand.focus();
+          return;
+        }
         stop();
         return;
       case "stopped":
