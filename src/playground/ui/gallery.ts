@@ -3,11 +3,11 @@
 import { copy } from "../content/copy";
 import type { ExampleDefinition } from "../types";
 import { el } from "./dom";
-import { bindPopover } from "./popover";
+import { bindPopover, type Popover } from "./popover";
 
 const CATEGORIES: ExampleDefinition["category"][] = ["Language", "Runtime", "Browser"];
 
-export interface GalleryController {
+export interface GalleryController extends Popover {
   select(slug: string | null): void;
 }
 
@@ -22,8 +22,9 @@ export function createGallery(
     popover.querySelector<HTMLElement>("li[aria-current] .pg-gallery-pick, .pg-gallery-pick")?.focus(),
   );
   const columns = CATEGORIES.map((category) => {
+    const group = examples.filter((candidate) => candidate.category === category);
     const list = el("ul", {});
-    for (const example of examples.filter((candidate) => candidate.category === category)) {
+    for (const example of group) {
       const pick = el(
         "button",
         { type: "button", class: "pg-gallery-pick" },
@@ -43,7 +44,12 @@ export function createGallery(
       items.set(example.slug, item);
       list.append(item);
     }
-    return el("div", {}, el("h4", { class: "pg-kicker" }, category), list);
+    return el(
+      "div",
+      { class: group.length > 4 ? "pg-gallery-col pg-gallery-col--wide" : "pg-gallery-col" },
+      el("h4", { class: "pg-kicker" }, category),
+      list,
+    );
   });
   popover.replaceChildren(
     el("div", { class: "pg-gallery-grid" }, ...columns),
@@ -51,6 +57,7 @@ export function createGallery(
   );
 
   return {
+    ...disclosure,
     select(slug) {
       for (const [key, item] of items) item.toggleAttribute("aria-current", key === slug);
     },

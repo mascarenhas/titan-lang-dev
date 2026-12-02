@@ -7,7 +7,8 @@
 import { zipSync, type Zippable } from 'fflate';
 import type { Image, Project } from '../types.ts';
 import { projectProblem } from './paths.ts';
-
+import virtualProcessSource from './virtual-process.js?raw';
+import virtualProcessPolicySource from './virtual-process-policy.js?raw';
 export interface BundleSources {
   /** Verified vendored Three files; every project with bindings.js ships them. */
   three(): Promise<{ module: Uint8Array; core: Uint8Array; license: Uint8Array }>;
@@ -20,10 +21,17 @@ export interface BundleSources {
 const FIXTURE = /["']\/play\/data\/([A-Za-z0-9._-]+)["']/g;
 const ZIP_TIME = new Date('2026-01-01T00:00:00Z');
 const PREVIEW_MODES = ['console', 'canvas2d', 'dom', 'three'];
+const THREAD_HEADERS = '/*\n  Cross-Origin-Opener-Policy: same-origin\n  Cross-Origin-Embedder-Policy: require-corp\n';
 
-function hostPage(project: Project, hasBindings: boolean): string {
+function hostPage(project: Project, hasBindings: boolean, hasProcess: boolean): string {
   const importMap = hasBindings ?
     '\n<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>' : '';
+  const processImport = hasProcess ? '\nimport { createProcessRegistry } from "./virtual-process-policy.js";' : '';
+  const processSetup = hasProcess ? `\nconst processes = createProcessRegistry({
+  moduleUrl: new URL("./virtual-process.js", import.meta.url).href,
+  createWorker: () => new Worker(new URL("./app.mjs#titan-os-process", import.meta.url), { type: "module" }),
+});` : '';
+  const processOption = hasProcess ? '\n  processes,' : '';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -42,7 +50,7 @@ body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color-scheme: light dark
 <pre id="output" aria-live="polite"></pre>
 <script type="module">
 // Serve this folder over HTTP (browsers refuse ES modules from file:// URLs).
-import create from "./app.mjs";
+import create from "./app.mjs";${processImport}
 
 const mode = ${JSON.stringify(project.previewMode)};
 const stage = document.getElementById("stage");
@@ -56,9 +64,9 @@ if (mode === "canvas2d" || mode === "three") stage.append(canvas);
 stage.addEventListener("pointerdown", () => stage.focus({ preventScroll: true }));
 const controller = new AbortController();
 const bindings = ${hasBindings ?
-    '(await import("./bindings.js")).default({ root: stage, canvas, signal: controller.signal })' : '{}'};
+    '(await import("./bindings.js")).default({ root: stage, canvas, signal: controller.signal })' : '{}'};${processSetup}
 const instance = create({
-  bindings,
+  bindings,${processOption}
   requireTrace: true,
   env: { PLAYGROUND_ORIGIN: location.origin },
   stdout: show("stdout"),
@@ -84,8 +92,9 @@ export async function buildBundle(project: Project, image: Image, sources: Bundl
   if (problem) throw new Error(problem);
   const utf8 = new TextEncoder();
   const bindings = project.files['bindings.js'];
+  const hasProcess = image.capabilities?.process === true;
   const files: Zippable = {
-    'index.html': utf8.encode(hostPage(project, bindings !== undefined)),
+    'index.html': utf8.encode(hostPage(project, bindings !== undefined, hasProcess)),
     'app.mjs': utf8.encode(image.mjs),
     // Already compressed or high-entropy payloads are stored.
     'app.wasm': [image.wasm, { level: 0 }],
@@ -93,6 +102,17 @@ export async function buildBundle(project: Project, image: Image, sources: Bundl
     'app.wasm.map': utf8.encode(image.map),
     'NOTICES.txt': await sources.notices(),
   };
+  for (const [name, bytes] of Object.entries(image.companions ?? {})) {
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`unexpected companion filename ${JSON.stringify(name)}`);
+    files[name] = name.endsWith('.wasm') ? [bytes, { level: 0 }] : bytes;
+  }
+  if (hasProcess) {
+    files['virtual-process-policy.js'] = utf8.encode(virtualProcessPolicySource);
+    files['virtual-process.js'] = utf8.encode(virtualProcessSource);
+  }
+  if (image.capabilities?.threads === true) {
+    files['_headers'] = utf8.encode(THREAD_HEADERS);
+  }
   if (bindings !== undefined) {
     files['bindings.js'] = utf8.encode(bindings);
     const three = await sources.three();

@@ -13,7 +13,7 @@ const stages = ["check", "compile", "link"] as const;
 const tabs = ["output", "preview", "problems", "inspect"] as const;
 ---
 
-<div class="pg-app" data-pg="app" data-version={version} data-drawer="closed" data-mseg="code" data-compact="false">
+<div class="pg-app" data-pg="app" data-version={version} data-drawer="closed" data-mseg="code" data-compact="false" data-preview-expanded="false">
   <div class="pg-strip" role="toolbar" aria-label={copy.toolbar.label}>
     <div class="pg-strip-group">
       <button
@@ -168,7 +168,24 @@ const tabs = ["output", "preview", "problems", "inspect"] as const;
           <div class="pg-preview-wrap">
             <div class="pg-frame-chrome">
               <span class="pg-kicker">{copy.preview.kicker}</span>
-              <span>{copy.preview.sandbox}</span>
+              <span class="pg-frame-subtitle">{copy.preview.sandbox}</span>
+              <span class="pg-spacer"></span>
+              <button
+                type="button"
+                class="pg-btn pg-preview-expand"
+                data-pg="preview-expand"
+                aria-pressed="false"
+                title={copy.preview.expandHint}
+                hidden
+              >
+                <svg class="pg-icon-expand" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9.5 2.5h4v4M13.5 2.5l-4.25 4.25M6.5 13.5h-4v-4M2.5 13.5l4.25-4.25"></path>
+                </svg>
+                <svg class="pg-icon-collapse" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9.5 2.5v4h4M13.5 2.5l-4 4M6.5 13.5v-4h-4M2.5 13.5l4-4"></path>
+                </svg>
+                <span data-pg-label>{copy.preview.expand}</span>
+              </button>
             </div>
             <div class="pg-bindings-row" data-pg="bindings-row" hidden>
               <span>{copy.preview.bindings}</span>

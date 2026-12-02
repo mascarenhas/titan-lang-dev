@@ -123,6 +123,10 @@ export const copy = {
     empty:
       "Open a browser example or add bindings.js, then press Run to launch an isolated preview.",
     frameTitle: (entry: string) => `Sandboxed Titan preview for ${entry}`,
+    expand: "Expand",
+    expandHint: "Expand preview to full page",
+    collapse: "Collapse",
+    collapseHint: "Return to split view (Esc)",
     noOutput: "No output yet.",
   },
   problems: {

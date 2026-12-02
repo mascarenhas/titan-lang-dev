@@ -1,20 +1,43 @@
 // The playground build pipeline, shared verbatim by the compiler Worker and
 // `scripts/verify-examples.mjs`: titanc.wasm emits C, YoWASP compiles each
 // unit with the driver's packed `-cc1` expansion and links with the packed
-// `wasm-ld` command, Binaryen 133 `wasm-opt` optimizes and instruments stack
-// checks, and titanc.wasm turns the DWARF line tables into the trace table and
-// embeds the loader. No DOM, no network: assets arrive through `AssetSource`.
+// `wasm-ld` command, `prepare_trace` extracts the compact DWARF line table
+// into a v3 source map and classifies authoritative link-gated capabilities,
+// slim Binaryen 133 `wasm-opt` instruments stack checks while rewriting the
+// source map (`-ism/-osm/-osu`) in parallel with lazy capability-driven
+// companion loading, and `build_trace` writes the trace table and embeds the
+// loader. No DOM, no network: assets arrive through `AssetSource`.
 
-import type { Build, Completion, Cursor, Diagnostic, Emit, Files, Hover, Image, Stage } from '../types.ts';
+import type { Build, Completion, Cursor, Diagnostic, Emit, Files, Hover, Image, ImageCapabilities, Stage } from '../types.ts';
 import { tarTree, type Tree } from './tar.ts';
 import { wasmSections } from './wasm-sections.ts';
 
-/** Verified manifest assets, however the host stores and loads them. */
+/** Playground manifest assets, however the host stores and loads them. */
 export interface AssetSource {
-  readonly manifestHash: string;
+  readonly version: string;
   bytes(path: string): Promise<Uint8Array>;
   wasmModule(path: string): Promise<WebAssembly.Module>;
   importModule(path: string): Promise<Record<string, unknown>>;
+}
+
+export interface PreparedTrace {
+  wasm: Uint8Array;
+  map: Uint8Array;
+  capabilities: ImageCapabilities;
+}
+
+export interface BuildTraceInput {
+  linked: Uint8Array;
+  map?: Uint8Array | string;
+  identity: string;
+  factory: string;
+  loader: string;
+  vfs?: string;
+  sql?: string;
+  worker?: string;
+  sqlite?: Uint8Array;
+  process?: string;
+  threads?: string;
 }
 
 /** The titanc.mjs adapter (CONTRACTS.md §4). */
@@ -23,7 +46,8 @@ export interface Compiler {
   hover(files: Files, at: Cursor): Hover | null;
   complete(files: Files, at: Cursor): Completion | null;
   emit_c(files: Files, identity: string): Emit;
-  build_trace(input: { linked: Uint8Array; identity: string; factory: string; loader: string }): Image;
+  prepare_trace(linked: Uint8Array): PreparedTrace;
+  build_trace(input: BuildTraceInput): Image;
   dispose(): void;
 }
 
@@ -87,17 +111,17 @@ async function recipeDigest(fields: string[]): Promise<string> {
 }
 
 // Bump when this file changes how sources become an image or an object.
-const IMAGE_RECIPE = 'titan-playground-image/1';
+const IMAGE_RECIPE = 'titan-playground-image/2';
 const OBJECT_RECIPE = 'titan-playground-object/1';
 
 /**
- * The image identity: the manifest hash (SDK, tools, packed flags), this
+ * The image identity: the asset version (SDK, tools, packed flags), this
  * pipeline's recipe version, and every `.titan` path with its exact text.
  */
-export function imageIdentity(manifestHash: string, files: Files): Promise<string> {
+export function imageIdentity(version: string, files: Files): Promise<string> {
   const sources = titanSources(files);
   const paths = Object.keys(sources).sort();
-  return recipeDigest([IMAGE_RECIPE, manifestHash, ...paths.flatMap(path => [path, sources[path]])]);
+  return recipeDigest([IMAGE_RECIPE, version, ...paths.flatMap(path => [path, sources[path]])]);
 }
 
 interface Recipe {
@@ -169,7 +193,7 @@ function filesTree(files: Files): Tree {
  * The generated headers a unit can reach through quoted or angle includes,
  * resolved like the compiler: the including file's directory, then the
  * unit's own directory (its include root). SDK headers are fixed by the
- * manifest hash and are not part of the closure.
+ * asset version and are not part of the closure.
  */
 export function headerClosure(files: Files, unit: string): string[] {
   const seen = new Set<string>();
@@ -215,19 +239,24 @@ interface ToolchainParts {
 /** The Tier 2 tools, loaded once and kept warm across builds and Stop. */
 export class Toolchain {
   private readonly parts: ToolchainParts;
+  private readonly assets: AssetSource;
+  private vfsSources: Promise<{ vfs: string; worker: string }> | null = null;
+  private sqlSources: Promise<{ sql: string; sqlite: Uint8Array }> | null = null;
+  private processSource: Promise<string> | null = null;
+  private threadsSource: Promise<string> | null = null;
   /** Text of the SDK's `titan-wasm-factory.mjs` and `titan-browser.mjs`, for embedding. */
   readonly factory: string;
   readonly loader: string;
 
-  private constructor(parts: ToolchainParts, factory: string, loader: string) {
+  private constructor(parts: ToolchainParts, assets: AssetSource, factory: string, loader: string) {
     this.parts = parts;
+    this.assets = assets;
     this.factory = factory;
     this.loader = loader;
   }
-
   static async open(assets: AssetSource): Promise<Toolchain> {
     const text = async (path: string) => new TextDecoder().decode(await assets.bytes(path));
-    // A packed, digest-verified asset written by scripts/build-playground-assets.mjs.
+    // A packed asset written by scripts/build-playground-assets.mjs.
     const recipe = JSON.parse(await text('llvm-recipe.json')) as Recipe;
     if (recipe.archives.names.join() !== SDK_ARCHIVES.join()) throw new ToolchainError('llvm-recipe.json names other SDK archives');
     const [llvmExports, wasmOptExports, wasmOptModule, headers, factory, loader, archives] = await Promise.all([
@@ -258,7 +287,7 @@ export class Toolchain {
     // An argument-less run only stages the toolchain resources.
     await llvm.runLLVM(null as unknown as string[], {}, { fetchProgress: () => {} });
     return new Toolchain({ llvm, wasmOpt: { factory: createWasmOpt as WasmOptFactory, module: wasmOptModule }, recipe,
-      headers: tarTree(headers), archives: archiveTree }, factory, loader);
+      headers: tarTree(headers), archives: archiveTree }, assets, factory, loader);
   }
 
   private async run(tool: string, args: string[], files: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -312,8 +341,50 @@ export class Toolchain {
     return image;
   }
 
-  /** Binaryen `wasm-opt` with the image's optimizer flags, in private MEMFS. */
-  async optimize(linked: Uint8Array): Promise<Uint8Array> {
+  /** Lazily fetches only the runtime sources the compiler's capability classifier requested. */
+  async runtimeSources(capabilities: ImageCapabilities): Promise<{
+    vfs?: string; sql?: string; worker?: string; sqlite?: Uint8Array; process?: string; threads?: string;
+  }> {
+    const text = async (path: string) => new TextDecoder().decode(await this.assets.bytes(path));
+    const tasks: Promise<void>[] = [];
+    const out: { vfs?: string; sql?: string; worker?: string; sqlite?: Uint8Array; process?: string; threads?: string } = {};
+    if (capabilities.storage !== null) {
+      this.vfsSources ??= Promise.all([
+        text('titan-browser-vfs.mjs'),
+        text('titan-storage-worker.mjs'),
+      ]).then(([vfs, worker]) => ({ vfs, worker }));
+      this.vfsSources.catch(() => { this.vfsSources = null; });
+      tasks.push(this.vfsSources.then(sources => { Object.assign(out, sources); }));
+      if (capabilities.storage === 'sql') {
+        this.sqlSources ??= Promise.all([
+          text('titan-browser-sql.mjs'),
+          this.assets.bytes('titan-sqlite3-service.wasm'),
+        ]).then(([sql, sqlite]) => ({ sql, sqlite }));
+        this.sqlSources.catch(() => { this.sqlSources = null; });
+        tasks.push(this.sqlSources.then(sources => { Object.assign(out, sources); }));
+      } else {
+        // `titanc.mjs` expects all four storage fields when passing the 'storage'
+        // tag, while `playground.lua` ignores sql/sqlite for 'vfs'-only images.
+        out.sql = '';
+        out.sqlite = new Uint8Array(0);
+      }
+    }
+    if (capabilities.process) {
+      this.processSource ??= text('titan-browser-process.mjs');
+      this.processSource.catch(() => { this.processSource = null; });
+      tasks.push(this.processSource.then(source => { out.process = source; }));
+    }
+    if (capabilities.threads) {
+      this.threadsSource ??= text('titan-browser-thread.mjs');
+      this.threadsSource.catch(() => { this.threadsSource = null; });
+      tasks.push(this.threadsSource.then(source => { out.threads = source; }));
+    }
+    if (tasks.length > 0) await Promise.all(tasks);
+    return out;
+  }
+
+  /** Binaryen `wasm-opt` with `-ism/-osm/-osu` source-map rewrite in private MEMFS. */
+  async optimize(stripped: Uint8Array, inMap: Uint8Array): Promise<{ wasm: Uint8Array; map: Uint8Array }> {
     const output: string[] = [];
     const { factory, module } = this.parts.wasmOpt;
     let instance: EmscriptenModule;
@@ -332,10 +403,14 @@ export class Toolchain {
     } catch (error) {
       throw new ToolchainError(`wasm-opt failed to start: ${error instanceof Error ? error.message : String(error)}`);
     }
-    instance.FS.writeFile('/linked.wasm', linked);
+    instance.FS.writeFile('/in.wasm', stripped);
+    instance.FS.writeFile('/in.map', inMap);
     let status: number;
     try {
-      status = instance.callMain(['/linked.wasm', ...this.parts.recipe.wasmOpt, '-o', '/image.wasm']);
+      status = instance.callMain([
+        '/in.wasm', ...this.parts.recipe.wasmOpt,
+        '-ism', '/in.map', '-osm', '/out.map', '-osu', 'app.wasm.map', '-o', '/out.wasm',
+      ]);
     } catch (error) {
       // Emscripten reports exit(N) from main as a thrown ExitStatus.
       if (error && typeof error === 'object' && 'status' in error && typeof error.status === 'number') {
@@ -346,7 +421,7 @@ export class Toolchain {
       }
     }
     if (status !== 0) throw new ToolchainError(`wasm-opt failed (status ${status}):\n${output.join('\n')}`);
-    return instance.FS.readFile('/image.wasm');
+    return { wasm: instance.FS.readFile('/out.wasm'), map: instance.FS.readFile('/out.map') };
   }
 }
 
@@ -383,15 +458,15 @@ export class Builder {
   private readonly compiler: Compiler;
   /** The last successful build; an unchanged identity (e.g. a bindings-only edit) returns it as is. */
   private last: { identity: string; units: string[]; build: Build } | null = null;
-  readonly manifestHash: string;
+  readonly version: string;
 
-  constructor(compiler: Compiler, manifestHash: string) {
+  constructor(compiler: Compiler, version: string) {
     this.compiler = compiler;
-    this.manifestHash = manifestHash;
+    this.version = version;
   }
 
   async emit(files: Files): Promise<Emit> {
-    return this.compiler.emit_c(titanSources(files), await imageIdentity(this.manifestHash, files));
+    return this.compiler.emit_c(titanSources(files), await imageIdentity(this.version, files));
   }
 
   clearObjects(): void {
@@ -401,7 +476,7 @@ export class Builder {
 
   private async object(toolchain: Toolchain, emit: Emit, key: string, reused: string[]): Promise<Uint8Array> {
     const closure = headerClosure(emit.files, key);
-    const cacheKey = await recipeDigest([OBJECT_RECIPE, this.manifestHash, key, emit.files[key],
+    const cacheKey = await recipeDigest([OBJECT_RECIPE, this.version, key, emit.files[key],
       ...closure.flatMap(header => [header, emit.files[header]])]);
     const cached = this.objects.get(cacheKey);
     if (cached) {
@@ -422,7 +497,7 @@ export class Builder {
       onStage(stage, 'end', ms);
       return [value, ms];
     };
-    const identity = await imageIdentity(this.manifestHash, files);
+    const identity = await imageIdentity(this.version, files);
     if (this.last?.identity === identity) {
       return { ...this.last.build, reused: this.last.units, ms: { check: 0, compile: 0, link: 0 } };
     }
@@ -438,8 +513,20 @@ export class Builder {
       return [await this.object(toolchain, emit, emit.entry, []), objects] as const;
     });
     const [image, link] = await timed('link', async () => {
-      const optimized = await toolchain.optimize(await toolchain.link(entry, units));
-      return this.compiler.build_trace({ linked: optimized, identity, factory: toolchain.factory, loader: toolchain.loader });
+      const linked = await toolchain.link(entry, units);
+      const prep = this.compiler.prepare_trace(linked);
+      const [optimized, runtimes] = await Promise.all([
+        toolchain.optimize(prep.wasm, prep.map),
+        toolchain.runtimeSources(prep.capabilities),
+      ]);
+      return this.compiler.build_trace({
+        linked: optimized.wasm,
+        map: optimized.map,
+        identity,
+        factory: toolchain.factory,
+        loader: toolchain.loader,
+        ...runtimes,
+      });
     });
     const build = { image, sections: wasmSections(image.wasm), reused, ms: { check, compile, link } };
     this.last = { identity, units: emit.units, build };

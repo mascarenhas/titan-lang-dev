@@ -3,6 +3,7 @@
 // `terminate()` that never touches the compiler Worker.
 
 import { describe } from './describe.js';
+import { createProcessRegistry } from './virtual-process-policy.js';
 
 // The dedicated Worker scope; the site type-checks against the DOM library only.
 declare const self: {
@@ -12,9 +13,11 @@ declare const self: {
 
 export interface RunnerStart {
   type: 'run';
-  mjs: string;
-  wasm: Uint8Array;
-  trace: Uint8Array;
+  mjsUrl: string;
+  wasmUrl: string;
+  traceUrl: string;
+  companionUrls: Record<string, string>;
+  processModuleUrl?: string;
   env: Record<string, string>;
   stdin?: Uint8Array;
 }
@@ -60,26 +63,40 @@ self.onmessage = async (event: MessageEvent<RunnerStart>) => {
   const start = event.data;
   if (started || start?.type !== 'run') return;
   started = true;
-  const blob = (bytes: BlobPart, type: string) => URL.createObjectURL(new Blob([bytes], { type }));
-  const wasm = blob(start.wasm as Uint8Array<ArrayBuffer>, 'application/wasm');
-  const trace = blob(start.trace as Uint8Array<ArrayBuffer>, 'application/octet-stream');
-  const mjs = blob(start.mjs, 'text/javascript');
+  const files: Record<string, string> = {
+    ...start.companionUrls,
+    'app.wasm': start.wasmUrl,
+    'app.wasm.trace': start.traceUrl,
+  };
   let stdin = start.stdin ?? null;
   try {
-    // The image module exists only as this run's blob URL.
-    const create = (await import(/* @vite-ignore */ mjs)).default as CreateImage;
+    // Parent owns every blob URL (created before postMessage, revoked in handle.stop).
+    const create = (await import(/* @vite-ignore */ start.mjsUrl)).default as CreateImage;
+    let terminalError: string | null = null;
     const instance = create({
       requireTrace: true,
       env: start.env,
-      locateFile: (name: string) => name.endsWith('.wasm.trace') ? trace : wasm,
+      locateFile: (name: string) => {
+        if (Object.hasOwn(files, name)) return files[name];
+        throw new Error(`unknown image asset ${name}`);
+      },
+      ...(start.processModuleUrl ? {
+        processes: createProcessRegistry({
+          moduleUrl: start.processModuleUrl,
+          createWorker: () => new Worker(new URL('#titan-os-process', start.mjsUrl), { type: 'module' }),
+        }),
+      } : {}),
       stdout: (bytes: Uint8Array) => post({ type: 'stream', channel: 'stdout', bytes }),
       stderr: (bytes: Uint8Array) => post({ type: 'stream', channel: 'stderr', bytes }),
       ...(start.stdin ? { stdin: () => { const chunk = stdin; stdin = null; return chunk; } } : {}),
       onNotificationError: ({ kind, error }: { kind: string; error: unknown }) =>
         post({ type: 'console', level: 'error', text: `${kind}: ${describe([error])}` }),
-      onEngineFailure: ({ kind, cause }: { kind: string; cause: unknown }) =>
-        post({ type: 'error', message: `engine ${kind}: ${describe([cause])}` }),
+      // Record terminal engine failure and post it only after instance.dispose() settles.
+      onEngineFailure: ({ kind, cause }: { kind: string; cause: unknown }) => {
+        terminalError ??= `engine ${kind}: ${describe([cause])}`;
+      },
     });
+    let failedResult: RunnerEvent | null = null;
     try {
       await instance.initialize();
       post({ type: 'ready' });
@@ -87,14 +104,20 @@ self.onmessage = async (event: MessageEvent<RunnerStart>) => {
       post({ type: 'result', kind: result.kind, status: result.status,
         bytes: result.bytes ?? new Uint8Array(0), trace: result.trace ?? new Uint8Array(0) });
     } catch (error) {
-      post(titanFailure(error) ?? { type: 'error', message: describe([error]) });
+      failedResult = titanFailure(error);
+      if (!failedResult) terminalError ??= describe([error]);
     } finally {
-      await instance.dispose();
+      try {
+        await instance.dispose();
+      } catch (error) {
+        if (!failedResult) terminalError ??= describe([error]);
+      }
     }
+    if (failedResult) post(failedResult);
+    else if (terminalError !== null) post({ type: 'error', message: terminalError });
   } catch (error) {
     post({ type: 'error', message: describe([error]) });
   } finally {
-    for (const url of [wasm, trace, mjs]) URL.revokeObjectURL(url);
     post({ type: 'done' });
   }
 };

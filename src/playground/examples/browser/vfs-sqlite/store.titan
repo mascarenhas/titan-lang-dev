@@ -1,0 +1,143 @@
+local fs = import "fs"
+local sqlite3 = import "sqlite3"
+local strings = import "string"
+
+--- Immutable telemetry sample bound into a parameterized SQLite INSERT.
+record ReadingInput
+  const instrument: string
+  const altitude_km: float
+  const nominal: boolean
+  const note: string?
+  const frame: sqlite3.Blob
+end
+
+--- Reusable mutable target filled in place by `sqlite3.Row:fill`.
+record DraftReading
+  id: integer
+  instrument: string
+  altitude_km: float
+  nominal: boolean
+  note: string?
+  frame: sqlite3.Blob
+end
+
+--- Sort a dense string Array lexicographically in place for deterministic output.
+function sort_names(names: {string})
+  for i = 2, #names do
+    const key = names[i]
+    local j = i - 1
+    while j >= 1 and names[j] > key do
+      names[j + 1] = names[j]
+      j = j - 1
+    end
+    names[j + 1] = key
+  end
+end
+
+--- Join a string Array with a separator using `string.writer()`.
+function join_names(names: const? {string}, sep: string): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #names do
+    if i > 1 then
+      out:write(sep)
+    end
+    out:write(names[i])
+  end
+  return out:drain()
+end
+
+--- Format binary bytes as lowercase hexadecimal.
+function format_hex(bytes: string): string
+  const out = strings.writer()
+  defer out:close()
+  for i = 1, #bytes do
+    const byte_val: integer = strings.byte(bytes, i)
+    out:write(strings.format("%02x", byte_val))
+  end
+  return out:drain()
+end
+
+--- Create the telemetry schema with a non-negative altitude CHECK constraint.
+function init_schema(db: sqlite3.Connection)
+  const ddl = db:prepare(
+    "CREATE TABLE readings (" ..
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT," ..
+    "  instrument TEXT NOT NULL," ..
+    "  altitude_km REAL NOT NULL CHECK (altitude_km >= 0.0)," ..
+    "  nominal INTEGER NOT NULL CHECK (nominal IN (0, 1))," ..
+    "  note TEXT," ..
+    "  frame BLOB NOT NULL" ..
+    ")"
+  )
+  defer ddl:close()
+  ddl:execute()
+end
+
+--- Insert a batch atomically with `RETURNING id`, rolling back on any failure.
+function insert_batch(db: sqlite3.Connection, batch: const? {ReadingInput}): {integer}
+  const ins = db:prepare(
+    "INSERT INTO readings(instrument, altitude_km, nominal, note, frame) " ..
+    "VALUES (?, ?, ?, ?, ?) RETURNING id"
+  )
+  defer ins:close()
+
+  const ids: {integer} = {}
+  db:set_autocommit(false)
+  do
+    for i = 1, #batch do
+      const item = batch[i]
+      const cur = ins:query(item.instrument, item.altitude_km, item.nominal, item.note, item.frame)
+      defer cur:close()
+      const row? = cur:fetch()
+      if row == nil then
+        raise "INSERT RETURNING yielded no row"
+      end
+      const id: integer = row:get(1)
+      ids[#ids + 1] = id
+    end
+    db:commit()
+  catch
+    if not db:get_autocommit() then
+      db:rollback()
+    end
+    raise
+  end
+  return ids
+end
+
+--- Stream every reading in ascending id order into one reusable `DraftReading`.
+function for_each_reading(
+  db: sqlite3.Connection,
+  draft: DraftReading,
+  visit: function (DraftReading): ()
+): integer
+  const sel = db:prepare(
+    "SELECT id, instrument, altitude_km, nominal, note, frame " ..
+    "FROM readings ORDER BY id ASC"
+  )
+  defer sel:close()
+
+  const cur = sel:query()
+  defer cur:close()
+
+  local count = 0
+  for row in cur:fetch do
+    row:fill(draft)
+    count = count + 1
+    visit(draft)
+  end
+  return count
+end
+
+--- Remove every file inside `dir` with `fs.unlink` and remove `dir` with `fs.rmdir`.
+function cleanup_dir(dir: string)
+  if fs.stat(dir) == nil then
+    return
+  end
+  const entries = fs.list(dir)
+  for i = 1, #entries do
+    fs.unlink(dir .. "/" .. entries[i])
+  end
+  fs.rmdir(dir)
+end

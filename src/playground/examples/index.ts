@@ -11,18 +11,32 @@ import jsonRoundtripMain from "./runtime/json-roundtrip/main.titan?raw";
 
 import miniReactMain from "./browser/mini-react/main.titan?raw";
 import miniReactRuntime from "./browser/mini-react/react.titan?raw";
+import miniReactStyles from "./browser/mini-react/styles.titan?raw";
 import miniReactBindings from "./browser/mini-react/bindings.js?raw";
 
 import huygensLanderMain from "./browser/huygens-lander/main.titan?raw";
 import huygensLanderPhysics from "./browser/huygens-lander/physics.titan?raw";
+import huygensLanderAssets from "./browser/huygens-lander/assets.titan?raw";
+import huygensLanderRender from "./browser/huygens-lander/render.titan?raw";
 import huygensLanderBindings from "./browser/huygens-lander/bindings.js?raw";
 
 import gravityAssistMain from "./browser/gravity-assist/main.titan?raw";
 import gravityAssistOrbit from "./browser/gravity-assist/orbit.titan?raw";
+import gravityAssistTextures from "./browser/gravity-assist/textures.titan?raw";
+import gravityAssistScene from "./browser/gravity-assist/scene.titan?raw";
+import gravityAssistHud from "./browser/gravity-assist/hud.titan?raw";
 import gravityAssistBindings from "./browser/gravity-assist/bindings.js?raw";
 
 import fetchJsonMain from "./browser/fetch-json/main.titan?raw";
 
+import vfsSqliteMain from "./browser/vfs-sqlite/main.titan?raw";
+import vfsSqliteStore from "./browser/vfs-sqlite/store.titan?raw";
+
+import parallelThreadsMain from "./browser/parallel-threads/main.titan?raw";
+import parallelThreadsKernel from "./browser/parallel-threads/kernel.titan?raw";
+
+import virtualProcessesMain from "./browser/virtual-processes/main.titan?raw";
+import virtualProcessesPipeline from "./browser/virtual-processes/pipeline.titan?raw";
 /**
  * Curated Playground gallery. The first entry (`saturns-moons`) is the default project.
  * Every source file is imported verbatim with `?raw` so the browser UI and Node CI
@@ -100,12 +114,13 @@ export const examples: readonly ExampleDefinition[] = [
     slug: "mini-react",
     title: "Mini-React",
     category: "Browser",
-    summary: "Virtual DOM diffing, useState and useEffect hooks, and named-argument syntax in lieu of JSX.",
+    summary: "Virtual DOM diffing, useState and useEffect hooks, themed styles, and named-argument syntax in lieu of JSX.",
     bookLink: "/book/functions/#named-calls",
     previewMode: "dom",
     files: {
       "main.titan": miniReactMain,
       "react.titan": miniReactRuntime,
+      "styles.titan": miniReactStyles,
       "bindings.js": miniReactBindings,
     },
   },
@@ -113,12 +128,14 @@ export const examples: readonly ExampleDefinition[] = [
     slug: "huygens-lander",
     title: "Huygens Landing on Titan",
     category: "Browser",
-    summary: "Pixel-art 2D descent over Titan’s tholin haze, methane lakes, and water-ice pads — records, unions, and editable canvas bindings.",
+    summary: "Pixel-art 2D descent over Titan’s tholin haze, methane lakes, and water-ice pads — multi-module rendering and thin canvas bindings.",
     bookLink: "/book/standard-library-browser/",
     previewMode: "canvas2d",
     files: {
       "main.titan": huygensLanderMain,
       "physics.titan": huygensLanderPhysics,
+      "assets.titan": huygensLanderAssets,
+      "render.titan": huygensLanderRender,
       "bindings.js": huygensLanderBindings,
     },
   },
@@ -126,12 +143,15 @@ export const examples: readonly ExampleDefinition[] = [
     slug: "gravity-assist",
     title: "3D Gravity Assist Simulator",
     category: "Browser",
-    summary: "Two-body Saturn + Titan 3D slingshot simulator in Three.js — Velocity Verlet physics, live trajectory prediction, and Δv scoring.",
+    summary: "Restricted three-body Saturn + Titan 3D slingshot in Three.js — Velocity Verlet physics, thruster burns, and Δv scoring.",
     bookLink: "/book/standard-library-browser/",
     previewMode: "three",
     files: {
       "main.titan": gravityAssistMain,
       "orbit.titan": gravityAssistOrbit,
+      "textures.titan": gravityAssistTextures,
+      "scene.titan": gravityAssistScene,
+      "hud.titan": gravityAssistHud,
       "bindings.js": gravityAssistBindings,
     },
   },
@@ -144,6 +164,42 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": fetchJsonMain,
+    },
+  },
+  {
+    slug: "vfs-sqlite",
+    title: "VFS & SQLite",
+    category: "Browser",
+    summary: "Ephemeral in-memory VFS files paired with embedded SQLite transactions, rollback, Blobs, and Row:fill.",
+    bookLink: "/book/standard-library-sqlite3/",
+    previewMode: "console",
+    files: {
+      "main.titan": vfsSqliteMain,
+      "store.titan": vfsSqliteStore,
+    },
+  },
+  {
+    slug: "parallel-threads",
+    title: "Web Worker Threads",
+    category: "Browser",
+    summary: "True Web Worker parallelism via thread.map, packed numeric arrays, monotonic wall timing, and cooperative cancellation.",
+    bookLink: "/book/standard-library-thread/",
+    previewMode: "console",
+    files: {
+      "main.titan": parallelThreadsMain,
+      "kernel.titan": parallelThreadsKernel,
+    },
+  },
+  {
+    slug: "virtual-processes",
+    title: "Virtual Processes",
+    category: "Browser",
+    summary: "Piped stdin/stdout/stderr child Workers via os.spawn, cooperative signals, and bounded host admission.",
+    bookLink: "/book/standard-library-os/",
+    previewMode: "console",
+    files: {
+      "main.titan": virtualProcessesMain,
+      "pipeline.titan": virtualProcessesPipeline,
     },
   },
 ];

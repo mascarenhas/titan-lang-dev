@@ -1,56 +1,67 @@
 #!/usr/bin/env node
 /**
- * Publishes and verifies content-hashed playground asset versions on R2.
+ * Publishes and verifies versioned playground asset folders on R2.
  *
  * A version is the directory staged by `scripts/build-playground-assets.mjs`:
  *
- *   <dir>/playground-assets.json   manifest (byte-identical to the versioned copy)
- *   <dir>/<hash>/<path>            one file per manifest asset row
+ *   <dir>/playground-assets.json          manifest (byte-identical to the versioned copy)
+ *   <dir>/<version>/<path>                one file per manifest asset row
  *
- * and is served from `https://cdn.titan-lang.dev/playground/<hash>/`.
+ * and is served from `https://cdn.titan-lang.dev/playground/<version>/`.
  *
  * Publish (S3 API, needs R2 credentials):
  *   node scripts/upload-r2.mjs --dir <staged-dir> [--dry-run]
  *
- *   Verifies every staged row (bytes, SHA-256, manifest hash), then uploads
- *   assets first and `<hash>/playground-assets.json` last, so a version URL is
- *   never half-published. Each buffer is checked against its row again right
- *   before it is sent. Objects are immutable: every PUT is create-only
- *   (`If-None-Match: *`). An existing object holding the same row (size,
- *   `x-amz-meta-sha256`, Content-Type, Cache-Control) is skipped, and one
- *   holding anything else stops the run.
+ *   Validates the staged manifest and every payload (size caps, exact wireBytes,
+ *   gzip decompression to exact decoded bytes), then uploads assets first and
+ *   `<version>/playground-assets.json` last so a version URL is never
+ *   half-published. Objects are create-only (`If-None-Match: *`): an existing
+ *   object with matching size, Content-Type, and immutable Cache-Control is
+ *   skipped; anything else fails without overwriting.
  *   Environment: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET, and
  *   R2_ACCOUNT_ID (or CLOUDFLARE_ACCOUNT_ID, or an explicit R2_ENDPOINT).
- *   `--dry-run` prints the plan and needs credentials only to report which
- *   objects are already present.
  *
  * Verify (public HTTPS, no credentials):
- *   node scripts/upload-r2.mjs --verify-live --manifest <file> --titan-revision <commit>
+ *   node scripts/upload-r2.mjs --verify-live --version <id> --titan-revision <commit>
  *                              [--base <url>] [--download <dir>]
  *
- *   Requires the manifest's titanRevision to equal the pinned full commit ID,
- *   the live `<hash>/playground-assets.json` to equal <file> byte for byte,
- *   and every asset to be served with status 200, its exact bytes and
- *   SHA-256, the manifest MIME type, the immutable Cache-Control, and
- *   `Access-Control-Allow-Origin: *`. `--download` stages the verified version
- *   in the same layout as the build script. Exit status 3 means the version is
- *   not published at all (its manifest is absent); 1 means any other failure.
+ *   Fetches `<base><version>/playground-assets.json` (exit 3 if HTTP 404),
+ *   verifies `version` and `titanRevision`, and checks every asset for HTTP 200,
+ *   exact wireBytes, valid gzip decoding to exact bytes, MIME type, immutable
+ *   Cache-Control, `Access-Control-Allow-Origin: *`, and
+ *   `Cross-Origin-Resource-Policy: cross-origin`. `--download` stages the
+ *   verified version in the same layout as `build-playground-assets.mjs`.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import zlib from "node:zlib";
+
+const VERSION_RE = /^[A-Za-z0-9._-]+$/;
+function isValidVersionId(value) {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    value !== "." &&
+    value !== ".." &&
+    VERSION_RE.test(value)
+  );
+}
 
 const MANIFEST_NAME = "playground-assets.json";
 const KEY_PREFIX = "playground/";
 const DEFAULT_BASE = "https://cdn.titan-lang.dev/playground/";
 const IMMUTABLE = "public, max-age=31536000, immutable";
 const MANIFEST_MIME = "application/json";
+const GZIP_MIME = "application/gzip";
+const MAX_WIRE_BYTES = 25 * 1024 * 1024;
+const MAX_DECODED_BYTES = 128 * 1024 * 1024;
 const CONCURRENCY = 4;
 const EXIT_NOT_PUBLISHED = 3;
-// Verification sends a cross-origin request so the CORS policy is exercised.
+// Verification sends a cross-origin request so the CORS and CORP policies are exercised.
 const VERIFY_ORIGIN = "https://titan-lang.dev";
-
 class NotPublished extends Error {}
 
 function sha256(bytes) {
@@ -61,19 +72,11 @@ function fail(message) {
   throw new Error(message);
 }
 
-// CONTRACTS.md §2: the hash covers exactly these keys, in this order.
-function manifestHash(manifest) {
-  return sha256(
-    JSON.stringify({
-      schema: 1,
-      titanRevision: manifest.titanRevision,
-      profile: "validation",
-      assets: manifest.assets.map(({ path, tier, bytes, sha256, mime }) => ({ path, tier, bytes, sha256, mime })),
-    }),
-  );
-}
+const physicalPath = (row) => (row.encoding === "gzip" ? `${row.path}.gz` : row.path);
+const physicalMime = (row) => (row.encoding === "gzip" ? GZIP_MIME : row.mime);
 
 function parseManifest(bytes, source) {
+  if (bytes.length >= MAX_WIRE_BYTES) fail(`${source}: manifest exceeds ${MAX_WIRE_BYTES} bytes`);
   let manifest;
   try {
     manifest = JSON.parse(bytes.toString("utf8"));
@@ -81,32 +84,50 @@ function parseManifest(bytes, source) {
     fail(`${source}: invalid JSON (${error.message})`);
   }
   const bad = (why) => fail(`${source}: ${why}`);
-  if (manifest?.schema !== 1) bad("schema must be 1");
+  if (manifest?.schema !== 2) bad("schema must be 2");
   if (manifest.profile !== "validation") bad("profile must be 'validation'");
   if (typeof manifest.titanRevision !== "string" || !manifest.titanRevision) bad("missing titanRevision");
-  if (!/^[0-9a-f]{64}$/.test(manifest.hash ?? "")) bad("hash must be lowercase hex SHA-256");
+  if (!isValidVersionId(manifest.version)) bad("invalid playground manifest version");
   if (!Array.isArray(manifest.assets) || manifest.assets.length === 0) bad("assets must be a non-empty array");
+  const physicalKeys = new Set([MANIFEST_NAME]);
   let previous = null;
   for (const row of manifest.assets) {
-    const { path: p, tier, bytes: size, sha256: digest, mime } = row ?? {};
+    const { path: p, tier, bytes: size, mime, encoding, wireBytes } = row ?? {};
     if (typeof p !== "string" || !/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(p)) bad(`invalid asset path ${JSON.stringify(p)}`);
     if (p.split("/").some((segment) => segment === "." || segment === "..")) bad(`invalid asset path ${p}`);
+    if (p.endsWith(".gz")) bad(`${p}: logical asset path must not end in .gz`);
     if (p === MANIFEST_NAME) bad(`asset path ${p} collides with the manifest`);
     if (previous !== null && !(previous < p)) bad(`asset rows are not sorted and unique at ${p}`);
     if (tier !== 1 && tier !== 2) bad(`${p}: tier must be 1 or 2`);
-    if (!Number.isSafeInteger(size) || size < 0) bad(`${p}: bytes must be a non-negative integer`);
-    if (!/^[0-9a-f]{64}$/.test(digest ?? "")) bad(`${p}: sha256 must be lowercase hex`);
+    if (encoding !== "identity" && encoding !== "gzip") bad(`${p}: encoding must be 'identity' or 'gzip'`);
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_DECODED_BYTES) bad(`${p}: bytes must be in 0..${MAX_DECODED_BYTES}`);
+    if (!Number.isSafeInteger(wireBytes) || wireBytes < 0 || wireBytes >= MAX_WIRE_BYTES) {
+      bad(`${p}: wireBytes must be in 0..${MAX_WIRE_BYTES - 1}`);
+    }
     if (typeof mime !== "string" || !mime) bad(`${p}: missing mime`);
+    if (encoding === "identity" && wireBytes !== size) {
+      bad(`${p}: identity row wireBytes must equal bytes`);
+    }
+    const physical = physicalPath(row);
+    if (physicalKeys.has(physical)) bad(`physical key collision at ${physical}`);
+    physicalKeys.add(physical);
     previous = p;
   }
-  if (manifestHash(manifest) !== manifest.hash) bad(`hash ${manifest.hash} does not match the manifest contents`);
   return manifest;
 }
 
 function checkPayload(row, bytes, where) {
-  if (bytes.length !== row.bytes) fail(`${where}: ${bytes.length} bytes, manifest says ${row.bytes}`);
-  const digest = sha256(bytes);
-  if (digest !== row.sha256) fail(`${where}: sha256 ${digest}, manifest says ${row.sha256}`);
+  if (bytes.length >= MAX_WIRE_BYTES) fail(`${where}: ${bytes.length} bytes reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
+  if (bytes.length !== row.wireBytes) fail(`${where}: ${bytes.length} bytes, manifest says ${row.wireBytes}`);
+  if (row.encoding === "gzip") {
+    let decoded;
+    try {
+      decoded = zlib.gunzipSync(bytes, { maxOutputLength: Math.max(row.bytes, 1) });
+    } catch (error) {
+      fail(`${where}: invalid or oversized gzip payload (${error.message})`);
+    }
+    if (decoded.length !== row.bytes) fail(`${where}: decoded ${decoded.length} bytes, manifest says ${row.bytes}`);
+  }
 }
 
 async function eachLimited(items, worker) {
@@ -171,16 +192,15 @@ function r2Client({ endpoint, bucket, accessKeyId, secretAccessKey }) {
       if (!response.ok) fail(`HEAD ${key}: HTTP ${response.status}`);
       return {
         bytes: Number(response.headers.get("content-length")),
-        sha256: response.headers.get("x-amz-meta-sha256"),
         mime: response.headers.get("content-type"),
         cacheControl: response.headers.get("cache-control"),
       };
     },
     // Create-only: returns false, writing nothing, when the key already exists.
-    async create(key, bytes, { mime, digest }) {
+    async create(key, bytes, { mime }) {
       const response = await request("PUT", key, {
         body: bytes,
-        headers: { "cache-control": IMMUTABLE, "content-type": mime, "if-none-match": "*", "x-amz-meta-sha256": digest },
+        headers: { "cache-control": IMMUTABLE, "content-type": mime, "if-none-match": "*" },
       });
       if (response.status === 412) return false;
       if (!response.ok) fail(`PUT ${key}: HTTP ${response.status} ${(await response.text()).slice(0, 300)}`);
@@ -210,7 +230,7 @@ async function publish({ dir, dryRun }) {
   const manifestPath = path.join(dir, MANIFEST_NAME);
   const manifestBytes = fs.readFileSync(manifestPath);
   const manifest = parseManifest(manifestBytes, manifestPath);
-  const versionDir = path.join(dir, manifest.hash);
+  const versionDir = path.join(dir, manifest.version);
   const versioned = path.join(versionDir, MANIFEST_NAME);
   if (fs.existsSync(versioned) && !fs.readFileSync(versioned).equals(manifestBytes)) {
     fail(`${versioned} differs from ${manifestPath}`);
@@ -218,12 +238,16 @@ async function publish({ dir, dryRun }) {
 
   // Every staged row is checked before anything is uploaded.
   const rows = manifest.assets.map((row) => {
-    const file = path.join(versionDir, ...row.path.split("/"));
+    const physical = physicalPath(row);
+    const file = path.join(versionDir, ...physical.split("/"));
     checkPayload(row, fs.readFileSync(file), file);
-    return { ...row, file, key: `${KEY_PREFIX}${manifest.hash}/${row.path}` };
+    return { ...row, file, key: `${KEY_PREFIX}${manifest.version}/${physical}`, uploadMime: physicalMime(row) };
   });
-  const total = rows.reduce((sum, row) => sum + row.bytes, 0);
-  console.log(`[upload-r2] version ${manifest.hash}: ${rows.length} assets, ${formatBytes(total)} (titan ${manifest.titanRevision})`);
+  const totalWire = rows.reduce((sum, row) => sum + row.wireBytes, 0);
+  const totalRaw = rows.reduce((sum, row) => sum + row.bytes, 0);
+  console.log(
+    `[upload-r2] version ${manifest.version}: ${rows.length} assets, ${formatBytes(totalWire)} wire / ${formatBytes(totalRaw)} raw (titan ${manifest.titanRevision})`,
+  );
 
   const { values, missing } = credentialsFromEnv();
   if (missing.length && !dryRun) fail(`missing environment: ${missing.join(", ")}`);
@@ -231,14 +255,24 @@ async function publish({ dir, dryRun }) {
   if (client) console.log(`[upload-r2] bucket ${values.bucket}`);
   else console.log("[upload-r2] no R2 credentials; dry run cannot check existing objects");
 
-  const manifestRow = { key: `${KEY_PREFIX}${manifest.hash}/${MANIFEST_NAME}`, file: manifestPath, bytes: manifestBytes.length, sha256: sha256(manifestBytes), mime: MANIFEST_MIME };
-  // Keys are immutable: an existing object must hold exactly this row, or publishing stops.
+  const manifestRow = {
+    key: `${KEY_PREFIX}${manifest.version}/${MANIFEST_NAME}`,
+    file: manifestPath,
+    encoding: "identity",
+    bytes: manifestBytes.length,
+    wireBytes: manifestBytes.length,
+    mime: MANIFEST_MIME,
+    uploadMime: MANIFEST_MIME,
+  };
+  // Keys are immutable: an existing object must match this row's metadata, or publishing stops.
   const existing = async (row) => {
     const found = await client.head(row.key);
     if (found === null) return false;
-    if (found.bytes === row.bytes && found.sha256 === row.sha256 && found.mime === row.mime && found.cacheControl === IMMUTABLE) return true;
+    if (found.bytes === row.wireBytes && found.mime === row.uploadMime && found.cacheControl === IMMUTABLE) {
+      return true;
+    }
     fail(
-      `${row.key} already exists with different content (${found.bytes} B, sha256 ${found.sha256}, ${found.mime}, ${found.cacheControl}); ` +
+      `${row.key} already exists with different metadata (${found.bytes} B, ${found.mime}, ${found.cacheControl}); ` +
         "published objects are immutable and never overwritten",
     );
   };
@@ -253,21 +287,19 @@ async function publish({ dir, dryRun }) {
     }
     if (dryRun) {
       uploaded++;
-      console.log(`  would put ${row.key} (${formatBytes(row.bytes)}, ${row.mime})`);
+      console.log(`  would put ${row.key} (${formatBytes(row.wireBytes)}, ${row.uploadMime})`);
       return;
     }
-    // The buffer being sent is checked again, so a file changed since preflight is never published.
     const body = read();
     checkPayload(row, body, row.file);
-    if (!(await client.create(row.key, body, { mime: row.mime, digest: row.sha256 }))) {
-      // Another publisher created the key between HEAD and PUT; accept only identical content.
+    if (!(await client.create(row.key, body, { mime: row.uploadMime }))) {
       if (!(await existing(row))) fail(`${row.key}: create-only PUT was refused, but the object is absent`);
       skipped++;
       console.log(`  present  ${row.key} (created concurrently)`);
       return;
     }
     uploaded++;
-    console.log(`  put      ${row.key} (${formatBytes(row.bytes)}, ${row.mime})`);
+    console.log(`  put      ${row.key} (${formatBytes(row.wireBytes)}, ${row.uploadMime})`);
   };
 
   await eachLimited(rows, (row) => upload(row, () => fs.readFileSync(row.file)));
@@ -283,54 +315,130 @@ function normalizeBase(base) {
   return url.href;
 }
 
-async function verifyLive({ manifestPath, titanRevision, base, download }) {
-  const manifestBytes = fs.readFileSync(manifestPath);
-  const manifest = parseManifest(manifestBytes, manifestPath);
-  if (!/^[0-9a-f]{40}$/.test(titanRevision)) fail(`--titan-revision must be a full lowercase commit ID: ${titanRevision}`);
-  if (manifest.titanRevision !== titanRevision) {
-    fail(`${manifestPath} was built from Titan ${manifest.titanRevision}, but the pinned Titan revision is ${titanRevision}; rebuild and commit the pointer`);
+function checkCdnHeaders(response, mime, expectedBytes) {
+  const problems = [];
+  const header = (name) => response.headers.get(name);
+  if (header("content-type") !== mime) problems.push(`Content-Type ${header("content-type")}, expected ${mime}`);
+  if (header("cache-control")?.replace(/\s+/g, "") !== IMMUTABLE.replace(/\s+/g, "")) problems.push(`Cache-Control ${header("cache-control")}`);
+  if (header("access-control-allow-origin") !== "*") problems.push(`Access-Control-Allow-Origin ${header("access-control-allow-origin")}`);
+  if (header("cross-origin-resource-policy") !== "cross-origin") {
+    problems.push(`Cross-Origin-Resource-Policy ${header("cross-origin-resource-policy")}`);
   }
-  const versionUrl = new URL(`${manifest.hash}/`, normalizeBase(base)).href;
+  const contentEncoding = header("content-encoding");
+  if (mime === GZIP_MIME && contentEncoding) {
+    problems.push(`Content-Encoding ${contentEncoding} must be absent for ${GZIP_MIME}`);
+  }
+  const cl = header("content-length");
+  if (cl !== null && /^\d+$/.test(cl.trim())) {
+    const declared = Number(cl.trim());
+    if (declared >= MAX_WIRE_BYTES || (expectedBytes !== null && !contentEncoding && declared !== expectedBytes)) {
+      problems.push(`Content-Length ${declared}, expected ${expectedBytes ?? `< ${MAX_WIRE_BYTES}`}`);
+    }
+  }
+  return problems;
+}
+
+async function readStreamBoundedMax(response, url, maxExclusiveBytes) {
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (loaded + value.byteLength >= maxExclusiveBytes) {
+      await reader.cancel();
+      fail(`${url}: response exceeds ${maxExclusiveBytes} bytes`);
+    }
+    chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    loaded += value.byteLength;
+  }
+  return Buffer.concat(chunks, loaded);
+}
+
+async function readStreamExact(response, url, expectedBytes) {
+  if (!response.body) {
+    if (expectedBytes !== 0) fail(`${url}: empty response body, expected ${expectedBytes} bytes`);
+    return Buffer.alloc(0);
+  }
+  const reader = response.body.getReader();
+  const bytes = Buffer.allocUnsafe(expectedBytes);
+  let loaded = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (loaded + value.byteLength > expectedBytes) {
+      await reader.cancel();
+      fail(`${url}: response exceeds expected ${expectedBytes} bytes`);
+    }
+    bytes.set(value, loaded);
+    loaded += value.byteLength;
+  }
+  if (loaded !== expectedBytes) fail(`${url}: ${loaded} bytes, expected ${expectedBytes}`);
+  return bytes;
+}
+
+async function verifyLive({ version, titanRevision, base, download }) {
+  if (!isValidVersionId(version)) fail(`invalid --version: ${version}`);
+  if (!/^[0-9a-f]{40}$/.test(titanRevision)) fail(`--titan-revision must be a full lowercase commit ID: ${titanRevision}`);
+  const versionUrl = new URL(`${version}/`, normalizeBase(base)).href;
+  const manifestUrl = `${versionUrl}${MANIFEST_NAME}`;
+  console.log(`[upload-r2] checking ${manifestUrl}`);
+
+  const manifestResp = await fetch(manifestUrl, { headers: { origin: VERIFY_ORIGIN }, cache: "no-store" });
+  if (manifestResp.status === 404) {
+    await manifestResp.body?.cancel().catch(() => {});
+    throw new NotPublished(`version ${version} is not published: ${manifestUrl} returned HTTP 404`);
+  }
+  if (!manifestResp.ok) {
+    await manifestResp.body?.cancel().catch(() => {});
+    fail(`${manifestUrl}: HTTP ${manifestResp.status}`);
+  }
+  const manifestProblems = checkCdnHeaders(manifestResp, MANIFEST_MIME, null);
+  if (manifestProblems.length) {
+    await manifestResp.body?.cancel().catch(() => {});
+    fail(`${manifestUrl}: ${manifestProblems.join("; ")}`);
+  }
+  const manifestBytes = await readStreamBoundedMax(manifestResp, manifestUrl, MAX_WIRE_BYTES);
+  const manifest = parseManifest(manifestBytes, manifestUrl);
+  if (manifest.version !== version) {
+    fail(`${manifestUrl} declares version ${manifest.version}, expected ${version}`);
+  }
+  if (manifest.titanRevision !== titanRevision) {
+    fail(`${manifestUrl} was built from Titan ${manifest.titanRevision}, but the pinned Titan revision is ${titanRevision}`);
+  }
   console.log(`[upload-r2] verifying ${versionUrl} (${manifest.assets.length} assets)`);
 
-  const fetchChecked = async (url, mime) => {
-    const response = await fetch(url, { headers: { origin: VERIFY_ORIGIN }, cache: "no-store" });
-    if (!response.ok) return { response };
-    const problems = [];
-    const header = (name) => response.headers.get(name);
-    if (header("content-type") !== mime) problems.push(`Content-Type ${header("content-type")}, expected ${mime}`);
-    if (header("cache-control")?.replace(/\s+/g, "") !== IMMUTABLE.replace(/\s+/g, "")) problems.push(`Cache-Control ${header("cache-control")}`);
-    if (header("access-control-allow-origin") !== "*") problems.push(`Access-Control-Allow-Origin ${header("access-control-allow-origin")}`);
-    if (problems.length) fail(`${url}: ${problems.join("; ")}`);
-    return { response, bytes: Buffer.from(await response.arrayBuffer()) };
-  };
-
-  const live = await fetchChecked(`${versionUrl}${MANIFEST_NAME}`, MANIFEST_MIME);
-  if (live.response.status === 404) {
-    throw new NotPublished(`version ${manifest.hash} is not published: ${versionUrl}${MANIFEST_NAME} returned HTTP ${live.response.status}`);
-  }
-  if (!live.bytes) fail(`${versionUrl}${MANIFEST_NAME}: HTTP ${live.response.status}`);
-  if (!live.bytes.equals(manifestBytes)) fail(`${versionUrl}${MANIFEST_NAME} differs from ${manifestPath}`);
-
-  const target = download ? path.join(download, manifest.hash) : null;
+  const target = download ? path.join(download, version) : null;
   await eachLimited(manifest.assets, async (row) => {
-    const url = `${versionUrl}${row.path}`;
-    const { response, bytes } = await fetchChecked(url, row.mime);
-    if (!bytes) fail(`${url}: HTTP ${response.status}`);
+    const physical = physicalPath(row);
+    const url = `${versionUrl}${physical}`;
+    const response = await fetch(url, { headers: { origin: VERIFY_ORIGIN }, cache: "no-store" });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      fail(`${url}: HTTP ${response.status}`);
+    }
+    const problems = checkCdnHeaders(response, physicalMime(row), row.wireBytes);
+    if (problems.length) {
+      await response.body?.cancel().catch(() => {});
+      fail(`${url}: ${problems.join("; ")}`);
+    }
+    const bytes = await readStreamExact(response, url, row.wireBytes);
     checkPayload(row, bytes, url);
     if (target) {
-      const file = path.join(target, ...row.path.split("/"));
+      const file = path.join(target, ...physical.split("/"));
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, bytes);
     }
-    console.log(`  ok  ${row.path} (${formatBytes(row.bytes)})`);
+    console.log(`  ok  ${physical} (${formatBytes(row.wireBytes)} wire / ${formatBytes(row.bytes)} raw)`);
   });
   if (target) {
+    fs.mkdirSync(target, { recursive: true });
     fs.writeFileSync(path.join(target, MANIFEST_NAME), manifestBytes);
     fs.writeFileSync(path.join(download, MANIFEST_NAME), manifestBytes);
     console.log(`[upload-r2] staged verified version in ${download}`);
   }
-  console.log(`[upload-r2] version ${manifest.hash} is live and complete`);
+  console.log(`[upload-r2] version ${version} is live and complete`);
 }
 
 async function main() {
@@ -339,7 +447,7 @@ async function main() {
       dir: { type: "string" },
       "dry-run": { type: "boolean", default: false },
       "verify-live": { type: "boolean", default: false },
-      manifest: { type: "string" },
+      version: { type: "string" },
       "titan-revision": { type: "string" },
       base: { type: "string", default: DEFAULT_BASE },
       download: { type: "string" },
@@ -347,12 +455,12 @@ async function main() {
     strict: true,
   });
   if (values["verify-live"]) {
-    if (!values.manifest || !values["titan-revision"] || values.dir || values["dry-run"]) {
-      fail("usage: --verify-live --manifest <file> --titan-revision <commit> [--base <url>] [--download <dir>]");
+    if (!values.version || !values["titan-revision"] || values.dir || values["dry-run"]) {
+      fail("usage: --verify-live --version <id> --titan-revision <commit> [--base <url>] [--download <dir>]");
     }
-    await verifyLive({ manifestPath: values.manifest, titanRevision: values["titan-revision"], base: values.base, download: values.download });
+    await verifyLive({ version: values.version, titanRevision: values["titan-revision"], base: values.base, download: values.download });
   } else {
-    if (!values.dir || values.manifest || values["titan-revision"] || values.download) fail("usage: --dir <staged-dir> [--dry-run]");
+    if (!values.dir || values.version || values["titan-revision"] || values.download) fail("usage: --dir <staged-dir> [--dry-run]");
     await publish({ dir: values.dir, dryRun: values["dry-run"] });
   }
 }

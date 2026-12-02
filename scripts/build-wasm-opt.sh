@@ -1,23 +1,14 @@
 #!/usr/bin/env bash
 # Reproducible single-threaded, MEMFS build of Binaryen's `wasm-opt` for the
-# playground's Compiler Worker (browsers without cross-origin isolation) and
-# for Node CI. Titan browser images need Binaryen's real `--stack-check`
-# instrumentation (`__set_stack_limits`) and DWARF-preserving optimization
-# (`--debuginfo`), and Binaryen's published Node build uses pthreads and
-# NODERAWFS, which neither a non-isolated page nor a module Worker can run.
-#
-# The build follows upstream's own `BUILD_FOR_BROWSER` recipe
-# (CMakeLists.txt: `-sENVIRONMENT=web,worker`, `-sINVOKE_RUN=0`,
-# `-sEXPORTED_RUNTIME_METHODS=run,callMain,FS`, `-sEXPORT_ES6`, MEMFS) with two
-# deliberate edits to upstream's CMakeLists.txt:
+# playground's Compiler Worker and Node CI. Titan browser images extract
+# `.debug_line` to a v3 source map in `titanc.wasm` (`prepare_trace`) before
+# `wasm-opt` runs with `-ism/-osm/-osu --debuginfo --stack-check`, so Binaryen
+# runs with `BUILD_LLVM_DWARF=OFF` (no LLVM DWARF writer) and `-msimd128`
+# (`dlmalloc`), matching upstream's `BUILD_FOR_BROWSER` recipe with one
+# deliberate edit to upstream's CMakeLists.txt:
 #   * the environment also admits `node`, so `scripts/verify-examples.mjs`
-#     runs the very artifact the browser loads; and
-#   * full LLVM DWARF support stays ON. Upstream forces it OFF for Emscripten
-#     builds "for size"; without it `--debuginfo` cannot rewrite the
-#     `.debug_line` tables that `browsertrace.lua` turns into the image's
-#     trace table.
+#     runs the very artifact the browser loads.
 #
-# Usage: scripts/build-wasm-opt.sh <work-dir> <output-dir>
 # Environment: EMSDK (default ~/.local/emsdk), CMAKE (default `cmake`),
 # JOBS (default `nproc`).
 #
@@ -80,16 +71,17 @@ patch_line() {
     exit 1
   fi
 }
-patch_line '  set(BUILD_LLVM_DWARF OFF)' ''
 patch_line '    add_link_flag("-sENVIRONMENT=web,worker")' '    add_link_flag("-sENVIRONMENT=web,worker,node")'
 
 prefix_maps="-ffile-prefix-map=$src=/binaryen -ffile-prefix-map=$build=/build -ffile-prefix-map=$emsdk=/emsdk"
+compile_flags="$prefix_maps -msimd128"
 "$emcmake" "$cmake_bin" -S "$src" -B "$build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  "-DCMAKE_C_FLAGS=$prefix_maps" \
-  "-DCMAKE_CXX_FLAGS=$prefix_maps" \
+  "-DCMAKE_C_FLAGS=$compile_flags" \
+  "-DCMAKE_CXX_FLAGS=$compile_flags" \
   -DBUILD_FOR_BROWSER=ON \
-  -DBUILD_LLVM_DWARF=ON \
+  -DBUILD_LLVM_DWARF=OFF \
+  -DBYN_ENABLE_ASSERTIONS=OFF \
   -DBUILD_TESTS=OFF \
   -DEMSCRIPTEN_ENABLE_PTHREADS=OFF \
   -DEMSCRIPTEN_ENABLE_WASM_EH=ON \

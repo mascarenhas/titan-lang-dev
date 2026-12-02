@@ -1,0 +1,442 @@
+-- Procedural pixel-art RGBA surfaces and sprite sheets for Huygens Landing.
+-- Built once at startup in pure Titan and uploaded to offscreen canvases.
+
+local browser = import "browser"
+local math = import "math"
+local physics = import "physics"
+local strings = import "string"
+
+local type Val = browser.BrowserValue
+
+const VW: integer = 320
+const VH: integer = 200
+const DISPLAY_W: integer = VW * 2
+const DISPLAY_H: integer = VH * 2
+const RIDGE_W: integer = VW + 40
+const FAR_RIDGE_Y: integer = 104
+const FAR_RIDGE_H: integer = 70
+const NEAR_RIDGE_Y: integer = 130
+const NEAR_RIDGE_H: integer = 56
+const MOTES_Y: integer = 24
+const MOTES_H: integer = 130
+const MOTE_COUNT: integer = 22
+
+-- Pre-encoded 4-byte RGBA pixel constants (zero per-pixel string allocation).
+local const PX_CLEAR: string = "\x00\x00\x00\x00"
+local const PX_SKY_0: string = "\x0b\x0e\x12\xff"
+local const PX_SKY_1: string = "\x1c\x15\x14\xff"
+local const PX_SKY_2: string = "\x3d\x22\x14\xff"
+local const PX_SKY_3: string = "\x76\x3f\x1c\xff"
+local const PX_SKY_4: string = "\xb6\x6d\x2a\xff"
+local const PX_SKY_5: string = "\xdf\xaa\x58\xff"
+local const PX_STAR_BRIGHT: string = "\xf4\xed\xc4\xff"
+local const PX_STAR_DIM: string = "\xb8\xb2\x9b\xff"
+local const PX_MOTE: string = "\xf4\xed\xc4\x52"
+local const PX_HUD_BG: string = "\x08\x0a\x07\xc7"
+local const PX_HUD_RULE: string = "\xe2\xd8\x98\x40"
+local const PX_FUEL_TRACK: string = "\x23\x28\x20\xff"
+local const PX_SATURN_BACK: string = "\x8a\x6d\x3b\xff"
+local const PX_SATURN_SHADE: string = "\x6e\x4e\x2a\xff"
+local const PX_SATURN_BAND: string = "\xc9\xa5\x5b\xff"
+local const PX_SATURN_LIT: string = "\xe2\xc7\x7f\xff"
+local const PX_SATURN_FRONT: string = "\xe2\xd8\x98\xff"
+local const PX_RIDGE_FAR: string = "\x2b\x1a\x12\xff"
+local const PX_RIDGE_NEAR: string = "\x3f\x24\x16\xff"
+local const PX_ROCK: string = "\x24\x18\x14\xff"
+local const PX_CRUST_TOP: string = "\x7a\x4d\x2c\xff"
+local const PX_CRUST_SUB: string = "\x3a\x25\x1c\xff"
+local const PX_LAKE_BODY: string = "\x0b\x22\x2a\xff"
+local const PX_LAKE_RIM: string = "\x19\x48\x57\xff"
+local const PX_PAD_BASE: string = "\x5c\x57\x49\xff"
+local const PX_PAD_TOP: string = "\xe2\xd8\x98\xff"
+
+local const PALETTE: {string: string} = {
+  ["G"] = "\xe2\xd8\x98\xff",
+  ["L"] = "\xf4\xed\xc4\xff",
+  ["B"] = "\x9b\x87\x4b\xff",
+  ["D"] = "\x2c\x31\x38\xff",
+  ["S"] = "\xa9\xd1\xbe\xff",
+  ["O"] = "\xd9\x6c\x38\xff",
+  ["C"] = "\xf2\xe5\xc6\xff",
+  ["W"] = "\xff\xf7\xdb\xff",
+  ["A"] = "\xff\xb3\x47\xff",
+  ["R"] = "\xd9\x4e\x2a\xff",
+}
+
+local const BAYER4: const { integer } = {
+  0, 8, 2, 10,
+  12, 4, 14, 6,
+  3, 11, 1, 9,
+  15, 7, 13, 5,
+}
+
+local record SkyBand
+  const y: integer
+  const h: integer
+  const px: string
+end
+
+local const SKY_BANDS: const { SkyBand } = {
+  SkyBand(0, 28, PX_SKY_0),
+  SkyBand(28, 30, PX_SKY_1),
+  SkyBand(58, 34, PX_SKY_2),
+  SkyBand(92, 38, PX_SKY_3),
+  SkyBand(130, 36, PX_SKY_4),
+  SkyBand(166, 34, PX_SKY_5),
+}
+
+local record Star
+  const x: integer
+  const y: integer
+  const px: string
+end
+
+local const STARS: const { Star } = {
+  Star(22, 22, PX_STAR_BRIGHT), Star(98, 21, PX_STAR_DIM),
+  Star(141, 24, PX_STAR_BRIGHT), Star(188, 20, PX_STAR_DIM),
+  Star(278, 26, PX_STAR_BRIGHT), Star(44, 34, PX_STAR_DIM),
+  Star(126, 36, PX_STAR_DIM),
+}
+
+local record RidgePt
+  const x: integer
+  const y: integer
+end
+
+local const FAR_PTS: const { RidgePt } = {
+  RidgePt(0, 128), RidgePt(32, 114), RidgePt(64, 126), RidgePt(104, 108),
+  RidgePt(148, 130), RidgePt(188, 116), RidgePt(228, 106), RidgePt(272, 122),
+  RidgePt(320, 112), RidgePt(360, 124),
+}
+
+local const NEAR_PTS: const { RidgePt } = {
+  RidgePt(0, 146), RidgePt(42, 134), RidgePt(86, 148), RidgePt(134, 138),
+  RidgePt(176, 152), RidgePt(214, 132), RidgePt(258, 148), RidgePt(296, 134),
+  RidgePt(320, 142), RidgePt(360, 136),
+}
+
+local const PROBE_SPRITE: const { string } = {
+  "....GG....", "...GLLG...", "..GBGGBG..", ".GLLSSLLG.",
+  "GDDDDDDDDG", ".DBBBBBBD.", "..D....D..", ".D......D.",
+}
+
+local const CHUTE_SPRITE: const { string } = {
+  "....OOOOOO....", "..OOCCOOCCOO..", ".OCCOOCCOOCCO.",
+  "OCCOOCCOOCCOOO", "OOCOOCCOOCCOOO",
+}
+
+local const FLAME_SPRITES: const { const { string } } = {
+  { "..WW..", ".WAAW.", "..RR..", "..R..." },
+  { "..WW..", ".WAAW.", ".ARRA.", "..R..." },
+  { ".WWWW.", ".AAAA.", "..RR..", "...R.." },
+}
+
+local record Surface
+  const w: integer
+  const h: integer
+  const pixels: {string}
+end
+
+local function Surface.create(w: integer, h: integer, fill: string): Surface
+  const pixels: {string} = {}
+  const total = w * h
+  for i = 1, total do
+    pixels[i] = fill
+  end
+  return Surface(w, h, pixels)
+end
+
+local function Surface:set(x: integer, y: integer, px: string)
+  if x >= 0 and x < self.w and y >= 0 and y < self.h then
+    self.pixels[y * self.w + x + 1] = px
+  end
+end
+
+local function Surface:fill_rect(x: integer, y: integer, rw: integer, rh: integer, px: string)
+  const x0 = x < 0 and 0 or x
+  const y0 = y < 0 and 0 or y
+  local x1 = x + rw
+  local y1 = y + rh
+  if x1 > self.w then x1 = self.w end
+  if y1 > self.h then y1 = self.h end
+  for py = y0, y1 - 1 do
+    const base = py * self.w + 1
+    for pxx = x0, x1 - 1 do
+      self.pixels[base + pxx] = px
+    end
+  end
+end
+
+local function Surface:encode(): string
+  const out = strings.writer()
+  defer out:close()
+  const pixels = self.pixels
+  for i = 1, #pixels do
+    out:write(pixels[i])
+  end
+  return out:drain()
+end
+
+local function expect_handle(v: Val): browser.BrowserHandle
+  case v
+  when is_handle(h) then return h
+  end
+  raise "expected a Canvas BrowserHandle from bindings.js"
+end
+
+local function upload(from_rgba: browser.BrowserHandle, surf: Surface): browser.BrowserHandle
+  return expect_handle(from_rgba:call(
+    Val.is_integer(surf.w), Val.is_integer(surf.h), Val.is_bytes(surf:encode())
+  ))
+end
+
+local function build_sky(from_rgba: browser.BrowserHandle): browser.BrowserHandle
+  const surf = Surface.create(VW, VH, PX_SKY_0)
+  for i = 1, #SKY_BANDS do
+    const band = SKY_BANDS[i]
+    surf:fill_rect(0, band.y, VW, band.h, band.px)
+    if i > 1 then
+      const prev_px = SKY_BANDS[i - 1].px
+      for dy = 0, 7 do
+        const cut = (8 - dy) * 2
+        const row_off = (dy & 3) * 4
+        for x = 0, VW - 1 do
+          if BAYER4[row_off + (x & 3) + 1] < cut then
+            surf:set(x, band.y + dy, prev_px)
+          end
+        end
+      end
+    end
+  end
+
+  for i = 1, #STARS do
+    const st = STARS[i]
+    surf:set(st.x, st.y, st.px)
+  end
+
+  -- Ringed Saturn glowing through Titan's golden tholin haze.
+  const sx = 248
+  const sy = 46
+  const pi = math.pi
+  local a = pi
+  while a <= pi * 2.0 do
+    const rx: integer = math.floor(sx + math.cos(a) * 34.0 + 0.5)
+    const ry: integer = math.floor(sy + math.sin(a) * 7.0 - math.cos(a) * 5.0 + 0.5)
+    surf:set(rx, ry, PX_SATURN_BACK)
+    surf:set(rx + 1, ry, PX_SATURN_BACK)
+    a = a + 0.04
+  end
+  for dy = -13, 13 do
+    for dx = -13, 13 do
+      if dx * dx + dy * dy <= 169 then
+        local px: string
+        if dx - dy * 0.4 > 5.0 then
+          px = PX_SATURN_SHADE
+        elseif dy == 3 or dy == -3 or dy == 7 or dy == -7 then
+          px = PX_SATURN_BAND
+        else
+          px = PX_SATURN_LIT
+        end
+        surf:set(sx + dx, sy + dy, px)
+      end
+    end
+  end
+  a = 0.0
+  while a <= pi do
+    const rx: integer = math.floor(sx + math.cos(a) * 34.0 + 0.5)
+    const ry: integer = math.floor(sy + math.sin(a) * 7.0 - math.cos(a) * 5.0 + 0.5)
+    surf:set(rx, ry, PX_SATURN_FRONT)
+    surf:set(rx + 1, ry, PX_SATURN_FRONT)
+    a = a + 0.03
+  end
+
+  return upload(from_rgba, surf)
+end
+
+local function ridge_y(pts: const { RidgePt }, x: integer): integer
+  for i = 1, #pts - 1 do
+    const a = pts[i]
+    const b = pts[i + 1]
+    if x >= a.x and x <= b.x then
+      const span = b.x - a.x
+      if span <= 0 then return a.y end
+      return a.y + ((b.y - a.y) * (x - a.x)) // span
+    end
+  end
+  return pts[#pts].y
+end
+
+local function build_ridge(
+  from_rgba: browser.BrowserHandle,
+  y_top: integer,
+  h: integer,
+  px: string,
+  pts: const { RidgePt }
+): browser.BrowserHandle
+  const surf = Surface.create(RIDGE_W, h, PX_CLEAR)
+  for x = 0, RIDGE_W - 1 do
+    local top = ridge_y(pts, x) - y_top
+    if top < 0 then top = 0 end
+    if top < h then
+      surf:fill_rect(x, top, 1, h - top, px)
+    end
+  end
+  return upload(from_rgba, surf)
+end
+
+local function build_motes(from_rgba: browser.BrowserHandle): browser.BrowserHandle
+  const surf = Surface.create(VW, MOTES_H, PX_CLEAR)
+  local rng = 0x9e3779b9
+  for _ = 1, MOTE_COUNT do
+    rng = rng ~ ((rng << 13) & 0xffffffff)
+    rng = rng ~ (rng >> 17)
+    rng = rng ~ ((rng << 5) & 0xffffffff)
+    const mx = rng % (VW - 2)
+    const my = (rng // 31) % (MOTES_H - 1)
+    surf:set(mx, my, PX_MOTE)
+    surf:set(mx + 1, my, PX_MOTE)
+  end
+  return upload(from_rgba, surf)
+end
+
+local function build_terrain(
+  from_rgba: browser.BrowserHandle,
+  get_2d: browser.BrowserHandle,
+  fill_text: browser.BrowserHandle
+): browser.BrowserHandle
+  const surf = Surface.create(VW, VH, PX_CLEAR)
+  for x = 0, VW - 1 do
+    const gy: integer = math.floor(physics.ground_y(x * 1.0) + 0.5)
+    if gy < VH then
+      surf:fill_rect(x, gy, 1, VH - gy, PX_ROCK)
+      surf:fill_rect(x, gy, 1, 2, PX_CRUST_TOP)
+      surf:fill_rect(x, gy + 2, 1, 3, PX_CRUST_SUB)
+    end
+  end
+
+  for i = 1, #physics.LAKES do
+    const lake = physics.LAKES[i]
+    const lx: integer = math.floor(lake.x1)
+    const lw: integer = math.floor(lake.x2 - lake.x1)
+    const ly: integer = math.floor(lake.y)
+    surf:fill_rect(lx, ly, lw, VH - ly, PX_LAKE_BODY)
+    surf:fill_rect(lx, ly, lw, 2, PX_LAKE_RIM)
+  end
+
+  for i = 1, #physics.PADS do
+    const pad = physics.PADS[i]
+    const px1: integer = math.floor(pad.x1)
+    const pw: integer = math.floor(pad.x2 - pad.x1)
+    const py: integer = math.floor(pad.y)
+    surf:fill_rect(px1, py - 1, pw, 3, PX_PAD_BASE)
+    surf:fill_rect(px1 + 2, py - 1, pw - 4, 1, PX_PAD_TOP)
+  end
+
+  const canvas = upload(from_rgba, surf)
+  local ok = false
+  defer if not ok then canvas:close() end
+
+  const g = expect_handle(get_2d:call(Val.is_handle(canvas), Val.is_boolean(true)))
+  defer g:close()
+  for i = 1, #physics.PADS do
+    const pad = physics.PADS[i]
+    const tag = strings.format("%s %dx", pad.name, pad.multiplier)
+    const half = #tag * 1.8
+    local cx = (pad.x1 + pad.x2) * 0.5
+    if cx < 4.0 + half then cx = 4.0 + half end
+    if cx > VW - 4.0 - half then cx = VW - 4.0 - half end
+    fill_text:call(
+      Val.is_handle(g), Val.is_string(tag),
+      Val.is_float(cx), Val.is_float(pad.y + 10.0),
+      Val.is_string("#f4edc4"), Val.is_string("bold 6px monospace"),
+      Val.is_string("center")
+    )
+  end
+
+  ok = true
+  return canvas
+end
+
+local function build_sprite(
+  from_rgba: browser.BrowserHandle,
+  rows: const { string }
+): browser.BrowserHandle
+  const h = #rows
+  const w = #rows[1]
+  const surf = Surface.create(w, h, PX_CLEAR)
+  for r = 1, h do
+    const row = rows[r]
+    for c = 1, w do
+      const ch = strings.sub(row, c, c)
+      const px? = PALETTE[ch]
+      if px ~= nil then
+        surf:set(c - 1, r - 1, px)
+      end
+    end
+  end
+  return upload(from_rgba, surf)
+end
+
+local function build_hud_bar(from_rgba: browser.BrowserHandle): browser.BrowserHandle
+  const surf = Surface.create(VW, 18, PX_HUD_BG)
+  surf:fill_rect(0, 17, VW, 1, PX_HUD_RULE)
+  surf:fill_rect(208, 5, 44, 6, PX_FUEL_TRACK)
+  return upload(from_rgba, surf)
+end
+
+record Assets
+  const sky: browser.BrowserHandle
+  const far_ridge: browser.BrowserHandle
+  const near_ridge: browser.BrowserHandle
+  const motes: browser.BrowserHandle
+  const terrain: browser.BrowserHandle
+  const hud_bar: browser.BrowserHandle
+  const probe: browser.BrowserHandle
+  const chute: browser.BrowserHandle
+  const flames: const { browser.BrowserHandle }
+end
+
+function Assets.build(
+  from_rgba: browser.BrowserHandle,
+  get_2d: browser.BrowserHandle,
+  fill_text: browser.BrowserHandle
+): Assets
+  local ok = false
+  const opened: {browser.BrowserHandle} = {}
+  defer if not ok then
+    for i = #opened, 1, -1 do opened[i]:close() end
+  end
+  const track = function (h: browser.BrowserHandle): browser.BrowserHandle
+    opened[#opened + 1] = h
+    return h
+  end
+
+  const sky = track(build_sky(from_rgba))
+  const far_ridge = track(build_ridge(from_rgba, FAR_RIDGE_Y, FAR_RIDGE_H, PX_RIDGE_FAR, FAR_PTS))
+  const near_ridge = track(build_ridge(from_rgba, NEAR_RIDGE_Y, NEAR_RIDGE_H, PX_RIDGE_NEAR, NEAR_PTS))
+  const motes = track(build_motes(from_rgba))
+  const terrain = track(build_terrain(from_rgba, get_2d, fill_text))
+  const hud_bar = track(build_hud_bar(from_rgba))
+  const probe = track(build_sprite(from_rgba, PROBE_SPRITE))
+  const chute = track(build_sprite(from_rgba, CHUTE_SPRITE))
+  const f1 = track(build_sprite(from_rgba, FLAME_SPRITES[1]))
+  const f2 = track(build_sprite(from_rgba, FLAME_SPRITES[2]))
+  const f3 = track(build_sprite(from_rgba, FLAME_SPRITES[3]))
+
+  ok = true
+  return Assets(sky, far_ridge, near_ridge, motes, terrain, hud_bar, probe, chute, { f1, f2, f3 })
+end
+
+function Assets:close()
+  self.sky:close()
+  self.far_ridge:close()
+  self.near_ridge:close()
+  self.motes:close()
+  self.terrain:close()
+  self.hud_bar:close()
+  self.probe:close()
+  self.chute:close()
+  for i = 1, #self.flames do
+    self.flames[i]:close()
+  end
+end

@@ -1,0 +1,189 @@
+-- Procedural RGBA DataTexture and static geometry buffer builders for Gravity Assist.
+-- All textures, starfield coordinates, Titan orbital track, and ring UVs are generated
+-- once in Titan and uploaded as raw byte buffers through thin Three.js primitives.
+
+local math = import "math"
+local strings = import "string"
+
+const SATURN_TEX_W: integer = 256
+const SATURN_TEX_H: integer = 128
+const RING_TEX_W: integer = 256
+const RING_TEX_H: integer = 4
+const TITAN_TEX_W: integer = 128
+const TITAN_TEX_H: integer = 64
+const STAR_COUNT: integer = 460
+const TITAN_TRACK_SEGMENTS: integer = 96
+const RING_SEGMENTS: integer = 72
+
+local record ColorStop
+  const pos: float
+  const r: integer
+  const g: integer
+  const b: integer
+end
+
+local const SATURN_STOPS: const {ColorStop} = {
+  ColorStop(0.00, 105, 93, 70),
+  ColorStop(0.12, 142, 123, 86),
+  ColorStop(0.22, 198, 176, 120),
+  ColorStop(0.34, 226, 209, 154),
+  ColorStop(0.46, 240, 227, 184),
+  ColorStop(0.54, 215, 190, 130),
+  ColorStop(0.66, 229, 212, 159),
+  ColorStop(0.78, 183, 157, 103),
+  ColorStop(0.88, 135, 114, 77),
+  ColorStop(1.00, 92, 81, 61),
+}
+
+local const TITAN_STOPS: const {ColorStop} = {
+  ColorStop(0.00, 184, 116, 42),
+  ColorStop(0.35, 223, 160, 67),
+  ColorStop(0.65, 230, 180, 90),
+  ColorStop(1.00, 168, 98, 32),
+}
+
+local function clamp_byte(v: float): integer
+  local const n: integer = math.floor(v + 0.5)
+  if n < 0 then return 0 end
+  if n > 255 then return 255 end
+  return n
+end
+
+local function sample_gradient(stops: const {ColorStop}, u: float): (integer, integer, integer)
+  local const count = #stops
+  if u <= stops[1].pos then
+    return stops[1].r, stops[1].g, stops[1].b
+  end
+  for i = 1, count - 1 do
+    local const a = stops[i]
+    local const b = stops[i + 1]
+    if u <= b.pos then
+      local const span = b.pos - a.pos
+      local const f = span > 0.0 and (u - a.pos) / span or 0.0
+      return clamp_byte(a.r + (b.r - a.r) * f),
+             clamp_byte(a.g + (b.g - a.g) * f),
+             clamp_byte(a.b + (b.b - a.b) * f)
+    end
+  end
+  local const last = stops[count]
+  return last.r, last.g, last.b
+end
+
+local function blend_channel(base: integer, over: integer, alpha: float): integer
+  return clamp_byte(base * (1.0 - alpha) + over * alpha)
+end
+
+-- Build 256x128 RGBA texture for Saturn (bottom-to-top for DataTexture flipY=false).
+function build_saturn_rgba(): string
+  local const out = strings.writer()
+  defer out:close()
+  local const last_row = SATURN_TEX_H - 1
+  for y = 0, last_row do
+    local const top_y = last_row - y
+    local const u = top_y / (last_row * 1.0)
+    local r, g, b = sample_gradient(SATURN_STOPS, u)
+    if top_y % 3 == 0 then
+      if top_y % 6 == 0 then
+        r = blend_channel(r, 255, 0.08)
+        g = blend_channel(g, 248, 0.08)
+        b = blend_channel(b, 220, 0.08)
+      else
+        r = blend_channel(r, 40, 0.07)
+        g = blend_channel(g, 30, 0.07)
+        b = blend_channel(b, 15, 0.07)
+      end
+    end
+    out:write(strings.rep(strings.char(r, g, b, 255), SATURN_TEX_W))
+  end
+  return out:drain()
+end
+
+-- Build 256x4 radial RGBA texture for Saturn's rings (including Cassini Division & Encke Gap).
+function build_ring_rgba(): string
+  local const row = strings.writer()
+  defer row:close()
+  local const denom = (RING_TEX_W - 1) * 1.0
+  for x = 0, RING_TEX_W - 1 do
+    local const u = x / denom
+    local r = 226
+    local g = 212
+    local b = 152
+    local a = 0
+    if u < 0.16 then
+      r = 160; g = 144; b = 104
+      a = clamp_byte(70.0 * (u / 0.16))
+    elseif u < 0.56 then
+      local const k = 0.85 + 0.15 * math.sin(u * 90.0)
+      r = clamp_byte(234.0 * k); g = clamp_byte(218.0 * k)
+      b = clamp_byte(158.0 * k); a = clamp_byte(215.0 * k)
+    elseif u < 0.64 then
+      r = 90; g = 82; b = 60; a = 24
+    elseif u < 0.94 then
+      local const encke = math.abs(u - 0.86) < 0.012 and 0.15 or 1.0
+      local const k = 0.9 + 0.1 * math.cos(u * 120.0)
+      r = clamp_byte(214.0 * k); g = clamp_byte(202.0 * k)
+      b = clamp_byte(156.0 * k); a = clamp_byte(175.0 * encke)
+    end
+    row:write(strings.char(r, g, b, a))
+  end
+  return strings.rep(row:drain(), RING_TEX_H)
+end
+
+-- Build 128x64 RGBA texture for Titan's amber tholin haze.
+function build_titan_rgba(): string
+  local const out = strings.writer()
+  defer out:close()
+  local const last_row = TITAN_TEX_H - 1
+  for y = 0, last_row do
+    local const top_y = last_row - y
+    local const u = top_y / (last_row * 1.0)
+    local r, g, b = sample_gradient(TITAN_STOPS, u)
+    out:write(strings.rep(strings.char(r, g, b, 255), TITAN_TEX_W))
+  end
+  return out:drain()
+end
+
+local function hash01(seed: float): float
+  local const s = math.sin(seed * 12.9898 + 78.233) * 43758.5453
+  return s - math.floor(s)
+end
+
+-- Build uniformly scattered spherical starfield float32 positions (460 x 3).
+function build_starfield_positions(): string
+  local const out = strings.writer()
+  defer out:close()
+  local const two_pi = math.pi * 2.0
+  for i = 0, STAR_COUNT - 1 do
+    local const base = i * 3.0
+    local const theta = hash01(base + 1.0) * two_pi
+    local const u = hash01(base + 2.0) * 2.0 - 1.0
+    local const r = 85.0 + hash01(base + 3.0) * 45.0
+    local const s = math.sqrt(math.max(0.0, 1.0 - u * u))
+    out:write(strings.pack("<fff", r * s * math.cos(theta), r * u, r * s * math.sin(theta)))
+  end
+  return out:drain()
+end
+
+-- Build Titan's circular equatorial orbital track float32 positions (96 x 3).
+function build_titan_track_positions(radius: float): string
+  local const out = strings.writer()
+  defer out:close()
+  local const two_pi = math.pi * 2.0
+  for i = 0, TITAN_TRACK_SEGMENTS - 1 do
+    local const a = (i / (TITAN_TRACK_SEGMENTS * 1.0)) * two_pi
+    out:write(strings.pack("<fff", math.cos(a) * radius, 0.0, math.sin(a) * radius))
+  end
+  return out:drain()
+end
+
+-- Build radial UVs (inner=0.0, outer=1.0, v=0.5) matching THREE.RingGeometry(r0, r1, segs, 1).
+function build_ring_radial_uvs(segments: integer): string
+  local const out = strings.writer()
+  defer out:close()
+  local const inner = strings.pack("<ff", 0.0, 0.5)
+  local const outer = strings.pack("<ff", 1.0, 0.5)
+  local const ring_verts = segments + 1
+  out:write(strings.rep(inner, ring_verts))
+  out:write(strings.rep(outer, ring_verts))
+  return out:drain()
+end

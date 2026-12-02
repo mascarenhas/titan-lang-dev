@@ -18,8 +18,8 @@ local function initial_tasks(): {Task}
 end
 
 local function format_clock(seconds: integer): string
-  local mins = seconds // 60
-  local secs = seconds % 60
+  const mins = seconds // 60
+  const secs = seconds % 60
   return strings.format("%02d:%02d", mins, secs)
 end
 
@@ -32,9 +32,9 @@ local function count_done(tasks: const? {Task}): integer
 end
 
 local function toggle_task(tasks: {Task}, target_id: integer): {Task}
-  local next_list: {Task} = {}
+  const next_list: {Task} = {}
   for i = 1, #tasks do
-    local item = tasks[i]
+    const item = tasks[i]
     if item.id == target_id then
       next_list[i] = Task(item.id, item.title, not item.done)
     else
@@ -45,9 +45,9 @@ local function toggle_task(tasks: {Task}, target_id: integer): {Task}
 end
 
 local function remove_task(tasks: {Task}, target_id: integer): {Task}
-  local next_list: {Task} = {}
+  const next_list: {Task} = {}
   for i = 1, #tasks do
-    local item = tasks[i]
+    const item = tasks[i]
     if item.id ~= target_id then
       next_list[#next_list + 1] = item
     end
@@ -56,7 +56,7 @@ local function remove_task(tasks: {Task}, target_id: integer): {Task}
 end
 
 local function append_task(tasks: {Task}, id: integer, title: string): {Task}
-  local next_list: {Task} = {}
+  const next_list: {Task} = {}
   for i = 1, #tasks do
     next_list[i] = tasks[i]
   end
@@ -65,9 +65,9 @@ local function append_task(tasks: {Task}, id: integer, title: string): {Task}
 end
 
 local function filter_tasks(tasks: {Task}, mode: string): {Task}
-  local visible: {Task} = {}
+  const visible: {Task} = {}
   for i = 1, #tasks do
-    local item = tasks[i]
+    const item = tasks[i]
     if mode == "all" or (mode == "open" and not item.done) or (mode == "done" and item.done) then
       visible[#visible + 1] = item
     end
@@ -76,7 +76,7 @@ local function filter_tasks(tasks: {Task}, mode: string): {Task}
 end
 
 local function filter_pill(label: string, mode: string, active: string, set_filter: function (string): ()): react.VNode
-  local cls = active == mode and "mr-pill mr-pill-active" or "mr-pill"
+  const cls = active == mode and "mr-pill mr-pill-active" or "mr-pill"
   return react.button {
     class = cls,
     text = label,
@@ -86,20 +86,20 @@ end
 
 --- Interactive checklist component written with named arguments in lieu of JSX.
 local function App(): react.VNode
-  local tasks, set_tasks = react.useState(initial_tasks())
-  local next_id, set_next_id = react.useState(4)
-  local draft, set_draft = react.useState("")
-  local filter, set_filter = react.useState("all")
-  local clock_running, set_clock_running = react.useState(false)
-  local elapsed, set_elapsed, update_elapsed = react.useState(0)
+  const tasks, set_tasks = react.useState(initial_tasks())
+  const next_id, set_next_id = react.useState(4)
+  const draft, set_draft = react.useState("")
+  const filter, set_filter = react.useState("all")
+  const clock_running, set_clock_running = react.useState(false)
+  const elapsed, set_elapsed, update_elapsed = react.useState(0)
 
-  local done_count = count_done(tasks)
-  local visible = filter_tasks(tasks, filter)
+  const done_count = count_done(tasks)
+  const visible = filter_tasks(tasks, filter)
 
   -- Effect 1: mirror reconciliation and checklist progress to the host status line.
   react.useEffect(function (): react.Cleanup?
-    local renders, ops = react.stats()
-    local unit = ops == 1 and "DOM op" or "DOM ops"
+    const renders, ops = react.stats()
+    const unit = ops == 1 and "DOM op" or "DOM ops"
     react.set_status(strings.format(
       "Render #%d · %d %s · %d/%d complete",
       renders, ops, unit, done_count, #tasks
@@ -110,8 +110,8 @@ local function App(): react.VNode
   -- Effect 2: drive a real async `timer.ticker` while the clock runs, and cancel on cleanup.
   react.useEffect(function (): react.Cleanup?
     if not clock_running then return nil end
-    local ticker_task = async.run<|nil, value|>(function (): nil
-      local ticker = timer.ticker(1000)
+    const ticker_task = async.run<|nil, value|>(function (): nil
+      const ticker = timer.ticker(1000)
       defer ticker:close()
       while ticker:tick() do
         update_elapsed(function (s) return s + 1 end)
@@ -123,17 +123,17 @@ local function App(): react.VNode
     end
   end, {clock_running})
 
-  local add_draft = function ()
+  const add_draft = function ()
     if #draft == 0 then return end
     set_tasks(append_task(tasks, next_id, draft))
     set_next_id(next_id + 1)
     set_draft("")
   end
 
-  local list_nodes: {react.VNode} = {}
+  const list_nodes: {react.VNode} = {}
   for i = 1, #visible do
-    local item = visible[i]
-    local item_id = item.id
+    const item = visible[i]
+    const item_id = item.id
     list_nodes[i] = react.li {
       class = "mr-item",
       children = {

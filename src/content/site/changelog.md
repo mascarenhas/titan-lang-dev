@@ -7,6 +7,15 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.6.3
+
+*Tag: [`v0.6.3`](https://github.com/mascarenhas/titan/releases/tag/v0.6.3) · Commit `f21f426`*
+
+- **Static linter, nominal-layout privacy, and dependency checks (`titan#450`, `titan#451`, `titan#452`, `titan#454`, `titan#456`, `titan#459`):** Added `titanc --lint` (19 static lint rules across dead code, shadowing, unused values, and suspicious constructs), restricted cross-module nominal C struct layout exposure for source imports (`titan#450`), added the `gc.keep_alive` liveness intrinsic (`titan#452`), lint-cleaned the standard library and test suite, and added automated freshness checks and updates for bundled dependencies (`titan#456`, `titan#459`).
+- **Browser target filesystem, SQLite, virtual processes, and threads (`titan#455`, `titan#460`, `titan#461`, `titan#467`):** Expanded the `--target browser` standard provider to 24 modules with a `uwasi` virtual filesystem and optional durable OPFS mounts (`titan.fs`), worker-backed asynchronous `titan.sqlite3`, Web Worker virtual child processes (`titan.os` `spawn`, `Process`, `ExitStatus`), and `titan.thread` channels, worker handles, and `Group` pools over Web Workers and growable `SharedArrayBuffer` (including `blob:` module URL child `locateFile` support in `titan#467`).
+- **Language, transfer, concurrency, and runtime ergonomics (`titan#463`, `titan#464`, `titan#465`):** Allowed lexical same-module `const` reads inside `const` initializers and definite-assignment uninitialized typed locals (`local x: T`), added portable non-yielding `timer.monotonic_ns`, added packed scalar Array, top-level Array, counted primitive `owned T[]`, and fixed `foreign T[N]` support across `titan.protobuf` and cross-state `TransferValue` channels/closures, added bounded `thread.map` worker pools, and shared refcounted `libbacktrace` symbol caches across Lua states with a Windows PE/COFF string-table lifetime fix.
+- **Browser Playground v2 (`titan#466`):** Cut link and `wasm-opt` latency via pre-optimizer DWARF source-map extraction (`prepare_trace` + `wasm-opt -ism/-osm/-osu` + `build_trace`) and pure-Lua VLQ/LEB fast paths, replaced raw `titan.a` with canonical `titan.a.gz` and `schema: 2` `< 25 MiB` gzipped CDN assets, enabled scoped `/play/` `COOP`/`COEP` cross-origin isolation, refactored the interactive showcases (*Mini-React*, *Huygens Landing on Titan*, and calibrated three-body *3D Gravity Assist Simulator*) onto thin primitive `bindings.js` shims, and added three browser console showcases (*VFS & SQLite*, *Web Worker Threads*, and *Virtual Processes*).
+
 ## v0.6.2
 
 *Tag: [`v0.6.2`](https://github.com/mascarenhas/titan/releases/tag/v0.6.2) · Commit `c9f8322`*

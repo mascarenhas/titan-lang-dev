@@ -3,7 +3,7 @@
 -- a symplectic Velocity Verlet solver, real delta-v accounting, and 3D gates.
 
 local math = import "math"
-local string = import "string"
+local strings = import "string"
 
 const MU_SATURN: float = 100.0
 const MU_TITAN: float = 5.5
@@ -20,11 +20,13 @@ const ESCAPE_R: float = 26.0
 const BURN_ACC: float = 2.6
 const FUEL_BURN_RATE: float = 28.0
 const SUBSTEPS: integer = 8
+const BASE_TIME_SCALE: float = 1.4
+const FIXED_TICK_DT: float = 1.4 / 60.0
 
 record Vec3
-  x: float
-  y: float
-  z: float
+  const x: float
+  const y: float
+  const z: float
 end
 
 function Vec3:length(): float
@@ -32,9 +34,9 @@ function Vec3:length(): float
 end
 
 function Vec3:distance(other: Vec3): float
-  local dx = self.x - other.x
-  local dy = self.y - other.y
-  local dz = self.z - other.z
+  local const dx = self.x - other.x
+  local const dy = self.y - other.y
+  local const dz = self.z - other.z
   return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 
@@ -61,14 +63,6 @@ record Controls
   retrograde: boolean
   normal_up: boolean
   normal_down: boolean
-  launch: boolean
-  reset: boolean
-  preset: integer
-  angle_deg: float
-  speed: float
-  pitch_deg: float
-  titan_phase_deg: float
-  sliders_dirty: boolean
 end
 
 record Craft
@@ -77,7 +71,7 @@ record Craft
   acc: Vec3
   time: float
   fuel: float
-  launch_speed: float
+  const launch_speed: float
   dv_gain: float
   titan_dist: float
   saturn_dist: float
@@ -85,64 +79,65 @@ record Craft
   phase: MissionPhase
 end
 
--- Three calibrated Cassini-Huygens missions:
---   1. Classic trailing Titan flyby (+1.68 dv boost) -> outer deep-space gate
---   2. 18-deg 3D inclined slingshot (+1.03 dv boost) -> south polar gate
---   3. Leading-side Titan gravity brake (-0.60 dv)   -> Cassini Division ring gate
+-- Three calibrated Cassini-Huygens missions (unpowered coast impacts Titan;
+-- prograde in-flight burns or Plan speed adjustments reach each 3D gate):
+--   1. Trailing Titan flyby -> outer deep-space gate
+--   2. 18-deg 3D inclined slingshot -> south polar gate
+--   3. Leading-side Titan gravity brake -> Cassini Division ring gate
 function make_preset(index: integer): MissionPlan
   if index == 2 then
     return MissionPlan {
       name = "3D Polar Slingshot", goal_label = "South Polar Beacon",
-      angle_deg = -5.0, speed = 5.15, pitch_deg = 18.0, titan_phase_deg = 75.0,
+      angle_deg = -5.0, speed = 4.80, pitch_deg = 18.0, titan_phase_deg = 75.0,
       gate = Vec3(-12.43, -7.86, -9.49),
     }
   elseif index == 3 then
     return MissionPlan {
       name = "Ring-Dive Gravity Brake", goal_label = "Cassini Division Gate",
-      angle_deg = 5.0, speed = 5.60, pitch_deg = -5.0, titan_phase_deg = 35.0,
+      angle_deg = 5.0, speed = 5.00, pitch_deg = -5.0, titan_phase_deg = 35.0,
       gate = Vec3(-1.41, 0.0, -3.37),
     }
   end
   return MissionPlan {
     name = "Titan Slingshot", goal_label = "Outer System Gate",
-    angle_deg = 0.0, speed = 5.10, pitch_deg = 4.0, titan_phase_deg = 70.0,
+    angle_deg = 0.0, speed = 4.60, pitch_deg = 4.0, titan_phase_deg = 70.0,
     gate = Vec3(-17.41, -1.77, -0.40),
   }
 end
 
 function titan_position(t: float, phase_deg: float): Vec3
-  local theta = math.rad(phase_deg) + TITAN_OMEGA * t
+  local const theta = math.rad(phase_deg) + TITAN_OMEGA * t
   return Vec3(TITAN_ORBIT_R * math.cos(theta), 0.0, TITAN_ORBIT_R * math.sin(theta))
 end
 
 function gravity_accel(pos: Vec3, t: float, phase_deg: float): (Vec3, float, float)
-  local r2 = pos.x * pos.x + pos.y * pos.y + pos.z * pos.z + 1e-6
-  local r_saturn = math.sqrt(r2)
-  local inv_r3 = -MU_SATURN / (r2 * r_saturn)
+  local const r2 = pos.x * pos.x + pos.y * pos.y + pos.z * pos.z + 1e-6
+  local const r_saturn = math.sqrt(r2)
+  local const inv_r3 = -MU_SATURN / (r2 * r_saturn)
 
-  local titan = titan_position(t, phase_deg)
-  local dx = pos.x - titan.x
-  local dy = pos.y - titan.y
-  local dz = pos.z - titan.z
-  local d2_raw = dx * dx + dy * dy + dz * dz
-  local d2 = d2_raw + TITAN_SOFT2
-  local inv_d3 = -MU_TITAN / (d2 * math.sqrt(d2))
+  local const titan = titan_position(t, phase_deg)
+  local const dx = pos.x - titan.x
+  local const dy = pos.y - titan.y
+  local const dz = pos.z - titan.z
+  local const d2_raw = dx * dx + dy * dy + dz * dz
+  local const d2 = d2_raw + TITAN_SOFT2
+  local const inv_d3 = -MU_TITAN / (d2 * math.sqrt(d2))
 
   return Vec3(pos.x * inv_r3 + dx * inv_d3, pos.y * inv_r3 + dy * inv_d3,
     pos.z * inv_r3 + dz * inv_d3), math.sqrt(d2_raw), r_saturn
 end
 
 local function launch_velocity(plan: MissionPlan): Vec3
-  local ang = math.rad(plan.angle_deg)
-  local pitch = math.rad(plan.pitch_deg)
-  local horiz = plan.speed * math.cos(pitch)
+  local const ang = math.rad(plan.angle_deg)
+  local const pitch = math.rad(plan.pitch_deg)
+  local const horiz = plan.speed * math.cos(pitch)
   return Vec3(horiz * math.sin(ang), plan.speed * math.sin(pitch), horiz * math.cos(ang))
 end
 
 function Craft.from_plan(plan: MissionPlan, start_flying: boolean): Craft
-  local pos = Vec3(LAUNCH_R, 0.0, 0.0)
+  local const pos = Vec3(LAUNCH_R, 0.0, 0.0)
   local acc, d_titan, r_saturn = gravity_accel(pos, 0.0, plan.titan_phase_deg)
-  local phase = start_flying and MissionPhase.flying(d_titan, false, false) or MissionPhase.planning()
+  local const phase = start_flying and MissionPhase.flying(d_titan, false, false) or MissionPhase.planning()
   return Craft {
     pos = pos, vel = launch_velocity(plan), acc = acc, time = 0.0, fuel = 100.0,
     launch_speed = plan.speed, dv_gain = 0.0, titan_dist = d_titan,
@@ -151,7 +146,7 @@ function Craft.from_plan(plan: MissionPlan, start_flying: boolean): Craft
 end
 
 function Craft:specific_energy(): float
-  local v2 = self.vel.x * self.vel.x + self.vel.y * self.vel.y + self.vel.z * self.vel.z
+  local const v2 = self.vel.x * self.vel.x + self.vel.y * self.vel.y + self.vel.z * self.vel.z
   return 0.5 * v2 - MU_SATURN / math.max(self.saturn_dist, 0.1)
 end
 
@@ -161,7 +156,7 @@ local function Craft:thrust_accel(ctrl: Controls, dt: float): Vec3
   local tx = 0.0
   local ty = 0.0
   local tz = 0.0
-  local spd = math.max(self.vel:length(), 0.001)
+  local const spd = math.max(self.vel:length(), 0.001)
   if ctrl.prograde then
     tx = (self.vel.x / spd) * BURN_ACC; ty = (self.vel.y / spd) * BURN_ACC
     tz = (self.vel.z / spd) * BURN_ACC; self.burning = 1
@@ -185,15 +180,15 @@ function Craft:step(dt: float, plan: MissionPlan, ctrl: Controls): string?
   else self.burning = 0; return nil
   end
 
-  local sub_dt = dt / SUBSTEPS
+  local const sub_dt = dt / SUBSTEPS
   local event: string? = nil
 
   for _ = 1, SUBSTEPS do
-    local thrust = self:thrust_accel(ctrl, sub_dt)
-    local vxh = self.vel.x + 0.5 * sub_dt * (self.acc.x + thrust.x)
-    local vyh = self.vel.y + 0.5 * sub_dt * (self.acc.y + thrust.y)
-    local vzh = self.vel.z + 0.5 * sub_dt * (self.acc.z + thrust.z)
-    local prev_y = self.pos.y
+    local const thrust = self:thrust_accel(ctrl, sub_dt)
+    local const vxh = self.vel.x + 0.5 * sub_dt * (self.acc.x + thrust.x)
+    local const vyh = self.vel.y + 0.5 * sub_dt * (self.acc.y + thrust.y)
+    local const vzh = self.vel.z + 0.5 * sub_dt * (self.acc.z + thrust.z)
+    local const prev_y = self.pos.y
 
     self.pos = Vec3(self.pos.x + sub_dt * vxh, self.pos.y + sub_dt * vyh, self.pos.z + sub_dt * vzh)
     self.time = self.time + sub_dt
@@ -202,12 +197,12 @@ function Craft:step(dt: float, plan: MissionPlan, ctrl: Controls): string?
     self.vel = Vec3(vxh + 0.5 * sub_dt * (next_acc.x + thrust.x),
       vyh + 0.5 * sub_dt * (next_acc.y + thrust.y), vzh + 0.5 * sub_dt * (next_acc.z + thrust.z))
 
-    local inside = 2.0 * (self:specific_energy() + MU_SATURN / LAUNCH_R)
+    local const inside = 2.0 * (self:specific_energy() + MU_SATURN / LAUNCH_R)
     self.dv_gain = (inside > 0.0 and math.sqrt(inside) or 0.0) - self.launch_speed
     if d_titan < min_titan then min_titan = d_titan end
 
     if not ring_crossed and self.time > 0.25 and prev_y * self.pos.y <= 0.0 then
-      local r_plane = math.sqrt(self.pos.x * self.pos.x + self.pos.z * self.pos.z)
+      local const r_plane = math.sqrt(self.pos.x * self.pos.x + self.pos.z * self.pos.z)
       if r_plane >= RING_INNER_R and r_plane <= RING_OUTER_R then
         ring_crossed = true; event = "ring_cross"
       end
@@ -218,8 +213,8 @@ function Craft:step(dt: float, plan: MissionPlan, ctrl: Controls): string?
     end
 
     if self.pos:distance(plan.gate) <= GATE_RADIUS then
-      local dv_pts: integer = math.floor(math.abs(self.dv_gain) * 400.0)
-      local fuel_pts: integer = math.floor(self.fuel * 4.0)
+      local const dv_pts: integer = math.floor(math.abs(self.dv_gain) * 400.0)
+      local const fuel_pts: integer = math.floor(self.fuel * 4.0)
       self.burning = 0
       self.phase = MissionPhase.intercept(self.dv_gain, self.fuel, 500 + dv_pts + fuel_pts)
       return "intercept"
@@ -239,22 +234,24 @@ function Craft:step(dt: float, plan: MissionPlan, ctrl: Controls): string?
   return event
 end
 
-function predict_path(plan: MissionPlan, points: integer): string
+-- Pack predicted ballistic trajectory vertices as little-endian float32 triples.
+function predict_path(plan: MissionPlan, points: integer): (string, integer)
   local pos = Vec3(LAUNCH_R, 0.0, 0.0)
   local vel = launch_velocity(plan)
   local acc, _, _ = gravity_accel(pos, 0.0, plan.titan_phase_deg)
   local t = 0.0
-  local dt = 0.025
-  local out = string.writer()
+  local const dt = 0.025
+  local const out = strings.writer()
   defer out:close()
 
-  out:write(string.format("%.2f,%.2f,%.2f", pos.x, pos.y, pos.z))
+  out:write(strings.pack("<fff", pos.x, pos.y, pos.z))
+  local count = 1
   for _ = 1, points do
     local broken = false
     for _ = 1, 4 do
-      local vxh = vel.x + 0.5 * dt * acc.x
-      local vyh = vel.y + 0.5 * dt * acc.y
-      local vzh = vel.z + 0.5 * dt * acc.z
+      local const vxh = vel.x + 0.5 * dt * acc.x
+      local const vyh = vel.y + 0.5 * dt * acc.y
+      local const vzh = vel.z + 0.5 * dt * acc.z
       pos = Vec3(pos.x + dt * vxh, pos.y + dt * vyh, pos.z + dt * vzh)
       t = t + dt
       local next_acc, d_titan, r_saturn = gravity_accel(pos, t, plan.titan_phase_deg)
@@ -264,8 +261,20 @@ function predict_path(plan: MissionPlan, points: integer): string
         broken = true; break
       end
     end
-    out:write(string.format(",%.2f,%.2f,%.2f", pos.x, pos.y, pos.z))
+    out:write(strings.pack("<fff", pos.x, pos.y, pos.z))
+    count = count + 1
     if broken then break end
   end
-  return out:drain()
+  return out:drain(), count
+end
+
+-- Mirrored 2W ring-buffer indexing for O(1) contiguous flown trail rendering.
+-- Returns (primary_slot, mirror_slot, draw_start, draw_count) inside [0, 2*window).
+function trail_ring_step(n: integer, window: integer): (integer, integer, integer, integer)
+  local const slot = n % window
+  local const mirror = slot + window
+  if n < window then
+    return slot, mirror, 0, n + 1
+  end
+  return slot, mirror, slot + 1, window
 end
