@@ -95,6 +95,31 @@ const CONSOLE = {
   // Served by the local site origin under /play/data/, read through browser fetch.
   'fetch-json': run => returned(run) && /GET http:\/\/127\.0\.0\.1:\d+\/play\/data\/moons\.json -> 200/.test(run.stdout) &&
     /^Saturn — Cassini-Huygens Mission Archive$/m.test(run.stdout),
+  'vfs-sqlite': run => returned(run) &&
+    /\[vfs\] sorted entries: manifest\.txt, sensor-notes\.txt/.test(run.stdout) &&
+    /\[tx\] committed 3 readings \(ids: 1, 2, 3\)/.test(run.stdout) &&
+    /\[tx\] rolled back invalid batch \(code=19 extended=275: CHECK constraint failed: altitude_km >= 0\.0/.test(run.stdout) &&
+    /^ 1 +radar +142\.5 km +true +surface lock +000102ff$/m.test(run.stdout) &&
+    /^ 2 +hasi +54\.0 km +true +- +102030$/m.test(run.stdout) &&
+    /^ 3 +gcms +18\.2 km +false +methane spike +deadbeef$/m.test(run.stdout) &&
+    /\[query\] streamed 3 rows via reusable Row:fill target/.test(run.stdout) &&
+    /\[cleanup\] unlinked files and removed \/tmp\/cassini-vfs/.test(run.stdout),
+  'parallel-threads': run => returned(run) &&
+    /\[pool\] workers=1 tiles=16 samples=4096 checksum=349995083 bins=513,511,509,517,512,510,513,511 wall=[\d.]+ ms/.test(run.stdout) &&
+    /\[pool\] workers=4 tiles=16 samples=4096 checksum=349995083 bins=513,511,509,517,512,510,513,511 wall=[\d.]+ ms/.test(run.stdout) &&
+    /\[summary\] exact match \(checksum=349995083\)/.test(run.stdout) &&
+    /\[worker-running\]/.test(run.stdout) &&
+    /\[cancel\] demo-cancel confirmed/.test(run.stdout),
+  'virtual-processes': run => returned(run) &&
+    /\[cassini-bus:1\] TELEMETRY NOMINAL/.test(run.stdout) &&
+    /\[cassini-bus:2\] DOWNLINK LOCKED/.test(run.stdout) &&
+    /\[daemon\] READY/.test(run.stdout) &&
+    /\[daemon\] exited code=0 sig=term num=15/.test(run.stdout) &&
+    /\[enoent\] unregistered-tool rejected with ENOENT \(process\.spawn\)/.test(run.stdout) &&
+    /\[batch\] admissions #3\.\.#8 succeeded \(6\/6\)/.test(run.stdout) &&
+    /\[cap\] 9th spawn rejected with EIO/.test(run.stdout) &&
+    /\[filter\] tag=cassini-bus lines=2 bytes=34/.test(run.stderr) &&
+    /\[daemon:sig\] term/.test(run.stderr),
 };
 
 // The accessible HUD every flagship game binds through `set_text`.
@@ -169,27 +194,113 @@ const PREVIEW = {
     expect(await waitForHud(frame, /CHUTE \| ALT -?\d+m \| VY -?[\d.]+ \| FUEL 100%/) !== null,
       `${label}: the descent starts under the parachute with full fuel`);
     const thrust = frame.locator('button[data-control="thrust"]');
-    await thrust.dispatchEvent('pointerdown');
+    await thrust.dispatchEvent('pointerdown', { button: 0, pointerId: 1 });
     expect(await waitForHud(frame, /RETRO \| ALT/) !== null, `${label}: thrust jettisons the parachute (RETRO)`);
     expect(await waitForHudBelow(frame, 'FUEL', 100), `${label}: holding thrust burns fuel`);
-    await thrust.dispatchEvent('pointerup');
+    await thrust.dispatchEvent('pointerup', { button: 0, pointerId: 1 });
+    await frame.waitForTimeout(80);
+    const fuelReleased = await frame.evaluate(sel => /FUEL (\d+)%/.exec(document.querySelector(sel)?.textContent ?? '')?.[1] ?? null, HUD);
+    await frame.waitForTimeout(260);
+    const fuelAfter = await frame.evaluate(sel => /FUEL (\d+)%/.exec(document.querySelector(sel)?.textContent ?? '')?.[1] ?? null, HUD);
+    expect(fuelReleased !== null && fuelReleased === fuelAfter,
+      `${label}: releasing thrust stops fuel consumption (${fuelReleased}% -> ${fuelAfter}%)`);
     expect(await canvasDrawn(frame), `${label}: the canvas shows a rendered scene`);
+    const restart = frame.locator('button[data-control="restart"]');
+    await restart.focus();
+    await restart.press('Enter');
+    expect(await waitForHud(frame, /CHUTE \| ALT -?\d+m \| VY -?[\d.]+ \| FUEL 100%/) !== null,
+      `${label}: New Drop keyboard activation resets to CHUTE with 100% fuel`);
   },
-  // The mission starts in flight; Plan returns to the planning phase, Launch
-  // flies again, and a held burn spends fuel.
+  // Calibrated slingshot: Guide OFF by default, Help modal inert isolation,
+  // speed toggle, non-auto-win coast (CAPTURED), camera arrows 0% fuel, and burn/retro indicators.
   'gravity-assist': async (frame, label, expect) => {
     expect(await frame.evaluate(() => Boolean(document.createElement('canvas').getContext('webgl2'))),
       `${label}: WebGL2 is available`);
+    const guideBtn = frame.locator('button[data-control="guide"]');
+    await guideBtn.waitFor({ timeout: 20_000 });
+    expect((await guideBtn.textContent()) === 'Guide: OFF' && (await guideBtn.getAttribute('aria-pressed')) === 'false',
+      `${label}: predicted trajectory guide is OFF by default`);
+
+    // Help modal via visible button and '?' key, with inert background isolation & slider focus guard.
+    await frame.locator('button[data-control="help"]').click();
+    const btnOpened = await frame.waitForFunction(() => {
+      const modal = document.getElementById('ga-help-modal');
+      const controls = document.querySelector('.ga-controls');
+      return Boolean(modal && getComputedStyle(modal).display !== 'none' && !modal.inert && controls?.inert);
+    }, null, { timeout: 5_000 }).then(() => true, () => false);
+    expect(btnOpened, `${label}: Help button opens modal and sets background controls inert`);
+    await frame.locator('button[data-control="help-close"]').click();
+    const btnClosed = await frame.waitForFunction(() =>
+      document.getElementById('ga-help-modal')?.inert === true && !document.querySelector('.ga-controls')?.inert,
+      null, { timeout: 5_000 }).then(() => true, () => false);
+    expect(btnClosed, `${label}: Close button dismisses Help modal and restores background controls`);
+    const speedSlider = frame.locator('input[type="range"]').first();
+    await speedSlider.focus();
+    await speedSlider.press('?');
+    await frame.waitForTimeout(100);
+    expect(await frame.evaluate(() => document.getElementById('ga-help-modal')?.inert === true),
+      `${label}: '?' inside a focused input does not open Help`);
+    const canvas = frame.locator('canvas').first();
+    await canvas.focus();
+    await canvas.press('?');
+    const keyOpened = await frame.waitForFunction(() => document.getElementById('ga-help-modal')?.inert === false,
+      null, { timeout: 5_000 }).then(() => true, () => false);
+    expect(keyOpened, `${label}: '?' on canvas opens Help modal`);
+    await frame.locator('button[data-control="help-close"]').press('?');
+    const keyClosed = await frame.waitForFunction(() => document.getElementById('ga-help-modal')?.inert === true,
+      null, { timeout: 5_000 }).then(() => true, () => false);
+    expect(keyClosed, `${label}: pressing '?' again closes Help modal`);
+
+    // Speed toggle cycles 1x -> 2x -> 4x, and unpowered Preset 1 coast reaches CAPTURED (never auto-wins!).
+    const speedBtn = frame.locator('button[data-control="speed"]');
+    const waitSpeed = expected => frame.waitForFunction(
+      txt => document.querySelector('button[data-control="speed"]')?.textContent === txt,
+      expected, { timeout: 5_000 },
+    ).then(() => true, () => false);
+    await speedBtn.click();
+    expect(await waitSpeed('Speed: 2x'), `${label}: Speed toggle advances to 2x`);
+    await speedBtn.click();
+    expect(await waitSpeed('Speed: 4x'), `${label}: Speed toggle advances to 4x`);
+    const coastEnd = await waitForHud(frame, /CAPTURED \| v [\d.]+ \| Δv [+-][\d.]+ \| Titan [\d.]+ \| Fuel 100%/, 10_000);
+    expect(coastEnd !== null && !/INTERCEPT/.test(coastEnd),
+      `${label}: unpowered default Preset 1 coast terminates in CAPTURED rather than auto-winning (${coastEnd})`);
+    await speedBtn.click();
+    expect(await waitSpeed('Speed: 0.5x'), `${label}: Speed toggle advances to 0.5x`);
+    await speedBtn.click();
+    expect(await waitSpeed('Speed: 1x'), `${label}: Speed toggle wraps back to 1x`);
+
+    // Plan mode, unfocused Arrow camera orbit (0% fuel spent), Launch, and Burn/Retro indicators + release.
     await frame.locator('button[data-control="restart"]').click();
     expect(await waitForHud(frame, /PLAN \| v [\d.]+ \| Δv [+-][\d.]+ \| Titan [\d.]+ \| Fuel 100%/) !== null,
       `${label}: Plan returns to the planning phase with full fuel`);
+    await canvas.focus();
+    await canvas.press('ArrowRight');
+    const camOrbited = await frame.waitForFunction(
+      () => /CAMERA ORBIT/i.test(document.querySelector('[data-role="status-note"]')?.textContent ?? ''),
+      null, { timeout: 5_000 },
+    ).then(() => true, () => false);
+    expect(camOrbited && await waitForHud(frame, /PLAN \| .* \| Fuel 100%/) !== null,
+      `${label}: Arrow keys orbit camera with 0% fuel spent`);
     await frame.locator('button[data-control="launch"]').click();
     expect(await waitForHud(frame, /(CRUISE|ASSIST|RING DIVE)[A-Z+ ]* \| v/) !== null, `${label}: Launch starts the flight`);
+    const thruster = frame.locator('[data-role="thruster-indicator"]');
     const burn = frame.locator('button[data-control="burn"]');
-    await burn.dispatchEvent('pointerdown');
-    expect(await waitForHudBelow(frame, 'Fuel', 100), `${label}: holding Burn spends fuel`);
-    await burn.dispatchEvent('pointerup');
-    const frameImage = await frame.locator('canvas').first().screenshot();
+    await burn.dispatchEvent('pointerdown', { button: 0, pointerId: 1 });
+    await frame.waitForFunction(() => document.querySelector('[data-role="thruster-indicator"]')?.getAttribute('data-state') === 'prograde',
+      null, { timeout: 5_000 });
+    expect(await waitForHudBelow(frame, 'Fuel', 100), `${label}: holding Burn activates prograde indicator and spends fuel`);
+    await burn.dispatchEvent('pointerup', { button: 0, pointerId: 1 });
+    await frame.waitForFunction(() => document.querySelector('[data-role="thruster-indicator"]')?.getAttribute('data-state') === 'idle',
+      null, { timeout: 5_000 });
+    const retro = frame.locator('button[data-control="retro"]');
+    await retro.dispatchEvent('pointerdown', { button: 0, pointerId: 2 });
+    await frame.waitForFunction(() => document.querySelector('[data-role="thruster-indicator"]')?.getAttribute('data-state') === 'retro',
+      null, { timeout: 5_000 });
+    await retro.dispatchEvent('pointerup', { button: 0, pointerId: 2 });
+    await frame.waitForFunction(() => document.querySelector('[data-role="thruster-indicator"]')?.getAttribute('data-state') === 'idle',
+      null, { timeout: 5_000 });
+    expect((await thruster.getAttribute('data-state')) === 'idle', `${label}: releasing Burn and Retro returns thruster indicator to IDLE`);
+    const frameImage = await canvas.screenshot();
     expect(frameImage.length > 8000, `${label}: the renderer draws a non-trivial frame (${frameImage.length} B PNG)`);
   },
 };
@@ -743,6 +854,16 @@ for (const example of selected) {
     check(!run.error, `${slug}: runs without a loader error (${run.error})`);
     check(CONSOLE[slug](run), `${slug}: console output matches (kind ${run.kind}, status ${run.status})\n` +
       `${run.stdout}\n${run.stderr}\n${run.bytes}\n${run.trace}`.split('\n').map(line => `      ${line}`).join('\n'));
+    if (slug === 'vfs-sqlite') {
+      const run2 = await runImage(directory, { PLAYGROUND_ORIGIN: siteOrigin });
+      check(!run2.error && CONSOLE[slug](run2), `${slug}: second consecutive Node run succeeds cleanly (${run2.error || run2.kind})`);
+    } else if (slug === 'virtual-processes') {
+      check(!/\[filter\]|\[daemon:sig\]/.test(run.stdout) && !/\[cassini-bus:1\]|\[daemon\] exited/.test(run.stderr) &&
+        run.spawnedWorkers === 8, `${slug}: Node separates stdout/stderr and admits exactly 8 child workers (got ${run.spawnedWorkers})`);
+      const run2 = await runImage(directory, { PLAYGROUND_ORIGIN: siteOrigin }, { hasProcess: true });
+      check(!run2.error && CONSOLE[slug](run2) && run2.spawnedWorkers === 8,
+        `${slug}: second consecutive Node run resets admissions (spawned=${run2.spawnedWorkers}, err=${run2.error})`);
+    }
   }
   metrics.push(row);
   console.log(`    check ${row.checkMs.toFixed(0)} ms, compile ${row.compile.toFixed(0)} ms, link+opt+trace ${row.link.toFixed(0)} ms` +
@@ -821,6 +942,24 @@ const origCreateObjectURL = URL.createObjectURL.bind(URL);
 const origRevokeObjectURL = URL.revokeObjectURL.bind(URL);
 URL.createObjectURL = obj => { const u = origCreateObjectURL(obj); state.createdBlobs.push(u); return u; };
 URL.revokeObjectURL = u => { state.revokedBlobs.add(u); return origRevokeObjectURL(u); };
+const OrigMessageChannel = window.MessageChannel;
+window.MessageChannel = class extends OrigMessageChannel {
+  constructor() {
+    super();
+    const tracked = state.run;
+    const origPost = this.port1.postMessage.bind(this.port1);
+    this.port1.postMessage = (msg, ...rest) => {
+      if (tracked && msg?.type === 'close') tracked.closeSentAt = performance.now();
+      return origPost(msg, ...rest);
+    };
+    this.port1.addEventListener('message', ev => {
+      if (tracked && ev.data?.type === 'closed') {
+        tracked.closedAck = true;
+        tracked.closedAckMs = tracked.closeSentAt !== null ? performance.now() - tracked.closeSentAt : 0;
+      }
+    });
+  }
+};
 const base64 = bytes => { let s = ''; for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768)); return btoa(s); };
 const titan = files => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.titan')));
 
@@ -871,7 +1010,7 @@ window.harness = {
     state.handle?.stop();
     const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
     const run = { stdout: '', stderr: '', console: [], errors: [], result: null, ready: false, stopped: false,
-      bindings: null, events: [] };
+      bindings: null, events: [], closeSentAt: null, closedAck: false, closedAckMs: null };
     state.run = run;
     const blobsBefore = state.createdBlobs.length;
     state.handle = state.engine.run({ build: state.builds.get(key), project, revision: state.revision,
@@ -955,8 +1094,10 @@ await viteBuild({
   build: { outDir: harnessDist, assetsDir: '_astro', emptyOutDir: true, target: 'esnext' },
 });
 
-const executablePath = options.chrome ?? process.env.TITAN_CHROME ??
-  process.env.PATH.split(path.delimiter).map(dir => path.join(dir, 'google-chrome')).find(file => fs.existsSync(file));
+const resolveBinary = name => !name ? null : name.includes(path.sep)
+  ? (fs.existsSync(name) ? name : null)
+  : process.env.PATH.split(path.delimiter).map(dir => path.join(dir, name)).find(file => fs.existsSync(file)) ?? null;
+const executablePath = resolveBinary(options.chrome ?? process.env.TITAN_CHROME ?? 'google-chrome');
 if (!executablePath) fatal('no Chrome: pass --chrome, set TITAN_CHROME, or put google-chrome on PATH');
 const browser = await chromium.launch({
   executablePath, headless: true,
@@ -1234,7 +1375,11 @@ for (const example of selected) {
         `${slug}: a theme change keeps the same run`);
     }
     await page.evaluate(() => window.harness.stop());
-    await page.waitForTimeout(600);
+    const acked = await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 400, polling: 10 })
+      .then(() => true, () => false);
+    const stoppedState = await page.evaluate(() => window.harness.state());
+    check(acked && stoppedState.closedAckMs !== null && stoppedState.closedAckMs < 400,
+      `${slug}: Stop receives preview 'closed' ACK before 400 ms grace timeout (ack=${acked}, ms=${stoppedState.closedAckMs?.toFixed(1)})`);
     check(await page.locator('#preview iframe').count() === 0, `${slug}: Stop removes the preview frame`);
   } else {
     const run = await waitForRun(page, () => window.harness.state().stopped);
@@ -1277,13 +1422,69 @@ for (const example of selected) {
       await page.evaluate(() => window.harness.stop());
       await page.waitForTimeout(200);
       check(await page.locator('#preview iframe').count() === 0, 'fetch-json opaque preview removes its frame after Stop');
+    } else if (slug === 'vfs-sqlite') {
+      await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, project]);
+      const run2 = await waitForRun(page, () => window.harness.state().stopped);
+      const res2 = run2.result ?? { kind: 'none', status: -1, bytes: '', trace: '' };
+      check(run2.errors.length === 0 && CONSOLE[slug]({ ...res2, stdout: run2.stdout, stderr: run2.stderr }),
+        `${slug}: second consecutive browser run succeeds cleanly (${run2.errors.join('; ') || res2.kind})`);
+    } else if (slug === 'parallel-threads') {
+      const waitWorkers = async (pred, ms = 5_000) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) { if (pred(page.workers().length)) return page.workers().length; await page.waitForTimeout(25); }
+        return page.workers().length;
+      };
+      const baseW = page.workers().length;
+      await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, project]);
+      await waitForRun(page, () => window.harness.state().stdout.includes('[worker-running]') ||
+        window.harness.state().stopped || window.harness.state().errors.length > 0);
+      const pre = await page.evaluate(() => window.harness.state());
+      const liveW = await waitWorkers(n => n >= baseW + 2, 2_000);
+      check(pre.stdout.includes('[worker-running]') && !pre.stopped && pre.errors.length === 0 && liveW >= baseW + 2,
+        `${slug}: mid-run Stop observes active child worker (workers=${liveW}, base=${baseW})`);
+      await page.evaluate(() => window.harness.stop());
+      const afterW = await waitWorkers(n => n === baseW);
+      const frozenOut = (await page.evaluate(() => window.harness.state())).stdout;
+      await page.waitForTimeout(200);
+      check(afterW === baseW && (await page.evaluate(() => window.harness.state())).stdout === frozenOut,
+        `${slug}: mid-run Stop terminates child workers (${liveW} -> ${afterW}) with zero post-stop output`);
+    } else if (slug === 'virtual-processes') {
+      check(!/\[filter\]|\[daemon:sig\]/.test(run.stdout) && !/\[cassini-bus:1\]|\[daemon\] exited/.test(run.stderr),
+        `${slug}: browser separates stdout and stderr channels`);
+      const waitWorkers = async (pred, ms = 5_000) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) { if (pred(page.workers().length)) return page.workers().length; await page.waitForTimeout(25); }
+        return page.workers().length;
+      };
+      const baseW = page.workers().length;
+      const midBlobs = await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, project]);
+      await waitForRun(page, () => window.harness.state().stdout.includes('[daemon] READY') ||
+        window.harness.state().stopped || window.harness.state().errors.length > 0);
+      const pre = await page.evaluate(() => window.harness.state());
+      const liveW = await waitWorkers(n => n >= baseW + 2, 2_000);
+      check(pre.stdout.includes('[daemon] READY') && !pre.stopped && pre.errors.length === 0 && liveW >= baseW + 2,
+        `${slug}: mid-run Stop observes active daemon child worker (workers=${liveW}, base=${baseW})`);
+      await page.evaluate(() => window.harness.stop());
+      const afterW = await waitWorkers(n => n === baseW);
+      const revoked = await verifyBlobsRevoked(page, midBlobs);
+      check(afterW === baseW && revoked.length >= 4 && revoked.every(r => r.recorded && !r.fetched),
+        `${slug}: mid-run Stop terminates daemon worker (${liveW} -> ${afterW}) and revokes all ${revoked.length} blob URLs`);
     }
     await shot(page, slug);
   }
   const shared = await page.evaluate(value => window.harness.share(value), project);
   check(shared.same, `${slug}: #v1= share link round-trips (${shared.length} chars)`);
   const zipped = await page.evaluate(([key, value]) => window.harness.zip(key, value), [slug, project]);
-  await runBundle(context, slug, zipped, (standalone, expect) => runExportedExample(example, standalone, expect));
+  const zip = await runBundle(context, slug, zipped, (standalone, expect) => runExportedExample(example, standalone, expect));
+  if (slug === 'vfs-sqlite') {
+    check('app.worker.mjs' in zip && 'app.sqlite3.wasm' in zip && !('_headers' in zip),
+      'vfs-sqlite bundle includes SQLite companions and omits _headers');
+  } else if (slug === 'parallel-threads') {
+    check('_headers' in zip, 'parallel-threads bundle includes COOP/COEP _headers');
+  } else if (slug === 'virtual-processes') {
+    check('virtual-process.js' in zip && 'virtual-process-policy.js' in zip,
+      'virtual-processes bundle includes virtual-process.js and virtual-process-policy.js');
+  }
   if (BROKEN_BUNDLES[slug]) {
     const [breakage, mutate] = BROKEN_BUNDLES[slug];
     const caught = [];
