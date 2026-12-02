@@ -1,9 +1,9 @@
 {
   "titan": {
     "repo": "mascarenhas/titan",
-    "ref": "v0.6.2",
-    "sha": "c9f8322c2da44bb13fa3bae7686cf16db3e12253",
-    "version": "0.6.2",
+    "ref": "v0.6.3",
+    "sha": "f21f42660afda979dd6586d516fad29fd21d451f",
+    "version": "0.6.3",
     "paths": [
       "doc/language",
       "doc/style-guide.md",
