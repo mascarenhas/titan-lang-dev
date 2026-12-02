@@ -1396,7 +1396,7 @@ for (const example of selected) {
         `${slug}: a theme change keeps the same run`);
     }
     await page.evaluate(() => window.harness.stop());
-    const acked = await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 400, polling: 10 })
+    const acked = await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1000, polling: 10 })
       .then(() => true, () => false);
     const stoppedState = await page.evaluate(() => window.harness.state());
     check(acked && stoppedState.closedAckMs !== null && stoppedState.closedAckMs < 400,
