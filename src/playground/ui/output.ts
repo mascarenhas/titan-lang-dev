@@ -276,7 +276,15 @@ export function renderReceipt(target: HTMLElement, build: Build, runMs: number, 
       { class: "pg-receipt-head" },
       el("span", { class: "pg-kicker" }, copy.output.receiptKicker),
       el("span", { class: "pg-receipt-total" }, copy.output.receiptTotal(total)),
-      el("span", { class: "pg-receipt-note" }, cold ? copy.output.receiptNoteCold : copy.output.receiptNote),
+      el(
+        "span",
+        { class: "pg-receipt-note" },
+        build.ms.check === 0 && build.ms.compile === 0 && build.ms.link === 0
+          ? copy.output.receiptNoteCached
+          : cold
+            ? copy.output.receiptNoteCold
+            : copy.output.receiptNote,
+      ),
     ),
     el(
       "div",

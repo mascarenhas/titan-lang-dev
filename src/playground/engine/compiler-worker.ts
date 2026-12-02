@@ -7,6 +7,7 @@
 
 import type { Files, Op, Operations, Progress, Reply, Request, Snapshot } from '../types.ts';
 import { AssetManager, validateManifestStructure } from './assets.ts';
+import { clearBuildStore, openBuildStore } from './build-cache.ts';
 import { Builder, DiagnosticsError, openCompiler, Toolchain, titanSources, type Compiler } from './toolchain.ts';
 
 // The dedicated Worker scope; the site type-checks against the DOM library only.
@@ -42,7 +43,10 @@ function requireAssets(): AssetManager {
 function loadTier1(): Promise<Tier1> {
   if (!tier1) {
     const source = requireAssets();
-    tier1 = openCompiler(source).then(compiler => ({ compiler, builder: new Builder(compiler, source.version) }));
+    tier1 = openCompiler(source).then(compiler => ({
+      compiler,
+      builder: new Builder(compiler, source.version, openBuildStore(source.version)),
+    }));
     tier1.catch(() => { tier1 = null; });
   }
   return tier1;
@@ -88,6 +92,8 @@ async function perform(request: Request): Promise<unknown> {
       return (await loadTier1()).builder.emit(files);
     case 'build': {
       const { builder } = await loadTier1();
+      const cached = await builder.cachedBuild(files);
+      if (cached) return cached;
       const tools = await loadToolchain();
       const { id, revision } = request;
       return builder.build(files, tools, (stage, state, ms) => progress({ event: 'stage', id, revision, stage, state, ms }));
@@ -98,7 +104,8 @@ async function perform(request: Request): Promise<unknown> {
     }
     case 'clearCache':
       await requireAssets().clear();
-      (await tier1)?.builder.clearObjects();
+      await clearBuildStore();
+      if (tier1) await tier1.then(t => t.builder.clearObjects(), () => {});
       return null;
   }
 }
@@ -138,7 +145,13 @@ self.onmessage = (event: MessageEvent<Request>) => {
   if (request.op === 'warm' || request.op === 'stdlib') {
     respond(request, arrived.then(() => perform(request)));
   } else if (request.op === 'build') {
-    respond(request, arrived.then(loadToolchain).then(() => serialized(() => perform(request))));
+    respond(request, arrived.then(async () => {
+      const { builder } = await loadTier1();
+      const hit = request.revision === snapshot.revision
+        ? await builder.cachedBuild(titanSources(snapshot.files))
+        : null;
+      if (!hit) await loadToolchain();
+    }).then(() => serialized(() => perform(request))));
   } else {
     respond(request, serialized(() => perform(request)));
   }

@@ -9,6 +9,7 @@
 // loader. No DOM, no network: assets arrive through `AssetSource`.
 
 import type { Build, Completion, Cursor, Diagnostic, Emit, Files, Hover, Image, ImageCapabilities, Stage } from '../types.ts';
+import type { BuildStore } from './build-cache.ts';
 import { tarTree, type Tree } from './tar.ts';
 import { wasmSections } from './wasm-sections.ts';
 
@@ -452,17 +453,19 @@ class ObjectCache {
 
 export type StageListener = (stage: Stage, state: 'start' | 'end', ms?: number) => void;
 
-/** Turns a project snapshot into a deployable image, reusing unchanged objects. */
+/** Turns a project snapshot into a deployable image, reusing unchanged objects and persisted builds. */
 export class Builder {
   private readonly objects = new ObjectCache();
   private readonly compiler: Compiler;
+  private readonly store: BuildStore | null;
   /** The last successful build; an unchanged identity (e.g. a bindings-only edit) returns it as is. */
   private last: { identity: string; units: string[]; build: Build } | null = null;
   readonly version: string;
 
-  constructor(compiler: Compiler, version: string) {
+  constructor(compiler: Compiler, version: string, store: BuildStore | null = null) {
     this.compiler = compiler;
     this.version = version;
+    this.store = store;
   }
 
   async emit(files: Files): Promise<Emit> {
@@ -474,6 +477,18 @@ export class Builder {
     this.last = null;
   }
 
+  /** Returns a previously built image matching `files` (in-memory or persisted), or `null`. */
+  async cachedBuild(files: Files): Promise<Build | null> {
+    const identity = await imageIdentity(this.version, files);
+    if (this.last?.identity === identity) {
+      return { ...this.last.build, reused: this.last.units, ms: { check: 0, compile: 0, link: 0 } };
+    }
+    const persisted = await this.store?.getBuild(identity);
+    if (!persisted) return null;
+    this.last = { identity, units: persisted.units, build: persisted.build };
+    return { ...persisted.build, reused: persisted.units, ms: { check: 0, compile: 0, link: 0 } };
+  }
+
   private async object(toolchain: Toolchain, emit: Emit, key: string, reused: string[]): Promise<Uint8Array> {
     const closure = headerClosure(emit.files, key);
     const cacheKey = await recipeDigest([OBJECT_RECIPE, this.version, key, emit.files[key],
@@ -483,11 +498,17 @@ export class Builder {
       reused.push(key);
       return cached;
     }
+    const persisted = await this.store?.getObject(cacheKey);
+    if (persisted) {
+      this.objects.set(cacheKey, persisted);
+      reused.push(key);
+      return persisted;
+    }
     const object = await toolchain.compile(emit.files, key);
     this.objects.set(cacheKey, object);
+    await this.store?.putObject(cacheKey, object);
     return object;
   }
-
   async build(files: Files, toolchain: Toolchain, onStage: StageListener = () => {}): Promise<Build> {
     const timed = async <T>(stage: Stage, work: () => Promise<T>): Promise<[T, number]> => {
       onStage(stage, 'start');
@@ -497,10 +518,9 @@ export class Builder {
       onStage(stage, 'end', ms);
       return [value, ms];
     };
+    const cached = await this.cachedBuild(files);
+    if (cached) return cached;
     const identity = await imageIdentity(this.version, files);
-    if (this.last?.identity === identity) {
-      return { ...this.last.build, reused: this.last.units, ms: { check: 0, compile: 0, link: 0 } };
-    }
     const [emit, check] = await timed('check', async () => {
       const emitted = this.compiler.emit_c(titanSources(files), identity);
       if (emitted.diagnostics.some(d => d.severity === 'error')) throw new DiagnosticsError(emitted.diagnostics);
@@ -530,6 +550,7 @@ export class Builder {
     });
     const build = { image, sections: wasmSections(image.wasm), reused, ms: { check, compile, link } };
     this.last = { identity, units: emit.units, build };
+    await this.store?.putBuild(identity, { units: emit.units, build });
     return build;
   }
 }
