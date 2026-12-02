@@ -1,173 +1,381 @@
--- Huygens Landing on Titan — 2D pixel-art canvas showcase.
--- Titan drives the descent physics, state machine, and scoring loop;
--- editable `bindings.js` owns the 320x200 pixel-art renderer and inputs.
+-- Huygens Landing on Titan — Main event loop, input handling, and mission driver.
+-- All gameplay, rendering, and input policy live in Titan across four modules;
+-- `bindings.js` provides only 29 raw Canvas 2D, DOM, and event primitives.
 
 local async = import "async"
 local browser = import "browser"
 local math = import "math"
-local string = import "string"
 local physics = import "physics"
+local render = import "render"
 
-local type Value = browser.BrowserValue
+local type Val = browser.BrowserValue
+
 local const WIND_PRESETS: const { float } = { 7.5, 5.0, -4.5, 9.5, 3.0 }
+local const PREVENT_KEYS: string = "ArrowLeft,KeyA,ArrowRight,KeyD,ArrowUp,KeyW,Space,KeyR"
+local const IGNORE_SELECTOR: string = "input,button,select,textarea,[contenteditable]"
+local const TAP_PULSE_S: float = 0.18
 
-local record Screen
-  clear: browser.BrowserHandle
-  fill_circle: browser.BrowserHandle
-  set_text: browser.BrowserHandle
-  control: browser.BrowserHandle
-  on_frame: browser.BrowserHandle
-  set_terrain: browser.BrowserHandle
-  draw_world: browser.BrowserHandle
-  draw_probe: browser.BrowserHandle
-  spawn_fx: browser.BrowserHandle
+local record PointerHold
+  active: {integer: boolean}
+  count: integer
+  latch: integer
 end
 
-local function Screen.open(): Screen
-  return Screen {
-    clear = browser.binding("clear"),
-    fill_circle = browser.binding("fill_circle"),
-    set_text = browser.binding("set_text"),
-    control = browser.binding("control"),
-    on_frame = browser.binding("on_frame"),
-    set_terrain = browser.binding("set_terrain"),
-    draw_world = browser.binding("draw_world"),
-    draw_probe = browser.binding("draw_probe"),
-    spawn_fx = browser.binding("spawn_fx"),
+local function PointerHold.new(): PointerHold
+  return { active = {}, count = 0, latch = 0 }
+end
+
+local function PointerHold:press(pointer_id: integer)
+  if self.active[pointer_id] == nil then
+    self.active[pointer_id] = true
+    self.count = self.count + 1
+  end
+  self.latch = 2
+end
+
+local function PointerHold:release(pointer_id: integer)
+  if self.active[pointer_id] ~= nil then
+    self.active[pointer_id] = nil
+    if self.count > 0 then self.count = self.count - 1 end
+  end
+end
+
+local function PointerHold:tick_latch()
+  if self.count == 0 and self.latch > 0 then
+    self.latch = self.latch - 1
+  end
+end
+
+local function PointerHold:clear()
+  self.active = {}
+  self.count = 0
+  self.latch = 0
+end
+
+local record InputState
+  key_arrow_left: boolean
+  key_a: boolean
+  key_arrow_right: boolean
+  key_d: boolean
+  key_arrow_up: boolean
+  key_w: boolean
+  key_space: boolean
+  const ptr_left: PointerHold
+  const ptr_right: PointerHold
+  const ptr_thrust: PointerHold
+  pulse_left: float
+  pulse_right: float
+  pulse_thrust: float
+  reset_requested: boolean
+  playing: boolean
+  focus_lost: boolean
+end
+
+local function InputState.new(playing: boolean): InputState
+  return {
+    key_arrow_left = false, key_a = false,
+    key_arrow_right = false, key_d = false,
+    key_arrow_up = false, key_w = false, key_space = false,
+    ptr_left = PointerHold(), ptr_right = PointerHold(), ptr_thrust = PointerHold(),
+    pulse_left = 0.0, pulse_right = 0.0, pulse_thrust = 0.0,
+    reset_requested = false, playing = playing, focus_lost = false,
   }
 end
 
-local function Screen:close()
-  self.clear:close()
-  self.fill_circle:close()
-  self.set_text:close()
-  self.control:close()
-  self.on_frame:close()
-  self.set_terrain:close()
-  self.draw_world:close()
-  self.draw_probe:close()
-  self.spawn_fx:close()
+local function InputState:clear_held()
+  self.key_arrow_left = false
+  self.key_a = false
+  self.key_arrow_right = false
+  self.key_d = false
+  self.key_arrow_up = false
+  self.key_w = false
+  self.key_space = false
+  self.ptr_left:clear()
+  self.ptr_right:clear()
+  self.ptr_thrust:clear()
+  self.pulse_left = 0.0
+  self.pulse_right = 0.0
+  self.pulse_thrust = 0.0
 end
 
-local function Screen:is_down(name: string): boolean
-  case self.control:call(Value.is_string(name))
-  when is_boolean(pressed) then return pressed
+local function string_arg(v: Val): string
+  case v
+  when is_string(s) then return s
+  when is_handle(h) then h:close()
+  end
+  return ""
+end
+
+local function bool_arg(v: Val): boolean
+  case v
+  when is_boolean(b) then return b
+  when is_handle(h) then h:close()
   end
   return false
+end
+
+local function int_arg(v: Val): integer
+  case v
+  when is_integer(n) then return n
+  when is_handle(h) then h:close()
+  end
+  return 0
+end
+
+local function ignore_failure(...: Val): Val
+  browser.failure_text(...[1], ...[2])
+  return Val.is_nil()
 end
 
 local function open_frames(source: browser.BrowserHandle):
     async.CoalescingSubscription<|float, string|>
   local req: browser.BrowserRequest? = nil
   return async.CoalescingSubscription<|float, string|>(
-    function (publish, fail, _finish): async.SubscriptionActions<|float|>
-      local actions = async.SubscriptionActions<|float|>(
-        function () local open? = req; if open then open:cancel() end end,
-        function (_drain) local open? = req; if open then req = nil; open:close() end end
+    function (publish, fail, _): async.SubscriptionActions<|float|>
+      const actions = async.SubscriptionActions<|float|>(
+        function () const open? = req; if open ~= nil then open:cancel() end end,
+        function (_) const open? = req; if open ~= nil then req = nil; open:close() end end
       )
-      req = source:listen(function (...: Value): Value
-        case ...[1] when is_float(dt) then publish(dt) end
-        return Value.is_nil()
-      end, function (...: Value): Value
+      req = source:listen(function (...: Val): Val
+        case ...[1] when is_float(now_ms) then publish(now_ms) end
+        return Val.is_nil()
+      end, function (...: Val): Val
         fail(browser.failure_text(...[1], ...[2]) or "animation frame failed")
-        return Value.is_nil()
+        return Val.is_nil()
       end)
       return actions
     end
   )
 end
 
-local function phase_info(phase: physics.Phase): (integer, float, string, string)
+local function is_finished(phase: physics.Phase): boolean
   case phase
-  when chute(canopy) then
-    return 0, canopy, "CHUTE", "CHUTE OPEN · THRUST TO JETTISON"
-  when retro() then
-    return 1, 0.0, "RETRO", "RETRO MANUAL · LAND ON ADIRI / XANADU / SHANGRI-LA"
-  when landed(pad, score) then
-    return 2, 0.0, "LANDED", string.format("TOUCHDOWN ON %s · +%d PTS · PRESS R", pad, score)
-  when crashed(reason, _) then
-    return 3, 0.0, "CRASHED", string.format("SIGNAL LOST: %s · PRESS R", reason)
+  when landed(_, _) then return true
+  when crashed(_, _) then return true
   end
+  return false
 end
 
-local function Screen:draw(probe: physics.Probe, best: integer, drop: integer)
-  local phase_code, canopy, tag, banner = phase_info(probe.phase)
-  local alt = probe:altitude()
-  local wind = probe:wind_at()
+local function bind_hold_control(
+  renderer: render.Renderer,
+  reqs: {browser.BrowserRequest},
+  btn: browser.BrowserHandle,
+  on_down: function (integer): (),
+  on_up: function (integer): (),
+  on_click: function (integer): ()
+)
+  reqs[#reqs + 1] = renderer.on_pointer:listen(function (...: Val): Val
+    const ev_type = string_arg(...[1])
+    const button = int_arg(...[2])
+    const pointer_id = int_arg(...[5])
+    if ev_type == "pointerdown" then
+      if button == 0 then
+        on_down(pointer_id)
+        renderer:focus_canvas()
+      end
+    elseif ev_type == "pointerup" or ev_type == "pointerleave" or ev_type == "pointercancel" then
+      on_up(pointer_id)
+    end
+    return Val.is_nil()
+  end, ignore_failure, Val.is_handle(btn), Val.is_boolean(false), Val.is_boolean(true))
 
-  self.clear:call(Value.is_string("#0b0e12"))
-  self.draw_world:call(Value.is_float(wind), Value.is_float(probe.elapsed))
-  self.draw_probe:call(
-    Value.is_float(probe.x), Value.is_float(probe.y),
-    Value.is_float(probe.vx), Value.is_float(probe.vy),
-    Value.is_float(probe.angle), Value.is_float(probe.fuel),
-    Value.is_float(wind), Value.is_float(alt),
-    Value.is_integer(phase_code), Value.is_float(canopy),
-    Value.is_boolean(probe.thrusting), Value.is_integer(probe.rcs),
-    Value.is_integer(best), Value.is_integer(drop), Value.is_string(banner)
-  )
-
-  -- Paint the descent-rate safety LED atop the HUD bar with `fill_circle`.
-  local led = "#a9d1be"
-  if probe.vy > physics.SAFE_VY then led = "#ee8270"
-  elseif probe.vy > physics.SAFE_VY * 0.75 then led = "#dfb468" end
-  self.fill_circle:call(Value.is_float(8.0), Value.is_float(9.0),
-    Value.is_float(2.0), Value.is_string(led))
-
-  self.set_text:call(Value.is_string(string.format(
-    "%s | ALT %.0fm | VY %.1f | FUEL %.0f%% | BEST %d",
-    tag, alt * 4.0, probe.vy * 0.3, probe.fuel, best
-  )))
+  reqs[#reqs + 1] = renderer.on_click:listen(function (...: Val): Val
+    on_click(int_arg(...[1]))
+    return Val.is_nil()
+  end, ignore_failure, Val.is_handle(btn))
 end
 
 function main(_args: {string}): integer
-  local screen = Screen.open()
-  defer screen:close()
+  const renderer = render.Renderer.open()
+  defer renderer:close()
 
-  local heights, pads, lakes = physics.serialize_world()
-  screen.set_terrain:call(Value.is_string(heights), Value.is_string(pads), Value.is_string(lakes))
+  const input = InputState(not renderer.reduced_motion)
+  const reqs: {browser.BrowserRequest} = {}
+  local play_req: browser.BrowserRequest? = nil
+  defer do
+    const pr? = play_req
+    if pr ~= nil then
+      play_req = nil
+      pr:close()
+    end
+    for i = #reqs, 1, -1 do
+      reqs[i]:close()
+    end
+  end
 
-  local frames = open_frames(screen.on_frame)
+  reqs[#reqs + 1] = renderer.on_window_key:listen(function (...: Val): Val
+    const ev_type = string_arg(...[1])
+    const code = string_arg(...[2])
+    const repeat_key = bool_arg(...[4])
+    const ignored = bool_arg(...[7])
+
+    if ev_type == "keyup" then
+      if code == "ArrowLeft" then input.key_arrow_left = false
+      elseif code == "KeyA" then input.key_a = false
+      elseif code == "ArrowRight" then input.key_arrow_right = false
+      elseif code == "KeyD" then input.key_d = false
+      elseif code == "ArrowUp" then input.key_arrow_up = false
+      elseif code == "KeyW" then input.key_w = false
+      elseif code == "Space" then input.key_space = false end
+    elseif ev_type == "keydown" then
+      if code == "Space" or code == "Enter" then
+        input.ptr_left.latch = 0
+        input.ptr_right.latch = 0
+        input.ptr_thrust.latch = 0
+      end
+      if ignored then return Val.is_nil() end
+      if code == "ArrowLeft" then input.key_arrow_left = true; input.playing = true
+      elseif code == "KeyA" then input.key_a = true; input.playing = true
+      elseif code == "ArrowRight" then input.key_arrow_right = true; input.playing = true
+      elseif code == "KeyD" then input.key_d = true; input.playing = true
+      elseif code == "ArrowUp" then input.key_arrow_up = true; input.playing = true
+      elseif code == "KeyW" then input.key_w = true; input.playing = true
+      elseif code == "Space" then input.key_space = true; input.playing = true
+      elseif code == "KeyR" and not repeat_key then
+        input.reset_requested = true; input.playing = true
+      end
+    end
+    return Val.is_nil()
+  end, ignore_failure, Val.is_string(PREVENT_KEYS), Val.is_string(IGNORE_SELECTOR))
+
+  reqs[#reqs + 1] = renderer.on_focus_loss:listen(function (...: Val): Val
+    input:clear_held()
+    input.focus_lost = true
+    return Val.is_nil()
+  end, ignore_failure)
+
+  reqs[#reqs + 1] = renderer.on_pointer:listen(function (...: Val): Val
+    if string_arg(...[1]) == "pointerdown" then
+      input.playing = true
+      renderer:focus_canvas()
+    end
+    return Val.is_nil()
+  end, ignore_failure, Val.is_handle(renderer.canvas), Val.is_boolean(false), Val.is_boolean(false))
+
+  bind_hold_control(renderer, reqs, renderer.btn_left,
+    function (pid: integer) input.ptr_left:press(pid); input.playing = true end,
+    function (pid: integer) input.ptr_left:release(pid) end,
+    function (detail: integer)
+      input.playing = true
+      if detail == 0 and input.ptr_left.latch == 0 then input.pulse_left = TAP_PULSE_S end
+      input.ptr_left.latch = 0
+    end)
+
+  bind_hold_control(renderer, reqs, renderer.btn_thrust,
+    function (pid: integer) input.ptr_thrust:press(pid); input.playing = true end,
+    function (pid: integer) input.ptr_thrust:release(pid) end,
+    function (detail: integer)
+      input.playing = true
+      if detail == 0 and input.ptr_thrust.latch == 0 then input.pulse_thrust = TAP_PULSE_S end
+      input.ptr_thrust.latch = 0
+    end)
+
+  bind_hold_control(renderer, reqs, renderer.btn_right,
+    function (pid: integer) input.ptr_right:press(pid); input.playing = true end,
+    function (pid: integer) input.ptr_right:release(pid) end,
+    function (detail: integer)
+      input.playing = true
+      if detail == 0 and input.ptr_right.latch == 0 then input.pulse_right = TAP_PULSE_S end
+      input.ptr_right.latch = 0
+    end)
+
+  reqs[#reqs + 1] = renderer.on_click:listen(function (...: Val): Val
+    input.playing = true
+    input.reset_requested = true
+    renderer:focus_canvas()
+    return Val.is_nil()
+  end, ignore_failure, Val.is_handle(renderer.btn_restart))
+
+  const play_btn? = renderer.btn_play
+  if play_btn ~= nil then
+    play_req = renderer.on_click:listen(function (...: Val): Val
+      input.playing = true
+      renderer:focus_canvas()
+      return Val.is_nil()
+    end, ignore_failure, Val.is_handle(play_btn))
+  end
+
+  const frames = open_frames(renderer.on_raf)
   defer frames:close()
 
   local drop = 1
   local best = 0
   local probe = physics.Probe.launch(WIND_PRESETS[1])
-  local reset_held = false
+  const ctrl = physics.Controls { left = false, right = false, thrust = false, reset = false }
   local settle_wait = 0.0
-  screen:draw(probe, best, drop)
+  local last_raf_ms: float? = nil
+  local was_playing = input.playing
+  renderer:draw(probe, best, drop, 0.0)
 
   while true do
     case frames:next()
-    when item(raw_dt) then
-      local dt = math.min(math.max(raw_dt, 0.0), 0.05)
-      local ctrl = physics.Controls {
-        left = screen:is_down("left"), right = screen:is_down("right"),
-        thrust = screen:is_down("thrust"), reset = screen:is_down("restart"),
-      }
-      local phase_code, _, _, _ = phase_info(probe.phase)
-      local finished = phase_code >= 2
-      settle_wait = finished and (settle_wait + dt) or 0.0
-
-      local want_reset = (ctrl.reset and not reset_held)
-        or (finished and settle_wait > 0.7 and ctrl.thrust)
-      reset_held = ctrl.reset
-
-      if want_reset then
-        drop = drop + 1
-        probe = physics.Probe.launch(WIND_PRESETS[((drop - 1) % #WIND_PRESETS) + 1])
-        settle_wait = 0.0
-        screen.spawn_fx:call(Value.is_string("reset"), Value.is_float(probe.x),
-          Value.is_float(probe.y), Value.is_float(0.0), Value.is_float(0.0))
-      elseif dt > 0.0 then
-        local event? = probe:step(dt, ctrl)
-        if event then
-          case probe.phase when landed(_, score) then if score > best then best = score end end
-          screen.spawn_fx:call(Value.is_string(event), Value.is_float(probe.x),
-            Value.is_float(probe.y), Value.is_float(probe.vx), Value.is_float(probe.vy))
-        end
+    when item(now_ms) then
+      if input.focus_lost then
+        input.focus_lost = false
+        last_raf_ms = nil
       end
-      screen:draw(probe, best, drop)
+
+      if not input.playing then
+        last_raf_ms = now_ms
+      else
+        if not was_playing then
+          was_playing = true
+          last_raf_ms = now_ms
+          const pr? = play_req
+          if pr ~= nil then
+            play_req = nil
+            pr:close()
+          end
+          renderer:dismiss_play_button()
+        end
+
+        local dt: float
+        const prev? = last_raf_ms
+        if prev == nil then
+          dt = 0.0
+        else
+          dt = math.min(math.max((now_ms - prev) * 0.001, 0.0), 0.05)
+        end
+        last_raf_ms = now_ms
+
+        input.ptr_left:tick_latch()
+        input.ptr_right:tick_latch()
+        input.ptr_thrust:tick_latch()
+
+        ctrl.left = input.key_arrow_left or input.key_a or input.ptr_left.count > 0 or input.pulse_left > 0.0
+        ctrl.right = input.key_arrow_right or input.key_d or input.ptr_right.count > 0 or input.pulse_right > 0.0
+        ctrl.thrust = input.key_arrow_up or input.key_w or input.key_space or input.ptr_thrust.count > 0 or input.pulse_thrust > 0.0
+        ctrl.reset = input.reset_requested
+        input.reset_requested = false
+
+        if input.pulse_left > 0.0 then input.pulse_left = math.max(0.0, input.pulse_left - dt) end
+        if input.pulse_right > 0.0 then input.pulse_right = math.max(0.0, input.pulse_right - dt) end
+        if input.pulse_thrust > 0.0 then input.pulse_thrust = math.max(0.0, input.pulse_thrust - dt) end
+
+        const finished = is_finished(probe.phase)
+        settle_wait = finished and (settle_wait + dt) or 0.0
+        const want_reset = ctrl.reset or (finished and settle_wait > 0.7 and ctrl.thrust)
+
+        if want_reset then
+          drop = drop + 1
+          probe = physics.Probe.launch(WIND_PRESETS[((drop - 1) % #WIND_PRESETS) + 1])
+          settle_wait = 0.0
+          input.pulse_left = 0.0
+          input.pulse_right = 0.0
+          input.pulse_thrust = 0.0
+          renderer:spawn_fx("reset", probe.x, probe.y, 0.0, 0.0)
+        elseif dt > 0.0 then
+          const event? = probe:step(dt, ctrl)
+          if event ~= nil then
+            case probe.phase
+            when landed(_, score) then
+              if score > best then best = score end
+            end
+            renderer:spawn_fx(event, probe.x, probe.y, probe.vx, probe.vy)
+          end
+        end
+        renderer:draw(probe, best, drop, dt)
+      end
     when error(message) then raise message
     else break
     end

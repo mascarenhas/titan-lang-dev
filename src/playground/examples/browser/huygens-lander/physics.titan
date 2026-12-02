@@ -2,9 +2,9 @@
 -- Huygens Landing on Titan. All simulation rules live in pure Titan.
 
 local math = import "math"
-local string = import "string"
 
 const WORLD_WIDTH: float = 320.0
+const WORLD_HEIGHT: float = 200.0
 const TERRAIN_STEP: float = 10.0
 
 -- Scaled from Titan's real 1.352 m/s^2 gravity and dense 1.45-bar N2 atmosphere.
@@ -15,8 +15,11 @@ const THRUST_ACC: float = 52.0
 const FUEL_BURN: float = 22.0
 const PROBE_FOOT_Y: float = 7.0
 const SAFE_VY: float = 20.0
+const SAFE_VY_WARN: float = SAFE_VY * 0.75
 const SAFE_VX: float = 14.0
 const SAFE_TILT: float = 0.30
+const MIN_X: float = 8.0
+const MAX_X: float = WORLD_WIDTH - MIN_X
 
 record Pad
   const name: string
@@ -90,16 +93,16 @@ local function clamp(x: float, lo: float, hi: float): float
 end
 
 function ground_y(x: float): float
-  local scaled = clamp(x, 0.0, WORLD_WIDTH) / TERRAIN_STEP
-  local idx: integer = math.floor(scaled) + 1
+  const scaled = clamp(x, 0.0, WORLD_WIDTH) / TERRAIN_STEP
+  const idx: integer = math.floor(scaled) + 1
   if idx >= #HEIGHTS then return HEIGHTS[#HEIGHTS] end
-  local frac = scaled - math.floor(scaled)
+  const frac = scaled - math.floor(scaled)
   return HEIGHTS[idx] + (HEIGHTS[idx + 1] - HEIGHTS[idx]) * frac
 end
 
 local function find_pad(x: float): Pad?
   for i = 1, #PADS do
-    local pad = PADS[i]
+    const pad = PADS[i]
     if x >= pad.x1 + 4.0 and x <= pad.x2 - 4.0 then return pad end
   end
   return nil
@@ -107,38 +110,10 @@ end
 
 local function find_lake(x: float): Lake?
   for i = 1, #LAKES do
-    local lake = LAKES[i]
+    const lake = LAKES[i]
     if x >= lake.x1 and x <= lake.x2 then return lake end
   end
   return nil
-end
-
--- Serialize world geometry once at startup so rendering matches collision checks.
-function serialize_world(): (string, string, string)
-  local h_out = string.writer()
-  defer h_out:close()
-  for i = 1, #HEIGHTS do
-    if i > 1 then h_out:write(",") end
-    h_out:write(string.format("%.0f", HEIGHTS[i]))
-  end
-
-  local p_out = string.writer()
-  defer p_out:close()
-  for i = 1, #PADS do
-    local pad = PADS[i]
-    if i > 1 then p_out:write(";") end
-    p_out:write(string.format("%s,%.0f,%.0f,%.0f,%d",
-      pad.name, pad.x1, pad.x2, pad.y, pad.multiplier))
-  end
-
-  local l_out = string.writer()
-  defer l_out:close()
-  for i = 1, #LAKES do
-    local lake = LAKES[i]
-    if i > 1 then l_out:write(";") end
-    l_out:write(string.format("%s,%.0f,%.0f,%.0f", lake.name, lake.x1, lake.x2, lake.y))
-  end
-  return h_out:drain(), p_out:drain(), l_out:drain()
 end
 
 -- Start clear of the top HUD so the striped Huygens parachute is visible immediately.
@@ -163,13 +138,13 @@ local function Probe:settle(ground: float): string
   self.thrusting = false
   self.rcs = 0
 
-  local lake? = find_lake(self.x)
+  const lake? = find_lake(self.x)
   if lake then
     self.phase = Phase.crashed("Splashed into " .. lake.name, true)
     return "splash"
   end
 
-  local pad? = find_pad(self.x)
+  const pad? = find_pad(self.x)
   if not pad then
     self.phase = Phase.crashed("Hit rocky water-ice slope", false)
     return "crash"
@@ -187,9 +162,9 @@ local function Probe:settle(ground: float): string
     return "crash"
   end
 
-  local fuel_pts: integer = math.floor(self.fuel * 2.0)
-  local soft_pts: integer = math.floor(math.max(0.0, SAFE_VY - self.vy) * 5.0)
-  local score = pad.multiplier * (100 + fuel_pts + soft_pts)
+  const fuel_pts: integer = math.floor(self.fuel * 2.0)
+  const soft_pts: integer = math.floor(math.max(0.0, SAFE_VY - self.vy) * 5.0)
+  const score = pad.multiplier * (100 + fuel_pts + soft_pts)
   self.vx = 0.0
   self.vy = 0.0
   self.angle = 0.0
@@ -218,10 +193,11 @@ function Probe:step(dt: float, ctrl: Controls): string?
     event = "chute_cut"
   end
 
-  local rvx = self.vx - self:wind_at()
-  local rvy = self.vy
-  local air = math.sqrt(rvx * rvx + rvy * rvy)
-  local drag = in_chute and CHUTE_DRAG or BODY_DRAG
+  const rvx = self.vx - self:wind_at()
+  const rvy = self.vy
+  const air = math.sqrt(rvx * rvx + rvy * rvy)
+  local drag: float
+  if in_chute then drag = CHUTE_DRAG else drag = BODY_DRAG end
   local ax = -drag * rvx * air
   local ay = GRAVITY - drag * rvy * air
   self.thrusting = false
@@ -230,7 +206,7 @@ function Probe:step(dt: float, ctrl: Controls): string?
   if in_chute then
     if ctrl.left then ax = ax - 14.0; self.rcs = -1
     elseif ctrl.right then ax = ax + 14.0; self.rcs = 1 end
-    local sway = clamp(-rvx * 0.025, -0.22, 0.22)
+    const sway = clamp(-rvx * 0.025, -0.22, 0.22)
     self.angle = self.angle + (sway - self.angle) * math.min(1.0, dt * 6.0)
     self.phase = Phase.chute(sway)
   else
@@ -249,11 +225,11 @@ function Probe:step(dt: float, ctrl: Controls): string?
   self.x = self.x + self.vx * dt
   self.y = self.y + self.vy * dt
 
-  if self.x < 8.0 then self.x = 8.0; if self.vx < 0.0 then self.vx = -self.vx * 0.3 end
-  elseif self.x > WORLD_WIDTH - 8.0 then self.x = WORLD_WIDTH - 8.0; if self.vx > 0.0 then self.vx = -self.vx * 0.3 end end
+  if self.x < MIN_X then self.x = MIN_X; if self.vx < 0.0 then self.vx = -self.vx * 0.3 end
+  elseif self.x > MAX_X then self.x = MAX_X; if self.vx > 0.0 then self.vx = -self.vx * 0.3 end end
   if self.y < 18.0 then self.y = 18.0; if self.vy < 0.0 then self.vy = 0.0 end end
 
-  local ground = ground_y(self.x)
+  const ground = ground_y(self.x)
   if self.y + PROBE_FOOT_Y >= ground then return self:settle(ground) end
   return event
 end
