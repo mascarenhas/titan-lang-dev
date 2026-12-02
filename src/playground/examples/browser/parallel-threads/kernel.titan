@@ -1,0 +1,117 @@
+local math = import "math"
+local strings = import "string"
+
+--- Fixed workload parameters shared by 1-worker and 4-worker pool runs.
+const WORKERS = 4
+const TILES = 16
+const SAMPLES_PER_TILE = 256
+const ROUNDS = 1500
+const MOD = 1000000007
+const EXPECTED_CHECKSUM = 349995083
+const EXPECTED_BINS: const {integer} = { 513, 511, 509, 517, 512, 510, 513, 511 }
+
+--- Coarse tile input carrying a packed `{float}` sample array across Web Workers.
+record TileJob
+  const tile_id: integer
+  const rounds: integer
+  const samples: {float}
+end
+
+--- Worker tile output carrying a modular checksum and packed 8-bin `{integer}` histogram.
+record TileResult
+  const tile_id: integer
+  const checksum: integer
+  const bins: {integer}
+end
+
+--- Build deterministic tile jobs with exact binary64 fractional samples.
+function build_jobs(): {TileJob}
+  const jobs: {TileJob} = {}
+  for tile_id = 1, TILES do
+    const samples: {float} = {}
+    for j = 1, SAMPLES_PER_TILE do
+      samples[j] = (((tile_id * 17 + j * 31) % 256) as float) / 256.0
+    end
+    jobs[tile_id] = TileJob(tile_id, ROUNDS, samples)
+  end
+  return jobs
+end
+
+--- Overflow-free 64-bit modular recurrence executed inside each worker thread.
+function integrate_tile(job: TileJob): TileResult
+  const bins: {integer} = { 0, 0, 0, 0, 0, 0, 0, 0 }
+  const tile_id = job.tile_id
+  const rounds = job.rounds
+  const samples = job.samples
+  local acc = (tile_id * 2654435) % MOD
+  for j = 1, #samples do
+    const k = math.floor(samples[j] * 256.0 + 0.5) as integer
+    local x = (k + tile_id * 131) & 0x7fffffff
+    for r = 1, rounds do
+      x = (x * 1103515245 + 12345 + r) & 0x7fffffff
+    end
+    const bin = ((x >> 28) & 7) + 1
+    bins[bin] = bins[bin] + 1
+    acc = (acc * 131 + x) % MOD
+  end
+  return TileResult(tile_id, acc, bins)
+end
+
+--- Reduce tile results in strict input index order into a checksum and 8-bin histogram.
+function reduce_results(results: const? {TileResult}): (integer, {integer})
+  if #results ~= TILES then
+    raise strings.format("expected %d tile results, got %d", TILES, #results)
+  end
+  const merged_bins: {integer} = { 0, 0, 0, 0, 0, 0, 0, 0 }
+  local total = 0
+  for i = 1, TILES do
+    const res = results[i]
+    if res.tile_id ~= i then
+      raise strings.format("out-of-order tile result: index %d held tile %d", i, res.tile_id)
+    end
+    total = (total * 257 + res.checksum) % MOD
+    for b = 1, 8 do
+      merged_bins[b] = merged_bins[b] + res.bins[b]
+    end
+  end
+  return total, merged_bins
+end
+
+--- Format an 8-bin histogram as a comma-separated list.
+function format_bins(bins: const? {integer}): string
+  const out = strings.writer()
+  defer out:close()
+  for b = 1, #bins do
+    if b > 1 then
+      out:write(",")
+    end
+    out:write(strings.format("%d", bins[b]))
+  end
+  return out:drain()
+end
+
+--- Verify checksum, element-wise bin counts, and total sample count against the oracle.
+function verify_oracle(label: string, checksum: integer, bins: const? {integer})
+  if checksum ~= EXPECTED_CHECKSUM then
+    raise strings.format("%s checksum mismatch: got %d, expected %d",
+      label, checksum, EXPECTED_CHECKSUM)
+  end
+  if #bins ~= #EXPECTED_BINS then
+    raise strings.format("%s bin length mismatch: got %d, expected %d",
+      label, #bins, #EXPECTED_BINS)
+  end
+  local sample_sum = 0
+  for b = 1, #EXPECTED_BINS do
+    const actual = bins[b]
+    const expected = EXPECTED_BINS[b]
+    if actual ~= expected then
+      raise strings.format("%s bin[%d] mismatch: got %d, expected %d",
+        label, b, actual, expected)
+    end
+    sample_sum = sample_sum + actual
+  end
+  if sample_sum ~= TILES * SAMPLES_PER_TILE then
+    raise strings.format("%s sample count mismatch: got %d, expected %d",
+      label, sample_sum, TILES * SAMPLES_PER_TILE)
+  end
+end

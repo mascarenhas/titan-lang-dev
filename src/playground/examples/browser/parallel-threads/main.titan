@@ -1,0 +1,155 @@
+local async = import "async"
+local io = import "io"
+local kernel = import "kernel"
+local strings = import "string"
+local thread = import "thread"
+local timer = import "timer"
+
+local function run_pool(workers: integer, jobs: const? {kernel.TileJob}): (integer, {integer}, float)
+  const start_ns = timer.monotonic_ns()
+  const results = thread.map(workers, jobs, kernel.integrate_tile)
+  const elapsed_ms = ((timer.monotonic_ns() - start_ns) as float) / 1000000.0
+  local checksum, bins = kernel.reduce_results(results)
+  kernel.verify_oracle(strings.format("workers=%d", workers), checksum, bins)
+  io.print(strings.format(
+    "[pool] workers=%d tiles=%d samples=%d checksum=%d bins=%s wall=%.1f ms",
+    workers,
+    kernel.TILES,
+    kernel.TILES * kernel.SAMPLES_PER_TILE,
+    checksum,
+    kernel.format_bins(bins),
+    elapsed_ms
+  ))
+  return checksum, bins, elapsed_ms
+end
+
+local function parked_worker(
+  ready_tx: thread.Sender<|string|>,
+  hold_rx: thread.Receiver<|string|>
+): string
+  io.print("[worker-running]")
+  ready_tx:send("active")
+  return hold_rx:receive()
+end
+
+local function await_task_terminal<|T|>(task: async.Task<|T, value|>)
+  if task:status():has_finished() then
+    return
+  end
+  local remove: (function (): ())? = nil
+  defer if remove ~= nil then
+    remove()
+  end
+  async.await_cleanup<|boolean, value|>(function (resolve, _reject, _fatal)
+    remove = task:add_terminal_listener(function (_: async.TaskStatus<|T, value|>)
+      resolve(true)
+    end)
+    if task:status():has_finished() then
+      resolve(true)
+    end
+  end)
+end
+
+local function run_cancellation_demo()
+  local ready_tx, ready_rx = thread.channel<|string|>(1)
+  defer ready_tx:close()
+  defer ready_rx:close()
+
+  local hold_tx, hold_rx = thread.channel<|string|>(1)
+  defer hold_tx:close()
+  defer hold_rx:close()
+
+  const worker = thread.spawn_two(parked_worker, ready_tx, hold_rx)
+  const worker_task = worker:task()
+  local retired = false
+  defer if not retired then
+    worker:cancel(async.CancellationReason.simple("demo-cleanup"))
+    await_task_terminal(worker_task)
+  end
+
+  -- Close ready_tx if the worker terminates early before signaling "active".
+  -- Sender:close() preserves any buffered message already sent by the worker.
+  const unwatch = worker_task:add_terminal_listener(function (_: async.TaskStatus<|string, value|>)
+    ready_tx:close()
+  end)
+  defer unwatch()
+  if worker_task:status():has_finished() then
+    ready_tx:close()
+  end
+
+  local ready: string? = nil
+  case ready_rx:receive_result()
+  when message(signal) then
+    ready = signal
+  when closed() then
+    const early_status = worker:join()
+    retired = true
+    case early_status
+    when failed(err) then
+      raise err.error, err.traceback
+    when cancelled(reason) then
+      raise reason
+    when succeeded(val) then
+      raise "child worker exited before signaling active: " .. val
+    else
+      raise "child worker ended before signaling active (" .. early_status:as_string() .. ")"
+    end
+  else
+    raise "unexpected ready channel receive result"
+  end
+
+  if ready ~= "active" then
+    raise "unexpected child readiness signal: " .. (ready or "nil")
+  end
+
+  -- Hold briefly while the child is parked at hold_rx:receive() so an external
+  -- mid-run Stop can observe an active child Web Worker before cancellation.
+  timer.sleep(250)
+  worker:cancel(async.CancellationReason.simple("demo-cancel"))
+
+  const status = worker:join()
+  retired = true
+  case status
+  when cancelled(reason) then
+    case reason
+    when simple(text) then
+      if text ~= "demo-cancel" then
+        raise "unexpected cancellation reason: " .. text
+      end
+    else
+      raise "expected simple cancellation reason"
+    end
+  else
+    raise "expected cancelled worker status, got " .. status:as_string()
+  end
+  io.print("[cancel] demo-cancel confirmed")
+end
+
+function main(_args: {string}): integer
+  io.print(strings.format(
+    "Titan Web Worker compute pool (%d tiles x %d samples x %d rounds, worker ceiling=%d)",
+    kernel.TILES, kernel.SAMPLES_PER_TILE, kernel.ROUNDS, kernel.WORKERS
+  ))
+
+  const jobs = kernel.build_jobs()
+  local checksum_1, bins_1, wall_1 = run_pool(1, jobs)
+  local checksum_4, bins_4, wall_4 = run_pool(kernel.WORKERS, jobs)
+
+  if checksum_4 ~= checksum_1 then
+    raise "1-worker and 4-worker checksums diverged"
+  end
+  for b = 1, #bins_1 do
+    if bins_4[b] ~= bins_1[b] then
+      raise strings.format("1-worker and 4-worker bin[%d] diverged", b)
+    end
+  end
+
+  const speedup = wall_4 > 0.0 and (wall_1 / wall_4) or 0.0
+  io.print(strings.format(
+    "[summary] exact match (checksum=%d); wall 1w=%.1f ms vs 4w=%.1f ms (%.2fx)",
+    checksum_4, wall_1, wall_4, speedup
+  ))
+
+  run_cancellation_demo()
+  return 0
+end
