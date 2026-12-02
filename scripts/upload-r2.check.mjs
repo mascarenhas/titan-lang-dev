@@ -297,11 +297,16 @@ await check("verify-live cancels oversized chunked CDN stream early without buff
   stage(dir);
   assert.equal((await cli("--dir", dir)).status, 0);
   const pointer = path.join(dir, "playground-assets.json");
-  const totalChunks = 64;
+  const totalChunks = 20;
   let chunksWritten = 0;
-  let aborted = false;
+  let closedEarly = false;
+  let ended = false;
+  let activeRes = null;
+  let activeTimer = null;
+  const { promise: responseClosed, resolve: resolveClosed } = Promise.withResolvers();
   cdnCustomHandler = (req, res) => {
     if (!req.url.endsWith("/b.mjs")) return false;
+    activeRes = res;
     res.writeHead(200, {
       "content-type": "text/javascript",
       "cache-control": "public, max-age=31536000, immutable",
@@ -309,22 +314,51 @@ await check("verify-live cancels oversized chunked CDN stream early without buff
       "cross-origin-resource-policy": "cross-origin",
     });
     const chunk = Buffer.alloc(16384, 0x61);
-    const timer = setInterval(() => {
-      if (res.destroyed || chunksWritten >= totalChunks) {
-        clearInterval(timer);
-        if (!res.destroyed) res.end();
+    const writeNext = () => {
+      if (res.destroyed || res.writableEnded) {
+        clearInterval(activeTimer);
+        activeTimer = null;
+        return;
+      }
+      if (chunksWritten >= totalChunks) {
+        clearInterval(activeTimer);
+        activeTimer = null;
+        res.end();
         return;
       }
       chunksWritten++;
       res.write(chunk);
-    }, 5);
-    req.on("close", () => { aborted = true; clearInterval(timer); });
+    };
+    res.on("finish", () => { ended = true; });
+    res.on("close", () => {
+      clearInterval(activeTimer);
+      activeTimer = null;
+      closedEarly = !res.writableEnded && !ended && chunksWritten < totalChunks;
+      resolveClosed();
+    });
+    writeNext();
+    activeTimer = setInterval(writeNext, 50);
     return true;
   };
-  const r = await cli("--verify-live", "--manifest", pointer, "--titan-revision", REV, "--base", cdnBase);
-  assert.equal(r.status, 1, r.out);
-  assert.match(r.out, /b\.mjs: response exceeds expected \d+ bytes/);
-  assert.ok(aborted || chunksWritten < totalChunks, `expected early stream cancel (written=${chunksWritten}/${totalChunks})`);
+  let closeTimeout;
+  try {
+    const r = await cli("--verify-live", "--manifest", pointer, "--titan-revision", REV, "--base", cdnBase);
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /b\.mjs: response exceeds expected \d+ bytes/);
+    await Promise.race([
+      responseClosed,
+      new Promise((_, reject) => {
+        closeTimeout = setTimeout(() => reject(new Error("timed out waiting for server response close")), 2000);
+      }),
+    ]);
+    assert.equal(ended, false, "response must not reach normal EOF");
+    assert.equal(closedEarly, true, `expected early response close before EOF (written=${chunksWritten}/${totalChunks})`);
+    assert.ok(chunksWritten > 0 && chunksWritten < totalChunks, `expected partial write (${chunksWritten}/${totalChunks})`);
+  } finally {
+    clearTimeout(closeTimeout);
+    clearInterval(activeTimer);
+    if (activeRes && !activeRes.destroyed) activeRes.destroy();
+  }
 });
 s3.close();
 cdn.close();

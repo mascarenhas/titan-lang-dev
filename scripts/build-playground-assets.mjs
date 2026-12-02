@@ -185,12 +185,16 @@ function encodingOf(name) {
 }
 
 const GRAPH_MAGIC = Buffer.from('TITAN-GRAPH\0\x01', 'latin1');
+const ANALYSIS_LIMIT = 64 * 1024;
 const HEX64 = /^[0-9a-f]{64}$/;
 
 /** Decodes and validates a Titan `graphcodec` browser `analysis-target` descriptor. */
 export function decodeAnalysisTarget(bytes) {
   const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (buf.length < GRAPH_MAGIC.length + 32 + 5) throw new Error('truncated analysis-target descriptor');
+  if (buf.length > GRAPH_MAGIC.length + 32 + ANALYSIS_LIMIT) {
+    throw new Error(`analysis-target exceeds ${ANALYSIS_LIMIT} byte graph limit`);
+  }
   if (!buf.subarray(0, GRAPH_MAGIC.length).equals(GRAPH_MAGIC)) throw new Error('incompatible analysis-target graph magic');
   const digest = buf.subarray(GRAPH_MAGIC.length, GRAPH_MAGIC.length + 32);
   const body = buf.subarray(GRAPH_MAGIC.length + 32);
