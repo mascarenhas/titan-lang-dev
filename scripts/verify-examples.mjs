@@ -1332,6 +1332,24 @@ for (const example of selected) {
     continue;
   }
   console.log(`    check+emit ${built.ms.check.toFixed(0)} ms, compile ${built.ms.compile.toFixed(0)} ms, link+opt+trace ${built.ms.link.toFixed(0)} ms`);
+  // Run opaque-preview (Origin: null) fixture fetch BEFORE the console run warms
+  // `/play/data/moons.json` (`max-age=3600`) in Chrome 156's HTTP cache.
+  if (slug === 'fetch-json') {
+    const beforeReqs = fixtureRequests.length;
+    await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, { ...project, previewMode: 'dom' }]);
+    const opaqueRun = await waitForRun(page, () => window.harness.state().result !== null || window.harness.state().errors.length > 0);
+    const opaqueResult = opaqueRun.result ?? { kind: 'none', status: -1, bytes: '', trace: '' };
+    const nullOriginReq = fixtureRequests.slice(beforeReqs).find(
+      req => req.path === '/play/data/moons.json' && req.origin === 'null',
+    );
+    check(opaqueRun.errors.length === 0 && CONSOLE[slug]({ ...opaqueResult, stdout: opaqueRun.stdout, stderr: opaqueRun.stderr }),
+      `fetch-json runs cleanly in opaque preview (${opaqueRun.errors.join('; ') || `${opaqueResult.kind}/${opaqueResult.status}`})`);
+    check(nullOriginReq !== undefined,
+      `fetch-json opaque preview fetched /play/data/moons.json with Origin: null (seen: ${JSON.stringify(fixtureRequests.slice(beforeReqs))})`);
+    await page.evaluate(() => window.harness.stop());
+    await page.waitForTimeout(200);
+    check(await page.locator('#preview iframe').count() === 0, 'fetch-json opaque preview removes its frame after Stop');
+  }
   await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, project]);
   if (isPreview(example)) {
     const run = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
@@ -1406,23 +1424,7 @@ for (const example of selected) {
       check(sel80.current === 'main.titan' && sel80.cursor?.path === 'main.titan' && sel80.cursor?.line === 80,
         `errors-and-traces trace link click selects main.titan:80 (${JSON.stringify(sel80)})`);
     }
-    // Real opaque-preview (Origin: null) fixture fetch check (reuses built Image).
-    if (slug === 'fetch-json') {
-      const beforeReqs = fixtureRequests.length;
-      await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, { ...project, previewMode: 'dom' }]);
-      const opaqueRun = await waitForRun(page, () => window.harness.state().result !== null || window.harness.state().errors.length > 0);
-      const opaqueResult = opaqueRun.result ?? { kind: 'none', status: -1, bytes: '', trace: '' };
-      const nullOriginReq = fixtureRequests.slice(beforeReqs).find(
-        req => req.path === '/play/data/moons.json' && req.origin === 'null',
-      );
-      check(opaqueRun.errors.length === 0 && CONSOLE[slug]({ ...opaqueResult, stdout: opaqueRun.stdout, stderr: opaqueRun.stderr }),
-        `fetch-json runs cleanly in opaque preview (${opaqueRun.errors.join('; ') || `${opaqueResult.kind}/${opaqueResult.status}`})`);
-      check(nullOriginReq !== undefined,
-        `fetch-json opaque preview fetched /play/data/moons.json with Origin: null (seen: ${JSON.stringify(fixtureRequests.slice(beforeReqs))})`);
-      await page.evaluate(() => window.harness.stop());
-      await page.waitForTimeout(200);
-      check(await page.locator('#preview iframe').count() === 0, 'fetch-json opaque preview removes its frame after Stop');
-    } else if (slug === 'vfs-sqlite') {
+    if (slug === 'vfs-sqlite') {
       await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, project]);
       const run2 = await waitForRun(page, () => window.harness.state().stopped);
       const res2 = run2.result ?? { kind: 'none', status: -1, bytes: '', trace: '' };
