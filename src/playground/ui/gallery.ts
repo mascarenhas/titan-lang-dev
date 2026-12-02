@@ -3,11 +3,11 @@
 import { copy } from "../content/copy";
 import type { ExampleDefinition } from "../types";
 import { el } from "./dom";
-import { bindPopover } from "./popover";
+import { bindPopover, type Popover } from "./popover";
 
 const CATEGORIES: ExampleDefinition["category"][] = ["Language", "Runtime", "Browser"];
 
-export interface GalleryController {
+export interface GalleryController extends Popover {
   select(slug: string | null): void;
 }
 
@@ -51,6 +51,7 @@ export function createGallery(
   );
 
   return {
+    ...disclosure,
     select(slug) {
       for (const [key, item] of items) item.toggleAttribute("aria-current", key === slug);
     },

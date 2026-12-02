@@ -118,6 +118,8 @@ export function startPlayground(app: HTMLElement): void {
   let runEpoch = 0;
   let running: { stop(): void } | null = null;
   let building = false;
+  let previewLive = false;
+  let previewExpanded = false;
   let runStarted = 0;
   let clockTimer = 0;
   let runTerminals: Terminal[] = [];
@@ -147,6 +149,8 @@ export function startPlayground(app: HTMLElement): void {
   const editorStatus = part(app, "editor-status");
   const previewHost = part(app, "preview-host");
   const previewEmpty = part(app, "preview-empty");
+  const previewExpand = part<HTMLButtonElement>(app, "preview-expand");
+  const previewExpandLabel = previewExpand.querySelector<HTMLElement>("[data-pg-label]");
   const bindingsRow = part(app, "bindings-row");
   const bindingsList = part(app, "bindings-list");
   const previewClock = part(app, "preview-clock");
@@ -332,7 +336,8 @@ export function startPlayground(app: HTMLElement): void {
 
   function loadProject(next: ProjectStore) {
     if (running) stop();
-    // An in-flight build belongs to the project being replaced; its result is dropped.
+    previewLive = false;
+    setPreviewExpanded(false);
     runEpoch++;
     building = false;
     pendingRun = false;
@@ -743,7 +748,8 @@ export function startPlayground(app: HTMLElement): void {
     runStarted = performance.now();
     lastRun = { revision, at: runStarted, headers };
     previewHost.replaceChildren();
-    previewEmpty.hidden = frame;
+    previewLive = frame;
+    renderPreviewEmpty();
     running = engine.run({
       build,
       project: snapshot,
@@ -765,6 +771,8 @@ export function startPlayground(app: HTMLElement): void {
 
   function finishRun() {
     running = null;
+    previewLive = false;
+    setPreviewExpanded(false);
     window.clearInterval(clockTimer);
     renderRunButtons();
     renderPreviewEmpty();
@@ -939,12 +947,30 @@ export function startPlayground(app: HTMLElement): void {
     return { path, line: before.split("\n").length, column: offset - before.lastIndexOf("\n") };
   }
 
+  function setPreviewExpanded(expanded: boolean) {
+    const next = expanded && previewLive;
+    if (next) {
+      gallery.close();
+      panel.close();
+      more.close();
+      setDrawer(false);
+    }
+    previewExpanded = next;
+    app.dataset.previewExpanded = String(next);
+    previewExpand.setAttribute("aria-pressed", String(next));
+    previewExpand.title = next ? copy.preview.collapseHint : copy.preview.expandHint;
+    if (previewExpandLabel) previewExpandLabel.textContent = next ? copy.preview.collapse : copy.preview.expand;
+  }
+
   function renderPreviewEmpty() {
-    previewEmpty.hidden = previewHost.childElementCount > 0;
+    previewEmpty.hidden = previewLive;
+    previewExpand.hidden = !previewLive;
+    if (!previewLive && previewExpanded) setPreviewExpanded(false);
   }
 
   function selectTab(next: Tab) {
     tab = next;
+    if (next !== "preview" && previewExpanded) setPreviewExpanded(false);
     for (const button of app.querySelectorAll<HTMLElement>("[data-tab]")) {
       button.setAttribute("aria-selected", String(button.dataset.tab === next));
     }
@@ -957,6 +983,7 @@ export function startPlayground(app: HTMLElement): void {
 
   function setSegment(segment: Segment) {
     app.dataset.mseg = segment;
+    if (segment !== "preview" && previewExpanded) setPreviewExpanded(false);
     for (const button of app.querySelectorAll<HTMLElement>("[data-segment]")) {
       button.setAttribute("aria-selected", String(button.dataset.segment === segment));
     }
@@ -1047,6 +1074,7 @@ export function startPlayground(app: HTMLElement): void {
   part(app, "drawer-toggle").addEventListener("click", () => toggleDrawer());
   part(app, "mobile-files").addEventListener("click", () => toggleDrawer());
   sheet.addEventListener("click", () => setSegment("output"));
+  previewExpand.addEventListener("click", () => setPreviewExpanded(!previewExpanded));
 
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented) return;
@@ -1054,6 +1082,9 @@ export function startPlayground(app: HTMLElement): void {
     if (mod && event.key === "Enter") {
       event.preventDefault();
       void run();
+    } else if (event.key === "Escape" && previewExpanded) {
+      event.preventDefault();
+      setPreviewExpanded(false);
     } else if (event.key === "Escape" && running) {
       stop();
     } else if (mod && event.key.toLowerCase() === "s") {

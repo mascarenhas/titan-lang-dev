@@ -1349,6 +1349,84 @@ body:has(.pg-app) > .site-header {
   color: var(--ink-muted);
 }
 
+.pg-preview-expand {
+  height: 1.7rem;
+  padding: 0 0.55rem;
+  gap: 0.35rem;
+  font-size: 0.72rem;
+  color: var(--ink-secondary);
+}
+
+.pg-preview-expand[hidden] {
+  display: none;
+}
+
+.pg-preview-expand svg {
+  width: 13px;
+  height: 13px;
+}
+
+.pg-preview-expand .pg-icon-collapse {
+  display: none;
+}
+
+.pg-app[data-preview-expanded="true"] {
+  z-index: 60;
+}
+
+.pg-app[data-preview-expanded="true"] .pg-preview-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  background: var(--surface-void);
+}
+
+.pg-app[data-preview-expanded="true"] .pg-frame-chrome {
+  flex: none;
+  flex-wrap: nowrap;
+  padding:
+    calc(0.4rem + env(safe-area-inset-top))
+    calc(0.75rem + env(safe-area-inset-right))
+    0.4rem
+    calc(0.75rem + env(safe-area-inset-left));
+  border-bottom: 1px solid var(--rule-subtle);
+  background: var(--surface-void);
+}
+
+.pg-app[data-preview-expanded="true"] .pg-bindings-row,
+.pg-app[data-preview-expanded="true"] .pg-console,
+.pg-app[data-preview-expanded="true"] .pg-preview-empty {
+  display: none;
+}
+
+.pg-app[data-preview-expanded="true"] .pg-sandbox {
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.pg-app[data-preview-expanded="true"] .pg-preview-expand {
+  color: var(--ink-display);
+  border-color: var(--rule-strong);
+  background: var(--surface-elevated);
+}
+
+.pg-app[data-preview-expanded="true"] .pg-preview-expand:hover {
+  border-color: var(--accent-gold);
+  background: var(--fill-accent-subtle);
+}
+
+.pg-app[data-preview-expanded="true"] .pg-preview-expand .pg-icon-expand {
+  display: none;
+}
+
+.pg-app[data-preview-expanded="true"] .pg-preview-expand .pg-icon-collapse {
+  display: block;
+}
+
 .pg-bindings-row {
   display: flex;
   align-items: center;
@@ -2012,6 +2090,16 @@ body:has(.pg-app) > .site-header {
   }
 
   .pg-pane-tabs {
+    display: none;
+  }
+
+  .pg-preview-expand {
+    height: 2rem;
+    padding: 0 0.7rem;
+    font-size: 0.75rem;
+  }
+
+  .pg-app[data-preview-expanded="true"] .pg-frame-subtitle {
     display: none;
   }
 
