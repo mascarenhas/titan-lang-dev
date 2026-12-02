@@ -13,8 +13,8 @@ local type Handle = browser.BrowserHandle
 const TRAIL_WINDOW: integer = 1200
 const TRAIL_CAPACITY: integer = 2400
 const MAX_GUIDE_POINTS: integer = 260
-const CANVAS_W: integer = 640
-const CANVAS_H: integer = 400
+const CANVAS_W: integer = 1024
+const CANVAS_H: integer = 768
 
 local const DEFAULT_TARGET_X: float = -2.5
 local const DEFAULT_TARGET_Y: float = 0.0
