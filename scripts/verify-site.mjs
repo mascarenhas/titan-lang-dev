@@ -213,6 +213,18 @@ function main() {
     };
     forbidHeader("/*", "cross-origin-opener-policy");
     forbidHeader("/*", "cross-origin-embedder-policy");
+    forbidHeader("/", "cross-origin-opener-policy");
+    forbidHeader("/", "cross-origin-embedder-policy");
+    forbidHeader("/index.html", "cross-origin-opener-policy");
+    forbidHeader("/index.html", "cross-origin-embedder-policy");
+    for (const [route, headers] of rules) {
+      if (headers.has("cross-origin-opener-policy") && route !== "/play" && route !== "/play/*") {
+        errors.push(`dist/_headers route ${route} must not set cross-origin-opener-policy outside /play`);
+      }
+      if (headers.has("cross-origin-embedder-policy") && route !== "/play" && route !== "/play/*" && route !== "/_astro/*") {
+        errors.push(`dist/_headers route ${route} must not set cross-origin-embedder-policy outside /play and /_astro/*`);
+      }
+    }
     requireHeader("/play", "cross-origin-opener-policy", "same-origin");
     requireHeader("/play", "cross-origin-embedder-policy", "require-corp");
     requireHeader("/play/*", "cross-origin-opener-policy", "same-origin");

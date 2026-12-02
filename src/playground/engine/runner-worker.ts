@@ -72,6 +72,7 @@ self.onmessage = async (event: MessageEvent<RunnerStart>) => {
   try {
     // Parent owns every blob URL (created before postMessage, revoked in handle.stop).
     const create = (await import(/* @vite-ignore */ start.mjsUrl)).default as CreateImage;
+    let terminalError: string | null = null;
     const instance = create({
       requireTrace: true,
       env: start.env,
@@ -90,9 +91,12 @@ self.onmessage = async (event: MessageEvent<RunnerStart>) => {
       ...(start.stdin ? { stdin: () => { const chunk = stdin; stdin = null; return chunk; } } : {}),
       onNotificationError: ({ kind, error }: { kind: string; error: unknown }) =>
         post({ type: 'console', level: 'error', text: `${kind}: ${describe([error])}` }),
-      onEngineFailure: ({ kind, cause }: { kind: string; cause: unknown }) =>
-        post({ type: 'error', message: `engine ${kind}: ${describe([cause])}` }),
+      // Record terminal engine failure and post it only after instance.dispose() settles.
+      onEngineFailure: ({ kind, cause }: { kind: string; cause: unknown }) => {
+        terminalError ??= `engine ${kind}: ${describe([cause])}`;
+      },
     });
+    let failedResult: RunnerEvent | null = null;
     try {
       await instance.initialize();
       post({ type: 'ready' });
@@ -100,10 +104,17 @@ self.onmessage = async (event: MessageEvent<RunnerStart>) => {
       post({ type: 'result', kind: result.kind, status: result.status,
         bytes: result.bytes ?? new Uint8Array(0), trace: result.trace ?? new Uint8Array(0) });
     } catch (error) {
-      post(titanFailure(error) ?? { type: 'error', message: describe([error]) });
+      failedResult = titanFailure(error);
+      if (!failedResult) terminalError ??= describe([error]);
     } finally {
-      await instance.dispose();
+      try {
+        await instance.dispose();
+      } catch (error) {
+        if (!failedResult) terminalError ??= describe([error]);
+      }
     }
+    if (failedResult) post(failedResult);
+    else if (terminalError !== null) post({ type: 'error', message: terminalError });
   } catch (error) {
     post({ type: 'error', message: describe([error]) });
   } finally {

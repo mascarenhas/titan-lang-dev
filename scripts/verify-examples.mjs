@@ -305,9 +305,54 @@ function listen(server) {
 }
 const originOf = server => `http://127.0.0.1:${server.address().port}`;
 
-function staticServer(routes) {
+/** Parses Cloudflare Static Assets `_headers` blocks in declaration order. */
+function parseHeadersFile(contents) {
+  const blocks = [];
+  let current = null;
+  for (const rawLine of contents.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!/^\s/.test(rawLine)) {
+      current = { route: trimmed, ops: [] };
+      blocks.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (trimmed.startsWith('!')) {
+      current.ops.push({ remove: trimmed.slice(1).trim().toLowerCase() });
+      continue;
+    }
+    const colon = trimmed.indexOf(':');
+    if (colon !== -1) {
+      current.ops.push({ name: trimmed.slice(0, colon).trim(), value: trimmed.slice(colon + 1).trim() });
+    }
+  }
+  return blocks;
+}
+
+function routeMatches(pattern, pathname) {
+  if (pattern.endsWith('*')) return pathname.startsWith(pattern.slice(0, -1));
+  return pathname === pattern;
+}
+
+function headersForPath(blocks, pathname) {
+  const resolved = new Map();
+  for (const block of blocks) {
+    if (!routeMatches(block.route, pathname)) continue;
+    for (const op of block.ops) {
+      if (op.remove) resolved.delete(op.remove);
+      else resolved.set(op.name.toLowerCase(), [op.name, op.value]);
+    }
+  }
+  const out = {};
+  for (const [, [name, value]] of resolved) out[name] = value;
+  return out;
+}
+
+function staticServer(routes, { onRequest = null, headerRules = null } = {}) {
   return http.createServer((request, response) => {
     const url = new URL(request.url, 'http://localhost');
+    onRequest?.(request, url);
     for (const [prefix, directory, headers = {}] of routes) {
       if (!url.pathname.startsWith(prefix)) continue;
       let relative = decodeURIComponent(url.pathname.slice(prefix.length));
@@ -315,7 +360,8 @@ function staticServer(routes) {
       const file = path.join(directory, relative);
       if (file.startsWith(directory + path.sep) && fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
         const type = file.endsWith('.html') ? 'text/html; charset=utf-8' : mimeOf(file);
-        response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store', ...headers });
+        const applied = headerRules ? headersForPath(headerRules, url.pathname) : { 'Cache-Control': 'no-store' };
+        response.writeHead(200, { 'Content-Type': type, ...applied, ...headers });
         response.end(fs.readFileSync(file));
         return;
       }
@@ -335,20 +381,22 @@ fs.mkdirSync(pointerDir);
 fs.mkdirSync(rootDir);
 fs.writeFileSync(path.join(rootDir, 'index.html'), '<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Root</title></head><body>ok</body></html>\n');
 fs.copyFileSync(path.join(staged, 'playground-assets.json'), path.join(pointerDir, 'playground-assets.json'));
-const PLAY_HEADERS = {
-  'Cross-Origin-Opener-Policy': 'same-origin',
-  'Cross-Origin-Embedder-Policy': 'require-corp',
-  'Cross-Origin-Resource-Policy': 'cross-origin',
-};
+const siteHeaderRules = parseHeadersFile(fs.readFileSync(path.join(ROOT, 'public/_headers'), 'utf8'));
+const fixtureRequests = [];
 const site = await listen(staticServer([
-  ['/play/data/', path.join(ROOT, 'public/play/data'), {
-    'Access-Control-Allow-Origin': '*',
-    'Cross-Origin-Resource-Policy': 'cross-origin',
-  }],
-  ['/play/', pointerDir, PLAY_HEADERS],
-  ['/play/', harnessDist, PLAY_HEADERS],
+  ['/play/data/', path.join(ROOT, 'public/play/data')],
+  ['/play/', pointerDir],
+  ['/_astro/', path.join(harnessDist, '_astro')],
+  ['/play/', harnessDist],
   ['/', rootDir],
-]));
+], {
+  headerRules: siteHeaderRules,
+  onRequest: (request, url) => {
+    if (url.pathname.startsWith('/play/data/')) {
+      fixtureRequests.push({ path: url.pathname, origin: request.headers.origin ?? null });
+    }
+  },
+}));
 const siteOrigin = originOf(site);
 
 // ---------------------------------------------------------------------------
@@ -590,6 +638,7 @@ function main(_args: {string}): integer
     defer sout:close()
     defer serr:close()
     local ready = sout:read(64) or ""
+    if ready ~= "READY\\n" then raise "expected READY in daemon-hold" end
     io.print("[daemon-live] " .. ready)
     local _ = p:wait()
     return 0
@@ -754,15 +803,20 @@ fs.writeFileSync(path.join(harnessDir, 'index.html'), `<!doctype html><html lang
 :root[data-theme="light"] { --surface: #efeadd; --ink: #2b2a24; color-scheme: light; }
 body { margin: 0; font: 14px system-ui; color: var(--ink); background: var(--surface); }
 #preview { width: 960px; height: 760px; background: var(--surface); }
+#terminal, #editor { width: 960px; height: 180px; overflow: auto; }
 </style></head>
 <body>
 <div id="preview"></div>
+<div id="terminal"></div>
+<div id="editor"></div>
 <script type="module" src="./harness.js"></script></body></html>`);
 fs.writeFileSync(path.join(harnessDir, 'harness.js'), `
 import { createEngine, decodeShare, encodeShare, exportBundle } from ${JSON.stringify(path.join(engineModule, 'index.ts'))};
+import { createEditor } from ${JSON.stringify(path.join(ROOT, 'src/playground/ui/editor.ts'))};
+import { faultLocation, Terminal } from ${JSON.stringify(path.join(ROOT, 'src/playground/ui/output.ts'))};
 
 const state = { engine: null, progress: [], revision: 0, builds: new Map(), handle: null, run: null, warming: 'idle',
-  createdBlobs: [], revokedBlobs: new Set() };
+  createdBlobs: [], revokedBlobs: new Set(), editor: null, terminal: null, cursor: null, traceProject: null };
 const origCreateObjectURL = URL.createObjectURL.bind(URL);
 const origRevokeObjectURL = URL.revokeObjectURL.bind(URL);
 URL.createObjectURL = obj => { const u = origCreateObjectURL(obj); state.createdBlobs.push(u); return u; };
@@ -856,14 +910,49 @@ window.harness = {
     const blob = await exportBundle(project, state.builds.get(key).image);
     return base64(new Uint8Array(await blob.arrayBuffer()));
   },
+  showFailure(project, message, trace) {
+    state.traceProject = project;
+    state.cursor = null;
+    if (!state.editor) {
+      state.editor = createEditor(document.getElementById('editor'), {
+        onChange() {},
+        onCursor(path, line, column) { state.cursor = { path, line, column }; },
+        hover: async () => null,
+        complete: async () => null,
+        run() {},
+        share() {},
+        toggleDrawer() {},
+        cardKicker: s => s,
+        cardSource: 'Titan',
+      });
+    }
+    if (!state.terminal) {
+      state.terminal = new Terminal(document.getElementById('terminal'), {
+        open(frame) {
+          const text = state.traceProject?.files?.[frame.path];
+          if (typeof text !== 'string') return;
+          state.editor.open(frame.path, text, false);
+          if (frame.line !== null) state.editor.reveal(frame.path, frame.line);
+        },
+        sources: () => Object.keys(state.traceProject?.files ?? {}).filter(p => p.endsWith('.titan')),
+      });
+    }
+    state.editor.open('main.titan', project.files['main.titan'], false);
+    state.terminal.clear();
+    state.terminal.failure(message, trace);
+    return faultLocation(message, trace, Object.keys(project.files).filter(p => p.endsWith('.titan')));
+  },
+  editorSelection() {
+    return { current: state.editor?.current() ?? null, cursor: state.cursor };
+  },
 };
 window.harnessReady = true;
 `);
 await viteBuild({
-  root: harnessDir, base: '/play/', configFile: false, logLevel: 'warn',
+  root: harnessDir, base: '/', configFile: false, logLevel: 'warn',
   define: { 'import.meta.env.PUBLIC_PLAYGROUND_CDN_BASE': JSON.stringify(assetBase) },
   worker: { format: 'es' },
-  build: { outDir: harnessDist, emptyOutDir: true, target: 'esnext' },
+  build: { outDir: harnessDist, assetsDir: '_astro', emptyOutDir: true, target: 'esnext' },
 });
 
 const executablePath = options.chrome ?? process.env.TITAN_CHROME ??
@@ -1037,8 +1126,29 @@ console.log('Browser phase');
 }
 
 const context = await newContext();
-// Route isolation check: `/` is unisolated while `/play/` is cross-origin isolated.
+// Route isolation check against actual `public/_headers` rules:
+// `/` unisolated, `/play/` isolated, `/_astro/*` COEP+CORP, `/play/data/*` CORP+ACAO.
 {
+  const rootResp = await fetch(`${siteOrigin}/`);
+  check(rootResp.ok && rootResp.headers.get('cross-origin-opener-policy') === null &&
+    rootResp.headers.get('cross-origin-embedder-policy') === null,
+  'public/_headers leaves / without COOP/COEP');
+  const playResp = await fetch(`${siteOrigin}/play/`);
+  check(playResp.ok && playResp.headers.get('cross-origin-opener-policy') === 'same-origin' &&
+    playResp.headers.get('cross-origin-embedder-policy') === 'require-corp',
+  'public/_headers isolates /play/ with COOP same-origin + COEP require-corp');
+  const astroFiles = fs.readdirSync(path.join(harnessDist, '_astro')).filter(name => name.endsWith('.js'));
+  check(astroFiles.length > 0, 'harness emits /_astro/*.js assets');
+  if (astroFiles.length > 0) {
+    const astroResp = await fetch(`${siteOrigin}/_astro/${astroFiles[0]}`);
+    check(astroResp.ok && astroResp.headers.get('cross-origin-embedder-policy') === 'require-corp' &&
+      astroResp.headers.get('cross-origin-resource-policy') === 'cross-origin',
+    'public/_headers serves /_astro/* with COEP require-corp + CORP cross-origin');
+  }
+  const dataResp = await fetch(`${siteOrigin}/play/data/moons.json`);
+  check(dataResp.ok && dataResp.headers.get('access-control-allow-origin') === '*' &&
+    dataResp.headers.get('cross-origin-resource-policy') === 'cross-origin',
+  'public/_headers serves /play/data/* with ACAO * + CORP cross-origin');
   const rootPage = await context.newPage();
   await rootPage.goto(`${siteOrigin}/`);
   check(await rootPage.evaluate(() => !window.crossOriginIsolated), '/ is not cross-origin isolated');
@@ -1047,7 +1157,6 @@ const context = await newContext();
 let page = await openHarness(context);
 check(await page.evaluate(() => typeof WebAssembly.Suspending === 'function'), 'Chromium exposes WebAssembly JSPI');
 check(await page.evaluate(() => window.crossOriginIsolated === true), '/play/ harness page is cross-origin isolated');
-
 // Tier 1 intelligence keeps working while Tier 2 is still downloading.
 {
   const { promise: held, resolve: release } = Promise.withResolvers();
@@ -1133,6 +1242,42 @@ for (const example of selected) {
     const result = run.result ?? { kind: 'none', status: -1, bytes: '', trace: '' };
     check(CONSOLE[slug]({ ...result, stdout: run.stdout, stderr: run.stderr }),
       `${slug}: browser console output matches (kind ${result.kind}, status ${result.status})`);
+    // Real Terminal -> click `.pg-trace-link` -> CodeMirror editor selection check (reuses built Image).
+    if (slug === 'errors-and-traces') {
+      const fault = await page.evaluate(([p, m, t]) => window.harness.showFailure(p, m, t),
+        [project, result.bytes, result.trace]);
+      check(fault?.path === 'main.titan' && fault.line === 53,
+        `errors-and-traces faultLocation resolves to main.titan:53 (got ${JSON.stringify(fault)})`);
+      const frame53 = page.locator('#terminal button.pg-trace-link', { hasText: /^main\.titan:53$/ }).first();
+      await frame53.waitFor({ state: 'visible', timeout: 5_000 });
+      await frame53.click();
+      const sel53 = await page.evaluate(() => window.harness.editorSelection());
+      check(sel53.current === 'main.titan' && sel53.cursor?.path === 'main.titan' && sel53.cursor?.line === 53,
+        `errors-and-traces trace link click selects main.titan:53 (${JSON.stringify(sel53)})`);
+      const frame80 = page.locator('#terminal button.pg-trace-link', { hasText: /^main\.titan:80$/ }).first();
+      await frame80.waitFor({ state: 'visible', timeout: 5_000 });
+      await frame80.click();
+      const sel80 = await page.evaluate(() => window.harness.editorSelection());
+      check(sel80.current === 'main.titan' && sel80.cursor?.path === 'main.titan' && sel80.cursor?.line === 80,
+        `errors-and-traces trace link click selects main.titan:80 (${JSON.stringify(sel80)})`);
+    }
+    // Real opaque-preview (Origin: null) fixture fetch check (reuses built Image).
+    if (slug === 'fetch-json') {
+      const beforeReqs = fixtureRequests.length;
+      await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, { ...project, previewMode: 'dom' }]);
+      const opaqueRun = await waitForRun(page, () => window.harness.state().result !== null || window.harness.state().errors.length > 0);
+      const opaqueResult = opaqueRun.result ?? { kind: 'none', status: -1, bytes: '', trace: '' };
+      const nullOriginReq = fixtureRequests.slice(beforeReqs).find(
+        req => req.path === '/play/data/moons.json' && req.origin === 'null',
+      );
+      check(opaqueRun.errors.length === 0 && CONSOLE[slug]({ ...opaqueResult, stdout: opaqueRun.stdout, stderr: opaqueRun.stderr }),
+        `fetch-json runs cleanly in opaque preview (${opaqueRun.errors.join('; ') || `${opaqueResult.kind}/${opaqueResult.status}`})`);
+      check(nullOriginReq !== undefined,
+        `fetch-json opaque preview fetched /play/data/moons.json with Origin: null (seen: ${JSON.stringify(fixtureRequests.slice(beforeReqs))})`);
+      await page.evaluate(() => window.harness.stop());
+      await page.waitForTimeout(200);
+      check(await page.locator('#preview iframe').count() === 0, 'fetch-json opaque preview removes its frame after Stop');
+    }
     await shot(page, slug);
   }
   const shared = await page.evaluate(value => window.harness.share(value), project);
@@ -1166,10 +1311,11 @@ for (const example of selected) {
 
 if (!options.only) {
   console.log('  [phase3-capabilities] Browser checks (thread, vfs/sqlite3, process, opaque negatives, Stop)');
-  const waitForWorkers = async (expected, timeoutMs = 5_000) => {
+  const waitForWorkers = async (predicate, timeoutMs = 5_000) => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (page.workers().length <= expected) return page.workers().length;
+      const count = page.workers().length;
+      if (predicate(count)) return count;
       await page.waitForTimeout(50);
     }
     return page.workers().length;
@@ -1188,10 +1334,17 @@ if (!options.only) {
 
     // Mid-run Stop while child thread Worker is actively running
     await page.evaluate(([k, p]) => window.harness.run(k, p, 'hold'), ['cap-thread', THREAD_FIXTURE]);
-    await waitForRun(page, () => window.harness.state().stdout.includes('[worker-running]') || window.harness.state().errors.length > 0);
+    await waitForRun(page, () => window.harness.state().stdout.includes('[worker-running]') ||
+      window.harness.state().stopped || window.harness.state().errors.length > 0);
+    const beforeStop = await page.evaluate(() => window.harness.state());
+    const liveBeforeStop = await waitForWorkers(n => n >= baseWorkers + 2, 2_000);
+    check(beforeStop.stdout.includes('[worker-running]') && beforeStop.errors.length === 0 &&
+      !beforeStop.stopped && beforeStop.result === null && liveBeforeStop >= baseWorkers + 2,
+    `thread hold has live child before Stop (workers=${liveBeforeStop}, base=${baseWorkers}, stopped=${beforeStop.stopped}, errs=${beforeStop.errors.join('; ')})`);
     await page.evaluate(() => window.harness.stop());
-    const liveAfterStop = await waitForWorkers(baseWorkers);
-    check(liveAfterStop <= baseWorkers, `thread mid-run Stop terminates child workers (${liveAfterStop} <= ${baseWorkers})`);
+    const liveAfterStop = await waitForWorkers(n => n === baseWorkers);
+    check(liveAfterStop === baseWorkers && liveAfterStop < liveBeforeStop,
+      `thread mid-run Stop terminates child workers (${liveBeforeStop} -> ${liveAfterStop}, base=${baseWorkers})`);
     const outBefore = (await page.evaluate(() => window.harness.state())).stdout;
     await page.waitForTimeout(250);
     check((await page.evaluate(() => window.harness.state())).stdout === outBefore, 'thread mid-run Stop emits zero post-stop output');
@@ -1205,10 +1358,9 @@ if (!options.only) {
     const opaqueThread = { ...THREAD_FIXTURE, previewMode: 'dom' };
     await page.evaluate(([k, p]) => window.harness.run(k, p), ['cap-thread', opaqueThread]);
     const neg = await waitForRun(page, () => window.harness.state().stopped);
-    check(neg.result?.kind === 'failed' || neg.errors.length > 0, 'titan.thread fails cleanly in opaque preview');
+    check(neg.errors.some(e => /TITAN_BROWSER_CAPABILITY|crossOriginIsolated/i.test(e)),
+      `titan.thread fails with capability denial in opaque preview (${neg.errors.join('; ')})`);
     check(await page.locator('#preview iframe').count() === 0, 'failed opaque thread preview removes its frame');
-
-    // Exported Download ZIP with _headers
     const zipped = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['cap-thread', THREAD_FIXTURE]);
     const zip = await runBundle(context, 'cap-thread', zipped, async (standalone, expect) => {
       expect(await standalone.evaluate(() => window.crossOriginIsolated === true), 'cap-thread bundle is cross-origin isolated via _headers');
@@ -1233,7 +1385,8 @@ if (!options.only) {
     const opaqueSql = { ...SQLITE_FIXTURE, previewMode: 'dom' };
     await page.evaluate(([k, p]) => window.harness.run(k, p), ['cap-sqlite', opaqueSql]);
     const neg = await waitForRun(page, () => window.harness.state().stopped);
-    check(neg.result?.kind === 'failed' || neg.errors.length > 0, 'titan.sqlite3 fails cleanly in opaque preview');
+    check(neg.errors.some(e => /storage worker|companion|TITAN_BROWSER_STORAGE|TITAN_BROWSER_CAPABILITY/i.test(e)),
+      `titan.sqlite3 fails with storage/companion startup failure in opaque preview (${neg.errors.join('; ')})`);
     check(await page.locator('#preview iframe').count() === 0, 'failed opaque sqlite3 preview removes its frame');
 
     // Exported Download ZIP with companions
@@ -1283,22 +1436,28 @@ if (!options.only) {
       window.harness.stop();
       return urls;
     }, ['cap-process', PROCESS_FIXTURE]);
-    const preWorkers = await waitForWorkers(baseWorkers);
+    const preWorkers = await waitForWorkers(n => n === baseWorkers);
     const preRevoked = await verifyBlobsRevoked(page, preBlobs);
-    check(preWorkers <= baseWorkers, `immediate pre-ready Stop leaves no child workers (${preWorkers} <= ${baseWorkers})`);
+    check(preWorkers === baseWorkers, `immediate pre-ready Stop leaves no child workers (${preWorkers} === ${baseWorkers})`);
     check(preRevoked.length >= 4 && preRevoked.every(r => r.recorded && !r.fetched),
       `immediate pre-ready Stop revokes all ${preRevoked.length} parent-owned blob URLs`);
 
-    // Active-daemon mid-run Stop -> terminates child Worker and revokes all parent-owned blob URLs
+    // Active-daemon mid-run Stop -> observe live child, terminate, and revoke all parent-owned blob URLs
     const midBlobs = await page.evaluate(([k, p]) => window.harness.run(k, p, 'daemon-hold'), ['cap-process', PROCESS_FIXTURE]);
-    await waitForRun(page, () => window.harness.state().stdout.includes('[daemon-live]') || window.harness.state().errors.length > 0);
+    await waitForRun(page, () => window.harness.state().stdout.includes('[daemon-live] READY') ||
+      window.harness.state().stopped || window.harness.state().errors.length > 0);
+    const beforeDaemonStop = await page.evaluate(() => window.harness.state());
+    const liveDaemonBefore = await waitForWorkers(n => n >= baseWorkers + 2, 2_000);
+    check(beforeDaemonStop.stdout.includes('[daemon-live] READY') && beforeDaemonStop.errors.length === 0 &&
+      !beforeDaemonStop.stopped && beforeDaemonStop.result === null && liveDaemonBefore >= baseWorkers + 2,
+    `daemon hold has live child before Stop (workers=${liveDaemonBefore}, base=${baseWorkers}, stopped=${beforeDaemonStop.stopped}, errs=${beforeDaemonStop.errors.join('; ')})`);
     await page.evaluate(() => window.harness.stop());
-    const midWorkers = await waitForWorkers(baseWorkers);
+    const midWorkers = await waitForWorkers(n => n === baseWorkers);
     const midRevoked = await verifyBlobsRevoked(page, midBlobs);
-    check(midWorkers <= baseWorkers, `active-daemon mid-run Stop terminates child workers (${midWorkers} <= ${baseWorkers})`);
+    check(midWorkers === baseWorkers && midWorkers < liveDaemonBefore,
+      `active-daemon mid-run Stop terminates child workers (${liveDaemonBefore} -> ${midWorkers}, base=${baseWorkers})`);
     check(midRevoked.length >= 4 && midRevoked.every(r => r.recorded && !r.fetched),
       `active-daemon mid-run Stop revokes all ${midRevoked.length} parent-owned blob URLs`);
-
     // Exported Download ZIP with virtual-process*.js
     const zipped = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['cap-process', PROCESS_FIXTURE]);
     const zip = await runBundle(context, 'cap-process', zipped, async (standalone, expect) => {

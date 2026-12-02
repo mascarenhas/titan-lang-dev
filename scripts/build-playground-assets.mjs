@@ -183,6 +183,86 @@ function encodingOf(name) {
   }
   return 'identity';
 }
+
+const GRAPH_MAGIC = Buffer.from('TITAN-GRAPH\0\x01', 'latin1');
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/** Decodes and validates a Titan `graphcodec` browser `analysis-target` descriptor. */
+export function decodeAnalysisTarget(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (buf.length < GRAPH_MAGIC.length + 32 + 5) throw new Error('truncated analysis-target descriptor');
+  if (!buf.subarray(0, GRAPH_MAGIC.length).equals(GRAPH_MAGIC)) throw new Error('incompatible analysis-target graph magic');
+  const digest = buf.subarray(GRAPH_MAGIC.length, GRAPH_MAGIC.length + 32);
+  const body = buf.subarray(GRAPH_MAGIC.length + 32);
+  if (!createHash('sha256').update(body).digest().equals(digest)) throw new Error('analysis-target graph checksum mismatch');
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  let pos = 0;
+  const take = n => {
+    if (n < 0 || pos + n > body.length) throw new Error('truncated analysis-target graph payload');
+    const start = pos;
+    pos += n;
+    return start;
+  };
+  const u32 = () => view.getUint32(take(4), false);
+  const nodeCount = u32();
+  if (nodeCount > 128 || nodeCount > Math.floor((body.length - pos) / 6)) {
+    throw new Error(`invalid analysis-target node count ${nodeCount}`);
+  }
+  const nodes = Array.from({ length: nodeCount }, () => Object.create(null));
+  const value = () => {
+    const tag = body[take(1)];
+    if (tag === 0x6e) return null; // 'n'
+    if (tag === 0x74) return true; // 't'
+    if (tag === 0x66) return false; // 'f'
+    if (tag === 0x73) { // 's'
+      const len = u32();
+      const start = take(len);
+      return body.subarray(start, start + len).toString('utf8');
+    }
+    if (tag === 0x69) return view.getBigInt64(take(8), false); // 'i'
+    if (tag === 0x64) return view.getFloat64(take(8), false); // 'd'
+    if (tag === 0x72) { // 'r'
+      const id = u32();
+      if (id < 1 || id > nodeCount) throw new Error(`invalid analysis-target graph ref ${id}`);
+      return nodes[id - 1];
+    }
+    throw new Error(`invalid analysis-target graph tag 0x${tag.toString(16)}`);
+  };
+  const root = value();
+  let entryCount = 0;
+  for (let i = 0; i < nodeCount; i++) {
+    const count = u32();
+    entryCount += count;
+    if (entryCount > 1024 || count > Math.floor((body.length - pos) / 2)) {
+      throw new Error('invalid analysis-target graph entry count');
+    }
+    if (value() !== null || value() !== null) throw new Error('unexpected metatable or annotations in analysis-target');
+    let prevKey = null;
+    for (let j = 0; j < count; j++) {
+      const key = value();
+      const item = value();
+      if (typeof key !== 'string' || item === null) throw new Error('invalid analysis-target table entry');
+      if (prevKey !== null && Buffer.compare(Buffer.from(prevKey, 'utf8'), Buffer.from(key, 'utf8')) >= 0) {
+        throw new Error(`unsorted or duplicate analysis-target key ${key}`);
+      }
+      nodes[i][key] = item;
+      prevKey = key;
+    }
+  }
+  if (pos !== body.length) throw new Error('trailing bytes in analysis-target descriptor');
+  if (!root || typeof root !== 'object' || Object.getPrototypeOf(root) !== null) {
+    throw new Error('analysis-target root must be a table');
+  }
+  if (root.target !== 'browser' || root.build_profile !== 'validation') {
+    throw new Error(`unexpected analysis-target (${String(root.target)}/${String(root.build_profile)})`);
+  }
+  if (typeof root.provider_sha256 !== 'string' || !HEX64.test(root.provider_sha256) ||
+      typeof root.absent_sha256 !== 'string' || !HEX64.test(root.absent_sha256) ||
+      !root.lua || typeof root.lua !== 'object' || typeof root.lua.headers_sha256 !== 'string' || !HEX64.test(root.lua.headers_sha256)) {
+    throw new Error('analysis-target missing semantic digests');
+  }
+  return root;
+}
 function read(file) {
   try {
     return new Uint8Array(fs.readFileSync(file));
@@ -460,8 +540,18 @@ async function pack(options) {
   if (providerRaw.length !== providerPlan.bytes || providerSha !== providerPlan.sha256) {
     fail(`titan.a.gz decoded payload (${providerRaw.length} B, ${providerSha}) does not match link-plan.json`);
   }
-  if (!Buffer.from(assets.get('analysis-target').bytes).includes(Buffer.from(providerSha, 'utf8'))) {
-    fail(`analysis-target does not bind titan.a sha256 ${providerSha}`);
+  let analysis;
+  try {
+    analysis = decodeAnalysisTarget(assets.get('analysis-target').bytes);
+  } catch (error) {
+    fail(`invalid analysis-target descriptor: ${error.message}`);
+  }
+  if (analysis.provider_sha256 !== providerSha) {
+    fail(`analysis-target provider_sha256 (${analysis.provider_sha256}) does not match titan.a (${providerSha})`);
+  }
+  const absentSha = sha256(assets.get('absent-modules').bytes);
+  if (analysis.absent_sha256 !== absentSha) {
+    fail(`analysis-target absent_sha256 (${analysis.absent_sha256}) does not match absent-modules (${absentSha})`);
   }
   add('titan.a', 2, providerRaw);
   const titanNotices = [['LICENSE', 'licenses/titan-LICENSE.txt'], ['THIRD_PARTY_NOTICES.md', 'licenses/titan-THIRD_PARTY_NOTICES.md']];

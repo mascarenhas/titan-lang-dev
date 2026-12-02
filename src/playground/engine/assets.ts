@@ -94,6 +94,64 @@ export async function verifyManifest(manifest: unknown): Promise<boolean> {
   }
 }
 
+/** Reads an exact-length stream into a single preallocated buffer, canceling on overflow. */
+export async function readBoundedExact(
+  body: ReadableStream<Uint8Array>,
+  expectedBytes: number,
+  label: string,
+  kind: string,
+  onChunk?: (loaded: number) => void,
+): Promise<Uint8Array> {
+  const reader = body.getReader();
+  const out = new Uint8Array(expectedBytes);
+  let loaded = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (loaded + value.length > expectedBytes) {
+      await reader.cancel();
+      throw new Error(`${label}: ${kind} payload larger than its manifest size`);
+    }
+    out.set(value, loaded);
+    loaded += value.length;
+    onChunk?.(loaded);
+  }
+  if (loaded !== expectedBytes) {
+    throw new Error(`${label}: ${kind} payload size mismatch (${loaded}/${expectedBytes} bytes)`);
+  }
+  return out;
+}
+
+/** Reads a Response body enforcing a strict `< maxExclusiveBytes` limit before buffering. */
+export async function readBoundedMax(response: Response, maxExclusiveBytes: number, label: string): Promise<Uint8Array> {
+  const cl = response.headers.get('content-length');
+  if (cl !== null && /^\d+$/.test(cl.trim()) && Number(cl.trim()) >= maxExclusiveBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`${label}: response exceeds ${maxExclusiveBytes} bytes`);
+  }
+  if (!response.body) return new Uint8Array(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (total + value.length >= maxExclusiveBytes) {
+      await reader.cancel();
+      throw new Error(`${label}: response exceeds ${maxExclusiveBytes} bytes`);
+    }
+    chunks.push(value);
+    total += value.length;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
 /** Decompresses a verified gzip wire payload while enforcing `expectedBytes` before copying. */
 async function gunzipBounded(wire: Uint8Array, expectedBytes: number, label: string): Promise<Uint8Array> {
   let offset = 0;
@@ -108,28 +166,12 @@ async function gunzipBounded(wire: Uint8Array, expectedBytes: number, label: str
       offset = end;
     },
   });
-  const reader = source.pipeThrough(new DecompressionStream('gzip')).getReader();
-  const decoded = new Uint8Array(expectedBytes);
-  let loaded = 0;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (loaded + value.length > expectedBytes) {
-        await reader.cancel();
-        throw new Error(`${label}: decoded payload larger than its manifest size`);
-      }
-      decoded.set(value, loaded);
-      loaded += value.length;
-    }
+    return await readBoundedExact(source.pipeThrough(new DecompressionStream('gzip')), expectedBytes, label, 'decoded');
   } catch (error) {
     if (error instanceof Error && error.message.startsWith(`${label}:`)) throw error;
     throw new Error(`${label}: invalid gzip payload (${error instanceof Error ? error.message : String(error)})`);
   }
-  if (loaded !== expectedBytes) {
-    throw new Error(`${label}: decoded payload size mismatch (${loaded}/${expectedBytes} bytes)`);
-  }
-  return decoded;
 }
 
 export class AssetManager implements AssetSource {
@@ -210,12 +252,23 @@ export class AssetManager implements AssetSource {
   private async load(row: PlaygroundAsset): Promise<Uint8Array> {
     validateAssetRow(row);
     const cacheKey = this.cacheUrl(row.path);
-    const stored = await this.cached(async cache => {
-      const response = await cache.match(cacheKey);
-      return response ? new Uint8Array(await response.arrayBuffer()) : undefined;
-    });
-    if (stored) {
-      if (await this.verifyDecoded(row, stored)) {
+    const cachedResponse = await this.cached(cache => cache.match(cacheKey));
+    if (cachedResponse) {
+      let stored: Uint8Array | null = null;
+      const cl = cachedResponse.headers.get('content-length');
+      const declared = cl !== null && /^\d+$/.test(cl.trim()) ? Number(cl.trim()) : null;
+      if (declared !== null && declared !== row.bytes) {
+        await cachedResponse.body?.cancel().catch(() => {});
+      } else if (cachedResponse.body) {
+        try {
+          stored = await readBoundedExact(cachedResponse.body, row.bytes, row.path, 'cached');
+        } catch {
+          stored = null;
+        }
+      } else if (row.bytes === 0) {
+        stored = new Uint8Array(0);
+      }
+      if (stored && await this.verifyDecoded(row, stored)) {
         this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
         return stored;
       }
@@ -223,26 +276,22 @@ export class AssetManager implements AssetSource {
     }
     const fetchUrl = this.url(row.path);
     const response = await fetch(fetchUrl, { credentials: 'omit' });
-    if (!response.ok || !response.body) throw new Error(`${row.path}: request failed (${response.status})`);
-    const wire = new Uint8Array(row.wireBytes);
-    let loadedWire = 0;
-    const reader = response.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (loadedWire + value.length > row.wireBytes) {
-        await reader.cancel();
-        throw new Error(`${row.path}: wire payload larger than its manifest size`);
-      }
-      wire.set(value, loadedWire);
-      loadedWire += value.length;
-      this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: loadedWire, total: row.wireBytes, cached: false });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`${row.path}: request failed (${response.status})`);
     }
+    if (row.encoding === 'gzip') {
+      const cl = response.headers.get('content-length');
+      if (cl !== null && /^\d+$/.test(cl.trim()) && Number(cl.trim()) !== row.wireBytes) {
+        await response.body.cancel().catch(() => {});
+        throw new Error(`${row.path}: wire payload size mismatch (${cl.trim()}/${row.wireBytes} bytes)`);
+      }
+    }
+    const wire = await readBoundedExact(response.body, row.wireBytes, row.path, 'wire', loaded => {
+      this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded, total: row.wireBytes, cached: false });
+    });
     if (row.wireBytes === 0) {
       this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: 0, total: 0, cached: false });
-    }
-    if (loadedWire !== row.wireBytes) {
-      throw new Error(`${row.path}: wire payload size mismatch (${loadedWire}/${row.wireBytes} bytes)`);
     }
     if (await sha256Hex(wire) !== row.wireSha256) throw new Error(`${row.path}: wire digest mismatch`);
     let decoded: Uint8Array;

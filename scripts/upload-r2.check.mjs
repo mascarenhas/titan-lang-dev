@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { gzipSync } from "fflate";
+import zlib from "node:zlib";
 
 const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "upload-r2.mjs");
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
@@ -25,7 +25,7 @@ function stage(dir, { pretty = true, schema = 2, extraRow = null } = {}) {
   const wires = new Map();
   const assets = Object.keys(files).sort().map((p) => {
     const [raw, mime, tier, encoding] = files[p];
-    const wire = encoding === "gzip" ? Buffer.from(gzipSync(raw, { level: 9, mtime: 0 })) : raw;
+    const wire = encoding === "gzip" ? zlib.gzipSync(raw, { level: 9 }) : raw;
     wires.set(p, { wire, encoding });
     return { path: p, tier, bytes: raw.length, sha256: sha(raw), mime, encoding, wireBytes: wire.length, wireSha256: sha(wire) };
   });
@@ -71,9 +71,11 @@ const s3 = http.createServer((req, res) => {
     res.writeHead(405).end();
   });
 });
-// Static CDN over the fake bucket.
+// Static CDN over the fake bucket (with optional custom route override for streaming faults).
 let cdnExtraHeaders = () => ({ "cross-origin-resource-policy": "cross-origin" });
+let cdnCustomHandler = null;
 const cdn = http.createServer((req, res) => {
+  if (cdnCustomHandler && cdnCustomHandler(req, res)) return;
   const obj = bucket.get(decodeURIComponent(req.url.slice(1)));
   if (!obj) return res.writeHead(404).end();
   res.writeHead(200, { ...obj.headers, "access-control-allow-origin": "*", ...cdnExtraHeaders(req.url) }).end(obj.body);
@@ -100,6 +102,7 @@ async function check(name, fn) {
   bucket.clear();
   hooks.onHead = hooks.onPut = null;
   cdnExtraHeaders = () => ({ "cross-origin-resource-policy": "cross-origin" });
+  cdnCustomHandler = null;
   await fn();
   results.push(name);
   console.log(`ok - ${name}`);
@@ -257,7 +260,7 @@ await check("rejects schema 1, .gz logical paths, >= 25 MiB wireBytes, and gzip 
   assert.match(cap.out, /wireBytes must be in/);
 
   // Valid gzip with matching wireSha256 whose decoded bytes do not match sha256
-  const badDecoded = Buffer.from(gzipSync(Buffer.from("tampered"), { level: 9, mtime: 0 }));
+  const badDecoded = zlib.gzipSync(Buffer.from("tampered"), { level: 9 });
   stage(dir, {
     extraRow: { path: "z.wasm", tier: 2, bytes: 8, sha256: "0".repeat(64), mime: "application/wasm", encoding: "gzip", wireBytes: badDecoded.length, wireSha256: sha(badDecoded) },
   });
@@ -279,7 +282,7 @@ await check("rejects schema 1, .gz logical paths, >= 25 MiB wireBytes, and gzip 
   assert.match(truncRes.out, /invalid or oversized gzip payload/);
 
   // Oversized gzip bomb (64 KiB of zeros compressed, manifest claims 16 bytes)
-  const bomb = Buffer.from(gzipSync(Buffer.alloc(65536), { level: 9, mtime: 0 }));
+  const bomb = zlib.gzipSync(Buffer.alloc(65536), { level: 9 });
   stage(dir, {
     extraRow: { path: "z.wasm", tier: 2, bytes: 16, sha256: sha(Buffer.alloc(16)), mime: "application/wasm", encoding: "gzip", wireBytes: bomb.length, wireSha256: sha(bomb) },
   });
@@ -288,6 +291,40 @@ await check("rejects schema 1, .gz logical paths, >= 25 MiB wireBytes, and gzip 
   const bombRes = await cli("--dir", dir);
   assert.equal(bombRes.status, 1, bombRes.out);
   assert.match(bombRes.out, /invalid or oversized gzip payload/);
+});
+
+await check("verify-live cancels oversized chunked CDN stream early without buffering whole body", async () => {
+  stage(dir);
+  assert.equal((await cli("--dir", dir)).status, 0);
+  const pointer = path.join(dir, "playground-assets.json");
+  const totalChunks = 64;
+  let chunksWritten = 0;
+  let aborted = false;
+  cdnCustomHandler = (req, res) => {
+    if (!req.url.endsWith("/b.mjs")) return false;
+    res.writeHead(200, {
+      "content-type": "text/javascript",
+      "cache-control": "public, max-age=31536000, immutable",
+      "access-control-allow-origin": "*",
+      "cross-origin-resource-policy": "cross-origin",
+    });
+    const chunk = Buffer.alloc(16384, 0x61);
+    const timer = setInterval(() => {
+      if (res.destroyed || chunksWritten >= totalChunks) {
+        clearInterval(timer);
+        if (!res.destroyed) res.end();
+        return;
+      }
+      chunksWritten++;
+      res.write(chunk);
+    }, 5);
+    req.on("close", () => { aborted = true; clearInterval(timer); });
+    return true;
+  };
+  const r = await cli("--verify-live", "--manifest", pointer, "--titan-revision", REV, "--base", cdnBase);
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /b\.mjs: response exceeds expected \d+ bytes/);
+  assert.ok(aborted || chunksWritten < totalChunks, `expected early stream cancel (written=${chunksWritten}/${totalChunks})`);
 });
 s3.close();
 cdn.close();

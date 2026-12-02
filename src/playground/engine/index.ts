@@ -5,7 +5,7 @@ import type {
   Engine, EngineRequestError, Image, Op, Operations, PlaygroundManifest, Progress, Project, Reply, Request, RunEvent,
   RunOptions,
 } from '../types.ts';
-import { AssetManager, verifyManifest } from './assets.ts';
+import { AssetManager, MAX_WIRE_BYTES, readBoundedMax, verifyManifest } from './assets.ts';
 import { buildBundle } from './bundle.ts';
 import { startPreview, type ThreeSources } from './preview.ts';
 import type { RunnerEvent, RunnerStart } from './runner-worker.ts';
@@ -36,10 +36,15 @@ export function assetBase(configured: string | undefined = import.meta.env.PUBLI
 
 let manifestPromise: Promise<PlaygroundManifest> | null = null;
 
-function loadManifest(): Promise<PlaygroundManifest> {
+/** Single memoized, bounded, integrity-verified loader for the site's manifest pointer. */
+export function loadManifest(): Promise<PlaygroundManifest> {
   manifestPromise ??= fetch(new URL(MANIFEST_URL, location.href), { cache: 'no-cache' }).then(async response => {
-    if (!response.ok) throw new Error(`the playground asset manifest is unavailable (${response.status})`);
-    const manifest: unknown = await response.json();
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`the playground asset manifest is unavailable (${response.status})`);
+    }
+    const bytes = await readBoundedMax(response, MAX_WIRE_BYTES, 'playground-assets.json');
+    const manifest: unknown = JSON.parse(text.decode(bytes));
     if (!await verifyManifest(manifest)) throw new Error('the playground asset manifest is invalid');
     return manifest as PlaygroundManifest;
   });
@@ -77,8 +82,11 @@ export async function exportBundle(project: Project, image: Image): Promise<Blob
     notices: () => assets.bytes('licenses/image-NOTICES.txt'),
     fixture: async name => {
       const response = await fetch(new URL(`/play/data/${encodeURIComponent(name)}`, location.origin));
-      if (!response.ok) throw new Error(`/play/data/${name}: request failed (${response.status})`);
-      return new Uint8Array(await response.arrayBuffer());
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`/play/data/${name}: request failed (${response.status})`);
+      }
+      return readBoundedMax(response, MAX_WIRE_BYTES, `/play/data/${name}`);
     },
   });
 }
@@ -92,6 +100,89 @@ function requestError(reply: Extract<Reply, { ok: false }>): EngineRequestError 
 
 function spawnRunner(): Worker {
   return new Worker(new URL('./runner-worker.ts', import.meta.url), { type: 'module', name: 'titan-runner' });
+}
+
+export interface ConsoleRunnerOptions {
+  image: Image;
+  env: Record<string, string>;
+  stdin?: Uint8Array;
+  onEvent(event: RunEvent): void;
+}
+
+/**
+ * Transactionally binds `worker` and every parent-owned `blob:` URL before
+ * `postMessage`: any mid-setup failure or terminal error terminates `worker`
+ * and revokes all acquired URLs synchronously, even if `done` never arrives
+ * or an observer throws.
+ */
+export function startConsoleRunner(worker: Worker, options: ConsoleRunnerOptions): { stop(): void } {
+  const blobUrls: string[] = [];
+  let finished = false;
+  const teardown = (notify: boolean) => {
+    if (finished) return;
+    finished = true;
+    worker.onmessage = null;
+    worker.onerror = null;
+    worker.onmessageerror = null;
+    try {
+      worker.terminate();
+    } finally {
+      for (const url of blobUrls) URL.revokeObjectURL(url);
+      blobUrls.length = 0;
+    }
+    if (notify) options.onEvent({ type: 'stopped' });
+  };
+  const handle = { stop() { teardown(true); } };
+  const fail = (message: string) => {
+    if (finished) return;
+    try {
+      options.onEvent({ type: 'error', message });
+    } finally {
+      teardown(true);
+    }
+  };
+  try {
+    const makeBlobUrl = (bytes: BlobPart, type: string): string => {
+      const url = URL.createObjectURL(new Blob([bytes], { type }));
+      blobUrls.push(url);
+      return url;
+    };
+    const { image } = options;
+    const wasmUrl = makeBlobUrl(image.wasm as Uint8Array<ArrayBuffer>, 'application/wasm');
+    const traceUrl = makeBlobUrl(image.trace as Uint8Array<ArrayBuffer>, 'application/octet-stream');
+    const mjsUrl = makeBlobUrl(image.mjs, 'text/javascript');
+    const companionUrls: Record<string, string> = {};
+    for (const [name, bytes] of Object.entries(image.companions ?? {})) {
+      const type = name.endsWith('.wasm') ? 'application/wasm' :
+        name.endsWith('.mjs') || name.endsWith('.js') ? 'text/javascript' : 'application/octet-stream';
+      companionUrls[name] = makeBlobUrl(bytes as Uint8Array<ArrayBuffer>, type);
+    }
+    const processModuleUrl = image.capabilities?.process ? makeBlobUrl(virtualProcessSource, 'text/javascript') : undefined;
+    worker.onmessage = (event: MessageEvent<RunnerEvent>) => {
+      if (finished) return;
+      const message = event.data;
+      if (message.type === 'done') teardown(true);
+      else if (message.type === 'error') fail(message.message);
+      else options.onEvent(message);
+    };
+    worker.onerror = event => fail(event.message || 'the runner Worker failed');
+    worker.onmessageerror = () => fail('the runner Worker sent an unreadable message');
+    const start: RunnerStart = {
+      type: 'run',
+      mjsUrl,
+      wasmUrl,
+      traceUrl,
+      companionUrls,
+      ...(processModuleUrl ? { processModuleUrl } : {}),
+      env: options.env,
+      ...(options.stdin ? { stdin: options.stdin } : {}),
+    };
+    worker.postMessage(start);
+  } catch (error) {
+    teardown(false);
+    throw error;
+  }
+  return handle;
 }
 
 /**
@@ -144,59 +235,16 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
 
   function runConsole(options: RunOptions, env: Record<string, string>, stdin: Uint8Array | undefined): { stop(): void } {
     const worker = spare ?? spawnRunner();
-    spare = disposed ? null : spawnRunner();
-    const blobUrls: string[] = [];
-    const makeBlobUrl = (bytes: BlobPart, type: string): string => {
-      const url = URL.createObjectURL(new Blob([bytes], { type }));
-      blobUrls.push(url);
-      return url;
-    };
-    const image = options.build.image;
-    const wasmUrl = makeBlobUrl(image.wasm as Uint8Array<ArrayBuffer>, 'application/wasm');
-    const traceUrl = makeBlobUrl(image.trace as Uint8Array<ArrayBuffer>, 'application/octet-stream');
-    const mjsUrl = makeBlobUrl(image.mjs, 'text/javascript');
-    const companionUrls: Record<string, string> = {};
-    for (const [name, bytes] of Object.entries(image.companions ?? {})) {
-      const type = name.endsWith('.wasm') ? 'application/wasm' :
-        name.endsWith('.mjs') || name.endsWith('.js') ? 'text/javascript' : 'application/octet-stream';
-      companionUrls[name] = makeBlobUrl(bytes as Uint8Array<ArrayBuffer>, type);
-    }
-    const processModuleUrl = image.capabilities?.process ? makeBlobUrl(virtualProcessSource, 'text/javascript') : undefined;
-    let finished = false;
-    // Stop, a finished run and a failed Worker all end here: one terminate
-    // followed synchronously by revoking every parent-owned blob URL.
-    const handle = {
-      stop() {
-        if (finished) return;
-        finished = true;
-        worker.terminate();
-        for (const url of blobUrls) URL.revokeObjectURL(url);
-        blobUrls.length = 0;
-        options.onEvent({ type: 'stopped' });
-      },
-    };
-    worker.onmessage = (event: MessageEvent<RunnerEvent>) => {
-      if (finished) return;
-      const message = event.data;
-      if (message.type === 'done') handle.stop();
-      else options.onEvent(message);
-    };
-    worker.onerror = event => {
-      if (finished) return;
-      options.onEvent({ type: 'error', message: event.message || 'the runner Worker failed' });
-      handle.stop();
-    };
-    const start: RunnerStart = {
-      type: 'run',
-      mjsUrl,
-      wasmUrl,
-      traceUrl,
-      companionUrls,
-      ...(processModuleUrl ? { processModuleUrl } : {}),
+    spare = null;
+    const handle = startConsoleRunner(worker, {
+      image: options.build.image,
       env,
       ...(stdin ? { stdin } : {}),
-    };
-    worker.postMessage(start);
+      onEvent: options.onEvent,
+    });
+    if (!disposed) {
+      try { spare = spawnRunner(); } catch { spare = null; }
+    }
     return handle;
   }
 
@@ -224,8 +272,11 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
       });
     }, error => {
       if (stopped) return;
-      options.onEvent({ type: 'error', message: `the preview could not load Three.js: ${error instanceof Error ? error.message : String(error)}` });
-      handle.stop();
+      try {
+        options.onEvent({ type: 'error', message: `the preview could not load Three.js: ${error instanceof Error ? error.message : String(error)}` });
+      } finally {
+        handle.stop();
+      }
     });
     return handle;
   }

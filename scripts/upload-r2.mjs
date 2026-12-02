@@ -350,9 +350,12 @@ async function verifyLive({ manifestPath, titanRevision, base, download }) {
   const versionUrl = new URL(`${manifest.hash}/`, normalizeBase(base)).href;
   console.log(`[upload-r2] verifying ${versionUrl} (${manifest.assets.length} assets)`);
 
-  const fetchChecked = async (url, mime) => {
+  const fetchChecked = async (url, mime, expectedBytes) => {
     const response = await fetch(url, { headers: { origin: VERIFY_ORIGIN }, cache: "no-store" });
-    if (!response.ok) return { response };
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return { response };
+    }
     const problems = [];
     const header = (name) => response.headers.get(name);
     if (header("content-type") !== mime) problems.push(`Content-Type ${header("content-type")}, expected ${mime}`);
@@ -361,14 +364,43 @@ async function verifyLive({ manifestPath, titanRevision, base, download }) {
     if (header("cross-origin-resource-policy") !== "cross-origin") {
       problems.push(`Cross-Origin-Resource-Policy ${header("cross-origin-resource-policy")}`);
     }
-    if (mime === GZIP_MIME && header("content-encoding")) {
-      problems.push(`Content-Encoding ${header("content-encoding")} must be absent for ${GZIP_MIME}`);
+    const contentEncoding = header("content-encoding");
+    if (mime === GZIP_MIME && contentEncoding) {
+      problems.push(`Content-Encoding ${contentEncoding} must be absent for ${GZIP_MIME}`);
     }
-    if (problems.length) fail(`${url}: ${problems.join("; ")}`);
-    return { response, bytes: Buffer.from(await response.arrayBuffer()) };
+    const cl = header("content-length");
+    if (cl !== null && /^\d+$/.test(cl.trim())) {
+      const declared = Number(cl.trim());
+      if (declared >= MAX_WIRE_BYTES || (!contentEncoding && declared !== expectedBytes)) {
+        problems.push(`Content-Length ${declared}, expected ${expectedBytes}`);
+      }
+    }
+    if (problems.length) {
+      await response.body?.cancel().catch(() => {});
+      fail(`${url}: ${problems.join("; ")}`);
+    }
+    if (!response.body) {
+      if (expectedBytes !== 0) fail(`${url}: empty response body, expected ${expectedBytes} bytes`);
+      return { response, bytes: Buffer.alloc(0) };
+    }
+    const reader = response.body.getReader();
+    const bytes = Buffer.allocUnsafe(expectedBytes);
+    let loaded = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (loaded + value.byteLength > expectedBytes) {
+        await reader.cancel();
+        fail(`${url}: response exceeds expected ${expectedBytes} bytes`);
+      }
+      bytes.set(value, loaded);
+      loaded += value.byteLength;
+    }
+    if (loaded !== expectedBytes) fail(`${url}: ${loaded} bytes, expected ${expectedBytes}`);
+    return { response, bytes };
   };
 
-  const live = await fetchChecked(`${versionUrl}${MANIFEST_NAME}`, MANIFEST_MIME);
+  const live = await fetchChecked(`${versionUrl}${MANIFEST_NAME}`, MANIFEST_MIME, manifestBytes.length);
   if (live.response.status === 404) {
     throw new NotPublished(`version ${manifest.hash} is not published: ${versionUrl}${MANIFEST_NAME} returned HTTP ${live.response.status}`);
   }
@@ -379,7 +411,7 @@ async function verifyLive({ manifestPath, titanRevision, base, download }) {
   await eachLimited(manifest.assets, async (row) => {
     const physical = physicalPath(row);
     const url = `${versionUrl}${physical}`;
-    const { response, bytes } = await fetchChecked(url, physicalMime(row));
+    const { response, bytes } = await fetchChecked(url, physicalMime(row), row.wireBytes);
     if (!bytes) fail(`${url}: HTTP ${response.status}`);
     checkPayload(row, bytes, url);
     if (target) {
