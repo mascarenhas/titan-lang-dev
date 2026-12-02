@@ -23,9 +23,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import zlib from 'node:zlib';
+import { gzipSync } from 'fflate';
 import { readTar, writeTar } from '../src/playground/engine/tar.ts';
 import { Toolchain } from '../src/playground/engine/toolchain.ts';
-
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 // The pinned YoWASP release, the exact generated resource table its bundle
@@ -129,13 +129,16 @@ const WASI_LIBRARIES = ['crt1-reactor.o', 'libc.a', 'libsetjmp.a', 'libwasi-emul
   'libc-printscan-long-double.a'];
 const WASI_CXX_DIRECTORIES = new Set(['c++', 'eh', 'noeh']);
 
+const FFLATE_VERSION = '0.8.3';
+const MAX_WIRE_BYTES = 25 * 1024 * 1024;
+const MAX_DECODED_BYTES = 128 * 1024 * 1024;
 const TITAN_TIER1 = ['titanc.mjs', 'titanc.wasm', 'stdlib_catalog.bin', 'analysis-target', 'absent-modules',
   'stdlib-sources.json'];
-const TITAN_TIER2 = ['titan.a', 'liblua.a', 'libtitan.a', 'libtitan-lpeglabel.a', 'headers.tar', 'link-plan.json',
-  'titan-browser.mjs', 'titan-wasm-factory.mjs'];
+const TITAN_TIER2 = ['liblua.a', 'libtitan.a', 'libtitan-lpeglabel.a', 'headers.tar', 'link-plan.json',
+  'titan-browser.mjs', 'titan-wasm-factory.mjs', 'titan-browser-vfs.mjs', 'titan-browser-sql.mjs',
+  'titan-storage-worker.mjs', 'titan-sqlite3-service.wasm', 'titan-browser-process.mjs', 'titan-browser-thread.mjs'];
 const SDK_ARCHIVES = ['titan.a', 'libtitan-lpeglabel.a', 'libtitan.a', 'liblua.a'];
 const PLAYGROUND_MAX_MEMORY = 268435456;
-
 // Upstream notice texts, verbatim: wasi-libc (WebAssembly/wasi-libc
 // 2e6fb9d8ee0c, the revision in wasi-sdk 34's VERSION), LLVM release/22.x
 // LICENSE.TXT, YoWASP/clang and YoWASP/runtime-js LICENSE.txt, and the
@@ -166,6 +169,7 @@ function fail(message) {
 }
 
 export function mimeOf(name) {
+  if (name.endsWith('.gz')) return 'application/gzip';
   if (name.endsWith('.wasm')) return 'application/wasm';
   if (name.endsWith('.mjs') || name.endsWith('.js')) return 'text/javascript';
   if (name.endsWith('.json')) return 'application/json';
@@ -173,6 +177,96 @@ export function mimeOf(name) {
   return 'application/octet-stream';
 }
 
+function encodingOf(name) {
+  if (name.endsWith('.wasm') || name.endsWith('.a') || name.endsWith('.tar') || name === 'stdlib_catalog.bin') {
+    return 'gzip';
+  }
+  return 'identity';
+}
+
+const GRAPH_MAGIC = Buffer.from('TITAN-GRAPH\0\x01', 'latin1');
+const ANALYSIS_LIMIT = 64 * 1024;
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/** Decodes and validates a Titan `graphcodec` browser `analysis-target` descriptor. */
+export function decodeAnalysisTarget(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (buf.length < GRAPH_MAGIC.length + 32 + 5) throw new Error('truncated analysis-target descriptor');
+  if (buf.length > GRAPH_MAGIC.length + 32 + ANALYSIS_LIMIT) {
+    throw new Error(`analysis-target exceeds ${ANALYSIS_LIMIT} byte graph limit`);
+  }
+  if (!buf.subarray(0, GRAPH_MAGIC.length).equals(GRAPH_MAGIC)) throw new Error('incompatible analysis-target graph magic');
+  const digest = buf.subarray(GRAPH_MAGIC.length, GRAPH_MAGIC.length + 32);
+  const body = buf.subarray(GRAPH_MAGIC.length + 32);
+  if (!createHash('sha256').update(body).digest().equals(digest)) throw new Error('analysis-target graph checksum mismatch');
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  let pos = 0;
+  const take = n => {
+    if (n < 0 || pos + n > body.length) throw new Error('truncated analysis-target graph payload');
+    const start = pos;
+    pos += n;
+    return start;
+  };
+  const u32 = () => view.getUint32(take(4), false);
+  const nodeCount = u32();
+  if (nodeCount > 128 || nodeCount > Math.floor((body.length - pos) / 6)) {
+    throw new Error(`invalid analysis-target node count ${nodeCount}`);
+  }
+  const nodes = Array.from({ length: nodeCount }, () => Object.create(null));
+  const value = () => {
+    const tag = body[take(1)];
+    if (tag === 0x6e) return null; // 'n'
+    if (tag === 0x74) return true; // 't'
+    if (tag === 0x66) return false; // 'f'
+    if (tag === 0x73) { // 's'
+      const len = u32();
+      const start = take(len);
+      return body.subarray(start, start + len).toString('utf8');
+    }
+    if (tag === 0x69) return view.getBigInt64(take(8), false); // 'i'
+    if (tag === 0x64) return view.getFloat64(take(8), false); // 'd'
+    if (tag === 0x72) { // 'r'
+      const id = u32();
+      if (id < 1 || id > nodeCount) throw new Error(`invalid analysis-target graph ref ${id}`);
+      return nodes[id - 1];
+    }
+    throw new Error(`invalid analysis-target graph tag 0x${tag.toString(16)}`);
+  };
+  const root = value();
+  let entryCount = 0;
+  for (let i = 0; i < nodeCount; i++) {
+    const count = u32();
+    entryCount += count;
+    if (entryCount > 1024 || count > Math.floor((body.length - pos) / 2)) {
+      throw new Error('invalid analysis-target graph entry count');
+    }
+    if (value() !== null || value() !== null) throw new Error('unexpected metatable or annotations in analysis-target');
+    let prevKey = null;
+    for (let j = 0; j < count; j++) {
+      const key = value();
+      const item = value();
+      if (typeof key !== 'string' || item === null) throw new Error('invalid analysis-target table entry');
+      if (prevKey !== null && Buffer.compare(Buffer.from(prevKey, 'utf8'), Buffer.from(key, 'utf8')) >= 0) {
+        throw new Error(`unsorted or duplicate analysis-target key ${key}`);
+      }
+      nodes[i][key] = item;
+      prevKey = key;
+    }
+  }
+  if (pos !== body.length) throw new Error('trailing bytes in analysis-target descriptor');
+  if (!root || typeof root !== 'object' || Object.getPrototypeOf(root) !== null) {
+    throw new Error('analysis-target root must be a table');
+  }
+  if (root.target !== 'browser' || root.build_profile !== 'validation') {
+    throw new Error(`unexpected analysis-target (${String(root.target)}/${String(root.build_profile)})`);
+  }
+  if (typeof root.provider_sha256 !== 'string' || !HEX64.test(root.provider_sha256) ||
+      typeof root.absent_sha256 !== 'string' || !HEX64.test(root.absent_sha256) ||
+      !root.lua || typeof root.lua !== 'object' || typeof root.lua.headers_sha256 !== 'string' || !HEX64.test(root.lua.headers_sha256)) {
+    throw new Error('analysis-target missing semantic digests');
+  }
+  return root;
+}
 function read(file) {
   try {
     return new Uint8Array(fs.readFileSync(file));
@@ -384,7 +478,7 @@ async function loadAdaptedLlvm(staging, assets) {
 }
 
 function manifestHash(titanRevision, rows) {
-  return sha256(text.encode(JSON.stringify({ schema: 1, titanRevision, profile: 'validation', assets: rows })));
+  return sha256(text.encode(JSON.stringify({ schema: 2, titanRevision, profile: 'validation', assets: rows })));
 }
 
 async function pack(options) {
@@ -392,14 +486,17 @@ async function pack(options) {
     if (!options[key]) fail(`missing --${key}`);
   }
   if (!/^[0-9a-f]{7,40}$/.test(options['titan-revision'])) fail('--titan-revision must be a git commit id');
+  const fflateVersion = readJson(path.join(ROOT, 'node_modules', 'fflate', 'package.json')).version;
+  if (fflateVersion !== FFLATE_VERSION) fail(`fflate ${FFLATE_VERSION} required, found ${fflateVersion}`);
   const bundle = path.resolve(options['titan-bundle']);
   const out = path.resolve(options.out);
   const assets = new Map();
   const add = (name, tier, bytes) => {
+    if (name.endsWith('.gz')) fail(`${name}: logical asset path must not end in .gz`);
+    if (bytes.length > MAX_DECODED_BYTES) fail(`${name}: decoded size ${bytes.length} exceeds ${MAX_DECODED_BYTES} bytes`);
     if (assets.has(name)) fail(`duplicate asset ${name}`);
     assets.set(name, { tier, bytes });
   };
-
   const yowasp = path.join(ROOT, 'node_modules', '@yowasp', 'clang');
   const yowaspVersion = readJson(path.join(yowasp, 'package.json')).version;
   if (yowaspVersion !== YOWASP_VERSION) fail(`@yowasp/clang ${YOWASP_VERSION} required, found ${yowaspVersion}`);
@@ -431,6 +528,36 @@ async function pack(options) {
 
   for (const name of TITAN_TIER1) add(name, 1, read(path.join(bundle, name)));
   for (const name of TITAN_TIER2) add(name, 2, read(path.join(bundle, name)));
+  const linkPlan = readJson(path.join(bundle, 'link-plan.json'));
+  const providerPlan = linkPlan.provider_archive;
+  if (!providerPlan || providerPlan.path !== 'titan.a.gz' || providerPlan.encoding !== 'gzip') {
+    fail('link-plan.json must describe gzip provider_archive titan.a.gz');
+  }
+  const providerGz = read(path.join(bundle, 'titan.a.gz'));
+  let providerRaw;
+  try {
+    providerRaw = new Uint8Array(zlib.gunzipSync(providerGz, { maxOutputLength: MAX_DECODED_BYTES }));
+  } catch (error) {
+    fail(`cannot gunzip titan.a.gz: ${error.message}`);
+  }
+  const providerSha = sha256(providerRaw);
+  if (providerRaw.length !== providerPlan.bytes || providerSha !== providerPlan.sha256) {
+    fail(`titan.a.gz decoded payload (${providerRaw.length} B, ${providerSha}) does not match link-plan.json`);
+  }
+  let analysis;
+  try {
+    analysis = decodeAnalysisTarget(assets.get('analysis-target').bytes);
+  } catch (error) {
+    fail(`invalid analysis-target descriptor: ${error.message}`);
+  }
+  if (analysis.provider_sha256 !== providerSha) {
+    fail(`analysis-target provider_sha256 (${analysis.provider_sha256}) does not match titan.a (${providerSha})`);
+  }
+  const absentSha = sha256(assets.get('absent-modules').bytes);
+  if (analysis.absent_sha256 !== absentSha) {
+    fail(`analysis-target absent_sha256 (${analysis.absent_sha256}) does not match absent-modules (${absentSha})`);
+  }
+  add('titan.a', 2, providerRaw);
   const titanNotices = [['LICENSE', 'licenses/titan-LICENSE.txt'], ['THIRD_PARTY_NOTICES.md', 'licenses/titan-THIRD_PARTY_NOTICES.md']];
   const licenseDir = path.join(bundle, 'LICENSES');
   for (const name of fs.readdirSync(licenseDir).sort()) titanNotices.push([`LICENSES/${name}`, `licenses/titan/${name}.txt`]);
@@ -462,25 +589,43 @@ async function pack(options) {
   const staging = fs.mkdtempSync(path.join(out, '.staging-'));
   try {
     const llvm = await loadAdaptedLlvm(staging, assets);
-    const recipe = await expandRecipe(llvm, readJson(path.join(bundle, 'link-plan.json')));
+    const recipe = await expandRecipe(llvm, linkPlan);
     add('llvm-recipe.json', 2, text.encode(JSON.stringify(recipe, null, 2) + '\n'));
     await probeToolchain(staging, assets);
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
 
+  const wires = new Map();
   const rows = [...assets.keys()].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map(name => {
     const { tier, bytes } = assets.get(name);
-    return { path: name, tier, bytes: bytes.length, sha256: sha256(bytes), mime: mimeOf(name) };
+    const encoding = encodingOf(name);
+    const wire = encoding === 'gzip' ? gzipSync(bytes, { level: 9, mtime: 0 }) : bytes;
+    if (wire.length >= MAX_WIRE_BYTES) {
+      fail(`${name}: wire size ${wire.length} bytes reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
+    }
+    wires.set(name, wire);
+    return {
+      path: name,
+      tier,
+      bytes: bytes.length,
+      sha256: sha256(bytes),
+      mime: mimeOf(name),
+      encoding,
+      wireBytes: wire.length,
+      wireSha256: sha256(wire),
+    };
   });
   const hash = manifestHash(options['titan-revision'], rows);
-  const manifest = text.encode(JSON.stringify({ schema: 1, hash, titanRevision: options['titan-revision'],
+  const manifest = text.encode(JSON.stringify({ schema: 2, hash, titanRevision: options['titan-revision'],
     profile: 'validation', assets: rows }, null, 2) + '\n');
+  if (manifest.length >= MAX_WIRE_BYTES) fail(`playground-assets.json reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
   const version = path.join(out, hash);
   for (const row of rows) {
-    const file = path.join(version, row.path);
+    const physical = row.encoding === 'gzip' ? `${row.path}.gz` : row.path;
+    const file = path.join(version, physical);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, assets.get(row.path).bytes);
+    fs.writeFileSync(file, wires.get(row.path));
   }
   fs.writeFileSync(path.join(version, 'playground-assets.json'), manifest);
   fs.writeFileSync(path.join(out, 'playground-assets.json'), manifest);
@@ -489,9 +634,9 @@ async function pack(options) {
     fs.writeFileSync(path.resolve(options['site-manifest']), manifest);
   }
 
-  console.log(`playground assets ${hash} (${rows.length} files) in ${version}`);
+  console.log(`playground assets ${hash} (${rows.length} files, schema 2) in ${version}`);
   for (const row of rows) {
-    let line = `  tier ${row.tier}  ${String(row.bytes).padStart(10)}  ${row.path}`;
+    let line = `  tier ${row.tier}  wire ${String(row.wireBytes).padStart(10)}  raw ${String(row.bytes).padStart(10)}  ${row.encoding.padEnd(8)}  ${row.path}`;
     if (options.measure) {
       const br = zlib.brotliCompressSync(assets.get(row.path).bytes, {
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: row.bytes },
@@ -500,8 +645,8 @@ async function pack(options) {
     }
     console.log(line);
   }
-  const total = tier => rows.filter(row => row.tier === tier).reduce((sum, row) => sum + row.bytes, 0);
-  console.log(`  tier 1 raw ${total(1)} bytes, tier 2 raw ${total(2)} bytes`);
+  const total = (tier, field) => rows.filter(row => row.tier === tier).reduce((sum, row) => sum + row[field], 0);
+  console.log(`  tier 1 wire ${total(1, 'wireBytes')} / raw ${total(1, 'bytes')} bytes, tier 2 wire ${total(2, 'wireBytes')} / raw ${total(2, 'bytes')} bytes`);
 }
 
 /** Serves `directory` under `/playground/` like the CDN; resolves to the server. */
@@ -509,7 +654,7 @@ export function serveAssets(directory, port, host = '127.0.0.1') {
   const root = path.resolve(directory);
   const server = http.createServer((request, response) => {
     const url = new URL(request.url, 'http://localhost');
-    const headers = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
+    const headers = { 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'no-store' };
     const relative = decodeURIComponent(url.pathname).replace(/^\/playground\//, '');
     const file = path.join(root, relative);
     if (request.method === 'OPTIONS') {

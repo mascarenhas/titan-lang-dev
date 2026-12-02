@@ -68,12 +68,20 @@ export interface Emit {
   diagnostics: Diagnostic[];
 }
 
-/** A deployable image: `app.mjs`, `app.wasm`, `app.wasm.trace`, `app.wasm.map`. */
+export interface ImageCapabilities {
+  storage: 'vfs' | 'sql' | null;
+  process: boolean;
+  threads: boolean;
+}
+
+/** A deployable image: `app.mjs`, `app.wasm`, `app.wasm.trace`, `app.wasm.map`, companions, and capabilities. */
 export interface Image {
   mjs: string;
   wasm: Uint8Array;
   trace: Uint8Array;
   map: string;
+  companions: Record<string, Uint8Array>;
+  capabilities: ImageCapabilities;
 }
 
 export interface Section {
@@ -98,16 +106,21 @@ export interface Cursor {
 export type Level = 'log' | 'info' | 'warn' | 'error';
 export type Stage = 'check' | 'compile' | 'link';
 
+export type AssetEncoding = 'identity' | 'gzip';
+
 export interface PlaygroundAsset {
   path: string;
   tier: 1 | 2;
   bytes: number;
   sha256: string;
   mime: string;
+  encoding: AssetEncoding;
+  wireBytes: number;
+  wireSha256: string;
 }
 
 export interface PlaygroundManifest {
-  schema: 1;
+  schema: 2;
   hash: string;
   titanRevision: string;
   profile: 'validation';

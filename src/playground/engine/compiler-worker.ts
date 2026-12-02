@@ -6,7 +6,7 @@
 // payloads: the Builder keeps the last image for reuse.
 
 import type { Files, Op, Operations, Progress, Reply, Request, Snapshot } from '../types.ts';
-import { AssetManager, manifestHash } from './assets.ts';
+import { AssetManager, verifyManifest } from './assets.ts';
 import { Builder, DiagnosticsError, openCompiler, Toolchain, titanSources, type Compiler } from './toolchain.ts';
 
 // The dedicated Worker scope; the site type-checks against the DOM library only.
@@ -58,7 +58,7 @@ function loadToolchain(): Promise<Toolchain> {
 }
 
 async function init({ manifest, base }: Operations['init'][0]): Promise<null> {
-  if (manifest.schema !== 1 || manifest.profile !== 'validation' || await manifestHash(manifest) !== manifest.hash) {
+  if (!await verifyManifest(manifest)) {
     throw new Error('the playground asset manifest is invalid');
   }
   if (assets && assets.manifestHash !== manifest.hash) throw new Error('the compiler Worker serves another version');

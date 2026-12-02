@@ -5,7 +5,7 @@ import {
   decodeShare,
   encodeShare,
   exportBundle,
-  MANIFEST_URL,
+  loadManifest,
   SHARE_WARN_BYTES,
   TIER1_PATHS,
   TIER2_PATHS,
@@ -575,12 +575,9 @@ export function startPlayground(app: HTMLElement): void {
   /** Sizes every eager asset from the manifest, so tiers have a stable denominator. */
   async function loadManifestSizes() {
     try {
-      const manifest: unknown = await (await fetch(MANIFEST_URL)).json();
-      if (typeof manifest !== "object" || manifest === null || !("assets" in manifest) || !Array.isArray(manifest.assets)) return;
+      const manifest = await loadManifest();
       const bytes = new Map<string, number>();
-      for (const asset of manifest.assets) {
-        if (typeof asset?.path === "string" && typeof asset.bytes === "number") bytes.set(asset.path, asset.bytes);
-      }
+      for (const asset of manifest.assets) bytes.set(asset.path, asset.wireBytes);
       for (const [tier, paths] of [[1, TIER1_PATHS], [2, TIER2_PATHS]] as const) {
         for (const path of paths) {
           if (!assets.has(path)) assets.set(path, { tier, path, loaded: 0, total: bytes.get(path) ?? 0, cached: false, started: null });
