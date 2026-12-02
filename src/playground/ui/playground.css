@@ -222,6 +222,11 @@ body:has(.pg-app) > .site-header {
   flex: none;
 }
 
+.pg-reset-btn[hidden],
+.pg-more button[hidden] {
+  display: none;
+}
+
 .pg-example-btn {
   display: inline-flex;
   align-items: baseline;
@@ -1821,11 +1826,26 @@ body:has(.pg-app) > .site-header {
 }
 
 .pg-gallery-pick b {
-  display: block;
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
   font-family: var(--font-display);
   font-size: 0.95rem;
   font-weight: 500;
   color: var(--ink-display);
+}
+
+.pg-gallery-badge {
+  font-family: var(--font-mono);
+  font-style: normal;
+  font-size: 0.625rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent-gold);
+}
+
+.pg-gallery-badge[hidden] {
+  display: none;
 }
 
 .pg-gallery-pick span {
@@ -2012,6 +2032,19 @@ body:has(.pg-app) > .site-header {
   }
 
   .pg-stage small {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .pg-reset-btn {
+    padding: 0 0.45rem;
+  }
+
+  .pg-reset-btn span {
     position: absolute;
     width: 1px;
     height: 1px;

@@ -28,9 +28,9 @@ import { readTar, writeTar } from '../src/playground/engine/tar.ts';
 import { Toolchain } from '../src/playground/engine/toolchain.ts';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
-// The pinned YoWASP release, the exact generated resource table its bundle
-// carries, and its virtual filesystem's path walk; the packer replaces only
-// those two passages and refuses any other input.
+// The pinned YoWASP release and the exact passages its bundle carries
+// (resource table, virtual-FS path walk, output stream growth, and output tree
+// export); the packer replaces only those passages and refuses any other input.
 const YOWASP_VERSION = '22.0.0-git20695-13';
 const YOWASP_BUNDLE_SHA256 = 'd0af4569bff0c5b50fa51916ebec3d8ec1f7e8721adadbcbb43207434e4305eb';
 const YOWASP_RESOURCE_TABLE = `var modules = async (fetch3) => ({
@@ -113,6 +113,57 @@ const PLAYGROUND_TRAVERSE = `    let entry = this;
           throw "no-entry";
       }
       path = path.substring(separatorAt + 1);
+`;
+// `@yowasp/runtime`'s `WriteStream.write` reallocates and copies the entire
+// file on every write (O(N^2)), copying ~194 GB during a multi-TU build and
+// hitting Chrome's PartitionAlloc/GC ~2.5x harder than Node. Grow capacity
+// geometrically (O(N)) with buffer-ownership tracking and hole zero-fill, then
+// trim over-allocated output buffers once when exporting the tree.
+const YOWASP_WRITE_STREAM = `  write(contents) {
+    const offset = Number(this.offset);
+    const newData = new Uint8Array(Math.max(this.file.data.length, offset + contents.length));
+    newData.set(this.file.data);
+    newData.subarray(offset).set(contents);
+    this.file.data = newData;
+    this.offset += BigInt(contents.length);
+  }
+`;
+const PLAYGROUND_WRITE_STREAM = `  write(contents) {
+    // Titan playground: grow file backing storage geometrically (O(N)) rather
+    // than reallocating and copying the whole file on every write (O(N^2)).
+    const offset = Number(this.offset);
+    const cur = this.file.data;
+    if (contents.length === 0 && offset <= cur.length)
+      return;
+    const needed = Math.max(cur.length, offset + contents.length);
+    let buf = cur.buffer;
+    if (this.file._owned !== buf || cur.byteOffset !== 0 || needed > buf.byteLength) {
+      let cap = Math.max(4096, this.file._owned === buf ? buf.byteLength : cur.length);
+      while (cap < needed)
+        cap *= 2;
+      const grown = new Uint8Array(cap);
+      grown.set(cur);
+      buf = grown.buffer;
+      this.file._owned = buf;
+    }
+    const view = new Uint8Array(buf, 0, needed);
+    if (offset > cur.length)
+      view.fill(0, cur.length, offset);
+    view.set(contents, offset);
+    this.file.data = view;
+    this.offset += BigInt(contents.length);
+  }
+`;
+const YOWASP_DIR_INTO_TREE = `    if (entry instanceof File)
+      tree[filename] = decodeASCII && isASCII(entry.data) ? new TextDecoder().decode(entry.data) : entry.data;
+`;
+const PLAYGROUND_DIR_INTO_TREE = `    if (entry instanceof File) {
+      // Trim geometrically over-allocated output buffers so callers/caches keep exact bytes.
+      const data = entry._owned === entry.data.buffer && entry.data.byteLength !== entry.data.buffer.byteLength
+        ? entry.data.slice()
+        : entry.data;
+      tree[filename] = decodeASCII && isASCII(data) ? new TextDecoder().decode(data) : data;
+    }
 `;
 const LLVM_CORE_MODULES = ['llvm.core.wasm', 'llvm.core2.wasm', 'llvm.core3.wasm', 'llvm.core4.wasm'];
 const THREE_VERSION = '0.187.0';
@@ -297,8 +348,14 @@ function adaptYowaspBundle(bundle, totalSize) {
     if (parts.length !== 2) fail(`@yowasp/clang bundle no longer has its expected ${what}`);
     return parts;
   };
-  const [before, after] = split(source, YOWASP_TRAVERSE, 'directory traversal');
-  const [head, tail] = split(before + PLAYGROUND_TRAVERSE + after, YOWASP_RESOURCE_TABLE, 'resource table');
+  const replace = (haystack, needle, replacement, what) => {
+    const [before, after] = split(haystack, needle, what);
+    return before + replacement + after;
+  };
+  let patched = replace(source, YOWASP_TRAVERSE, PLAYGROUND_TRAVERSE, 'directory traversal');
+  patched = replace(patched, YOWASP_WRITE_STREAM, PLAYGROUND_WRITE_STREAM, 'WriteStream.write');
+  patched = replace(patched, YOWASP_DIR_INTO_TREE, PLAYGROUND_DIR_INTO_TREE, 'directoryIntoTree');
+  const [head, tail] = split(patched, YOWASP_RESOURCE_TABLE, 'resource table');
   const [body, end] = split(tail, YOWASP_EXPORTS, 'export list');
   // The asset manager owns fetching, verification, caching and progress; the
   // bundle only receives the compiled core modules and the resource archive.
@@ -465,7 +522,11 @@ async function probeToolchain(staging, assets) {
   });
   for (const [key, files] of PROBES) {
     try {
-      if ((await toolchain.compile(files, key)).length === 0) fail(`probe ${key} produced an empty object`);
+      const object = await toolchain.compile(files, key);
+      if (object.length === 0) fail(`probe ${key} produced an empty object`);
+      if (object.byteOffset !== 0 || object.byteLength !== object.buffer.byteLength) {
+        fail(`probe ${key} returned an untrimmed object buffer (${object.byteLength}/${object.buffer.byteLength})`);
+      }
     } catch (error) {
       fail(`probe ${key}: ${error.message}`);
     }

@@ -32,7 +32,7 @@ local const ROOT_CSS: string =
   "box-sizing:border-box;width:100%;user-select:none;"
 
 local const CANVAS_CSS: string =
-  "display:block;width:100%;max-width:640px;aspect-ratio:16/10;margin:0 auto;" ..
+  "display:block;width:100%;width:90vw;height:90dvh;object-fit:contain;aspect-ratio:16/10;margin:0 auto;" ..
   "image-rendering:pixelated;image-rendering:crisp-edges;border-radius:6px;" ..
   "border:1px solid light-dark(rgba(43,42,36,0.22),rgba(226,216,152,0.22));" ..
   "background:#0b0e12;outline:none;cursor:pointer;"

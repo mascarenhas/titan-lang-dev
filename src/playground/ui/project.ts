@@ -1,5 +1,5 @@
-// The editable project: files, preview mode, revision, dirtiness and
-// browser-local persistence of the user's own edits.
+// The editable project: files, preview mode, revision, per-example local
+// persistence of user edits, dirty tracking, and Reset support.
 import { projectProblem } from "../engine";
 import type { ExampleDefinition, Files, PreviewMode, Project } from "../types";
 
@@ -7,7 +7,10 @@ export const ENTRY = "main.titan";
 export const BINDINGS = "bindings.js";
 export const BINDINGS_TEMPLATE = "export default function createBindings(host) {\n  return {};\n}\n";
 
-const STORAGE_KEY = "titan-playground-project";
+const DRAFTS_KEY = "titan-playground-drafts-v1";
+const LAST_KEY = "titan-playground-last-v1";
+const LEGACY_KEY = "titan-playground-project";
+const CUSTOM_SLOT = "custom";
 
 // One revision sequence for the page's lifetime: the compiler Worker outlives
 // project replacements, so every snapshot it sees must be newer than the last.
@@ -16,13 +19,24 @@ const nextRevision = () => ++lastRevision;
 
 export type Origin = { kind: "example"; slug: string } | { kind: "share" } | { kind: "saved" };
 
-interface Saved {
+interface StoredDraft {
+  files: Files;
+  previewMode: PreviewMode;
+  activeFile?: string;
+  updatedAt: number;
+}
+
+interface DraftBook {
+  v: 1;
+  drafts: Record<string, StoredDraft>;
+}
+
+interface LegacySaved {
   v: 1;
   files: Files;
   previewMode: PreviewMode;
-  origin: Origin;
-  changed: boolean;
-  dirty: string[];
+  origin?: Origin;
+  changed?: boolean;
 }
 
 function isFiles(value: unknown): value is Files {
@@ -38,44 +52,234 @@ function isPreviewMode(value: unknown): value is PreviewMode {
   return value === "console" || value === "canvas2d" || value === "dom" || value === "three";
 }
 
+function isStoredDraft(value: unknown): value is StoredDraft {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Partial<StoredDraft>;
+  return isFiles(candidate.files) && isPreviewMode(candidate.previewMode);
+}
+
+function filesDifferFromBase(files: Files, previewMode: PreviewMode, baseFiles: Files, basePreviewMode: PreviewMode): boolean {
+  if (previewMode !== basePreviewMode) return true;
+  const keys = Object.keys(files);
+  const baseKeys = Object.keys(baseFiles);
+  if (keys.length !== baseKeys.length) return true;
+  for (const key of keys) {
+    if (!Object.hasOwn(baseFiles, key) || files[key] !== baseFiles[key]) return true;
+  }
+  return false;
+}
+
+function readDraftBook(): DraftBook {
+  try {
+    const raw = localStorage.getItem(DRAFTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DraftBook>;
+      if (parsed?.v === 1 && parsed.drafts && typeof parsed.drafts === "object") {
+        const drafts: Record<string, StoredDraft> = {};
+        for (const [slot, entry] of Object.entries(parsed.drafts)) {
+          if (isStoredDraft(entry)) drafts[slot] = entry;
+        }
+        return { v: 1, drafts };
+      }
+    }
+    // One-time migration from the pre-v1 single-slot storage key.
+    const legacyRaw = localStorage.getItem(LEGACY_KEY);
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as Partial<LegacySaved>;
+      localStorage.removeItem(LEGACY_KEY);
+      if (legacy?.v === 1 && isFiles(legacy.files) && isPreviewMode(legacy.previewMode)) {
+        const slot = legacy.origin?.kind === "example" && legacy.origin.slug ? legacy.origin.slug : CUSTOM_SLOT;
+        const book: DraftBook = {
+          v: 1,
+          drafts: {
+            [slot]: { files: legacy.files, previewMode: legacy.previewMode, updatedAt: Date.now() },
+          },
+        };
+        writeDraftBook(book, slot);
+        localStorage.setItem(LAST_KEY, slot);
+        return book;
+      }
+    }
+  } catch {
+    // Storage may be disabled or unreadable; work in memory.
+  }
+  return { v: 1, drafts: {} };
+}
+
+function writeDraftBook(book: DraftBook, keepSlot?: string): void {
+  try {
+    localStorage.setItem(DRAFTS_KEY, JSON.stringify(book));
+  } catch {
+    // Storage quota hit: evict the oldest other draft once and retry.
+    const candidates = Object.entries(book.drafts)
+      .filter(([slot]) => slot !== keepSlot)
+      .sort((a, b) => (a[1].updatedAt ?? 0) - (b[1].updatedAt ?? 0));
+    while (candidates.length > 0) {
+      const [oldest] = candidates.shift() as [string, StoredDraft];
+      delete book.drafts[oldest];
+      try {
+        localStorage.setItem(DRAFTS_KEY, JSON.stringify(book));
+        return;
+      } catch {
+        // Keep evicting until it fits or nothing else remains.
+      }
+    }
+  }
+}
+
+function readLastSlot(): string | null {
+  try {
+    return localStorage.getItem(LAST_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeLastSlot(slot: string): void {
+  try {
+    localStorage.setItem(LAST_KEY, slot);
+  } catch {
+    // Ignore when storage is disabled.
+  }
+}
+
 export class ProjectStore {
   files: Files;
   previewMode: PreviewMode;
   origin: Origin;
   /** Snapshot identity, unique in this page; the compiler echoes it so late replies can be discarded. */
   revision = nextRevision();
-  /** Whether anything changed since the project came from its example or share link. */
+  /** Whether anything differs from the base example (or was edited from a shared link). */
   changed = false;
-  /** Files whose text changed since then. */
+  /** Files whose text differs from the base example (or changed in a custom project). */
   readonly dirty = new Set<string>();
+  /** Last opened project file tab for this workspace. */
+  activeFile = ENTRY;
 
-  private constructor(files: Files, previewMode: PreviewMode, origin: Origin) {
+  private readonly baseFiles: Files | null;
+  private readonly basePreviewMode: PreviewMode | null;
+
+  private constructor(
+    files: Files,
+    previewMode: PreviewMode,
+    origin: Origin,
+    base: { files: Files; previewMode: PreviewMode } | null = null,
+  ) {
     this.files = { ...files };
     this.previewMode = previewMode;
     this.origin = origin;
+    this.baseFiles = base ? { ...base.files } : null;
+    this.basePreviewMode = base ? base.previewMode : null;
+    this.recomputeDiff();
+  }
+
+  /** Opens an example, restoring any saved local edits for that slug. */
+  static forExample(example: ExampleDefinition): ProjectStore {
+    const book = readDraftBook();
+    const draft = book.drafts[example.slug];
+    if (draft) {
+      const store = new ProjectStore(
+        draft.files,
+        draft.previewMode,
+        { kind: "example", slug: example.slug },
+        { files: example.files, previewMode: example.previewMode },
+      );
+      if (draft.activeFile && Object.hasOwn(store.files, draft.activeFile)) {
+        store.activeFile = draft.activeFile;
+      }
+      // Clean up stale draft if it now equals the built-in example.
+      if (!store.changed) {
+        delete book.drafts[example.slug];
+        writeDraftBook(book);
+      }
+      return store;
+    }
+    return new ProjectStore(
+      example.files,
+      example.previewMode,
+      { kind: "example", slug: example.slug },
+      { files: example.files, previewMode: example.previewMode },
+    );
+  }
+
+  /** Discards saved edits for an example and returns its pristine files. */
+  static resetExample(example: ExampleDefinition): ProjectStore {
+    const book = readDraftBook();
+    if (Object.hasOwn(book.drafts, example.slug)) {
+      delete book.drafts[example.slug];
+      writeDraftBook(book);
+    }
+    writeLastSlot(example.slug);
+    return new ProjectStore(
+      example.files,
+      example.previewMode,
+      { kind: "example", slug: example.slug },
+      { files: example.files, previewMode: example.previewMode },
+    );
   }
 
   static fromExample(example: ExampleDefinition): ProjectStore {
-    return new ProjectStore(example.files, example.previewMode, { kind: "example", slug: example.slug });
+    return ProjectStore.forExample(example);
   }
 
   static fromShare(project: Project): ProjectStore {
     return new ProjectStore(project.files, project.previewMode, { kind: "share" });
   }
 
-  /** The project saved by an earlier edit in this browser, if any. */
-  static restore(): ProjectStore | null {
-    let saved: Partial<Saved>;
-    try {
-      saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null") ?? {};
-    } catch {
-      return null;
+  /** Restores the last active example (with its draft) or custom project. */
+  static restoreLast(examples: readonly ExampleDefinition[]): ProjectStore | null {
+    const book = readDraftBook();
+    const last = readLastSlot();
+    if (last && last !== CUSTOM_SLOT) {
+      const example = examples.find((candidate) => candidate.slug === last);
+      if (example) return ProjectStore.forExample(example);
     }
-    if (saved.v !== 1 || !isFiles(saved.files) || !isPreviewMode(saved.previewMode)) return null;
-    const store = new ProjectStore(saved.files, saved.previewMode, saved.origin ?? { kind: "saved" });
-    store.changed = saved.changed ?? true;
-    for (const path of saved.dirty ?? []) if (Object.hasOwn(store.files, path)) store.dirty.add(path);
-    return store;
+    if (last === CUSTOM_SLOT && book.drafts[CUSTOM_SLOT]) {
+      const draft = book.drafts[CUSTOM_SLOT];
+      const store = new ProjectStore(draft.files, draft.previewMode, { kind: "saved" });
+      store.changed = true;
+      if (draft.activeFile && Object.hasOwn(store.files, draft.activeFile)) {
+        store.activeFile = draft.activeFile;
+      }
+      return store;
+    }
+    return null;
+  }
+
+  /** Slugs of built-in examples that currently have saved edits in localStorage. */
+  static modifiedSlugs(examples: readonly ExampleDefinition[]): Set<string> {
+    const book = readDraftBook();
+    const out = new Set<string>();
+    for (const example of examples) {
+      const draft = book.drafts[example.slug];
+      if (draft && filesDifferFromBase(draft.files, draft.previewMode, example.files, example.previewMode)) {
+        out.add(example.slug);
+      }
+    }
+    return out;
+  }
+
+  /** Slot identifier in localStorage (`<slug>` for examples, `"custom"` for edited shares). */
+  slotKey(): string {
+    return this.origin.kind === "example" ? this.origin.slug : CUSTOM_SLOT;
+  }
+
+  /** Whether Reset can restore this project to a built-in example. */
+  canReset(): boolean {
+    return this.origin.kind === "example" && this.changed;
+  }
+
+  /** Records this workspace as the last active slot (skipped for unedited share links). */
+  rememberLast(): void {
+    if (this.origin.kind === "share" && !this.changed) return;
+    writeLastSlot(this.slotKey());
+  }
+
+  /** Remembers the active editor file for this workspace without bumping compiler revision. */
+  setActiveFile(path: string): void {
+    if (!Object.hasOwn(this.files, path) || this.activeFile === path) return;
+    this.activeFile = path;
+    if (this.changed) this.save();
   }
 
   /** Project files in display order: the entry first, then folders, then bindings. */
@@ -103,49 +307,73 @@ export class ProjectStore {
   edit(path: string, text: string): void {
     if (this.files[path] === text) return;
     this.files[path] = text;
-    this.dirty.add(path);
+    if (!this.baseFiles) this.dirty.add(path);
     this.touch();
   }
 
   add(path: string, text: string): void {
     this.files[path] = text;
-    this.dirty.add(path);
+    if (!this.baseFiles) this.dirty.add(path);
     this.touch();
   }
 
   remove(path: string): void {
     delete this.files[path];
-    this.dirty.delete(path);
+    if (this.activeFile === path) this.activeFile = ENTRY;
+    if (!this.baseFiles) this.dirty.delete(path);
     this.touch();
   }
 
   rename(from: string, to: string): void {
     this.files[to] = this.files[from];
     delete this.files[from];
-    this.dirty.delete(from);
-    this.dirty.add(to);
+    if (this.activeFile === from) this.activeFile = to;
+    if (!this.baseFiles) {
+      this.dirty.delete(from);
+      this.dirty.add(to);
+    }
     this.touch();
+  }
+
+  private recomputeDiff(): void {
+    if (!this.baseFiles || !this.basePreviewMode) return;
+    this.dirty.clear();
+    for (const [path, text] of Object.entries(this.files)) {
+      if (!Object.hasOwn(this.baseFiles, path) || this.baseFiles[path] !== text) {
+        this.dirty.add(path);
+      }
+    }
+    this.changed = filesDifferFromBase(this.files, this.previewMode, this.baseFiles, this.basePreviewMode);
   }
 
   private touch(): void {
     this.revision = nextRevision();
-    this.changed = true;
+    if (this.baseFiles && this.basePreviewMode) {
+      this.recomputeDiff();
+    } else {
+      if (this.origin.kind === "share") this.origin = { kind: "saved" };
+      this.changed = true;
+    }
     this.save();
   }
 
   save(): void {
-    const saved: Saved = {
-      v: 1,
-      files: this.files,
-      previewMode: this.previewMode,
-      origin: this.origin,
-      changed: this.changed,
-      dirty: [...this.dirty],
-    };
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
-    } catch {
-      // Storage may be full or disabled; the session keeps working without it.
+    const slot = this.slotKey();
+    writeLastSlot(slot);
+    const book = readDraftBook();
+    if (this.baseFiles && !this.changed) {
+      if (Object.hasOwn(book.drafts, slot)) {
+        delete book.drafts[slot];
+        writeDraftBook(book);
+      }
+      return;
     }
+    book.drafts[slot] = {
+      files: { ...this.files },
+      previewMode: this.previewMode,
+      activeFile: this.activeFile,
+      updatedAt: Date.now(),
+    };
+    writeDraftBook(book, slot);
   }
 }

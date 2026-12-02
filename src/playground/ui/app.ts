@@ -85,11 +85,10 @@ export function startPlayground(app: HTMLElement): void {
   const requestedSlug = new URLSearchParams(location.search).get("example");
   let project =
     (requestedSlug && bySlug.has(requestedSlug)
-      ? ProjectStore.fromExample(bySlug.get(requestedSlug) as ExampleDefinition)
+      ? ProjectStore.forExample(bySlug.get(requestedSlug) as ExampleDefinition)
       : null) ??
-    ProjectStore.restore() ??
-    ProjectStore.fromExample(examples[0]);
-
+    ProjectStore.restoreLast(examples) ??
+    ProjectStore.forExample(examples[0]);
   // -------------------------------------------------------------------------
   // State
 
@@ -156,6 +155,10 @@ export function startPlayground(app: HTMLElement): void {
   const previewClock = part(app, "preview-clock");
   const toast = part(app, "toast");
   const exampleTitle = part(app, "example-title");
+  const resetButtons = [
+    part<HTMLButtonElement>(app, "reset"),
+    app.querySelector<HTMLButtonElement>("[data-more=reset]"),
+  ].filter((button): button is HTMLButtonElement => button !== null);
 
   const traceHooks = {
     open: (frame: Frame) => void openFrame(frame),
@@ -242,9 +245,8 @@ export function startPlayground(app: HTMLElement): void {
   });
 
   const gallery = createGallery(part(app, "gallery"), part<HTMLButtonElement>(app, "example-btn"), examples, (example) => {
-    if (project.changed && !window.confirm(copy.gallery.replaceConfirm(example.title))) return;
     history.replaceState(null, "", `${location.pathname}?example=${encodeURIComponent(example.slug)}`);
-    loadProject(ProjectStore.fromExample(example));
+    loadProject(ProjectStore.forExample(example));
   });
 
   const panel = createToolchainPanel(part(app, "toolchain"), pipeline, {
@@ -260,6 +262,7 @@ export function startPlayground(app: HTMLElement): void {
       more.close();
       const action = item.dataset.more;
       if (action === "problems" || action === "inspect") setSegment(action);
+      else if (action === "reset") resetExample();
       else if (action === "download") void download();
       else if (action === "toolchain") panel.open();
     });
@@ -289,6 +292,7 @@ export function startPlayground(app: HTMLElement): void {
 
   function openFile(path: string) {
     if (Object.hasOwn(project.files, path)) {
+      project.setActiveFile(path);
       editor.open(path, project.files[path]);
     } else if (libraryFiles && Object.hasOwn(libraryFiles, path)) {
       if (!library.includes(path)) library.push(path);
@@ -319,6 +323,7 @@ export function startPlayground(app: HTMLElement): void {
 
   function afterEdit() {
     forgetLink();
+    renderReset();
     markStale();
     scheduleCheck();
   }
@@ -329,11 +334,28 @@ export function startPlayground(app: HTMLElement): void {
     renderPreviewEmpty();
   }
 
-  /** Edits are saved locally, so a reload should restore them rather than reopen the link. */
+  /** Keep `?example=<slug>` on edited examples, but clear `#v1=` share hashes once edited. */
   function forgetLink() {
-    if (location.search || location.hash) history.replaceState(null, "", location.pathname);
+    if (location.hash) {
+      const search = project.origin.kind === "example" ? `?example=${encodeURIComponent(project.origin.slug)}` : "";
+      history.replaceState(null, "", `${location.pathname}${search}`);
+    }
   }
 
+  function renderReset() {
+    const canReset = project.canReset();
+    for (const button of resetButtons) button.hidden = !canReset;
+    gallery.setModified(ProjectStore.modifiedSlugs(examples));
+  }
+
+  function resetExample() {
+    if (project.origin.kind !== "example" || !project.changed) return;
+    const example = bySlug.get(project.origin.slug);
+    if (!example) return;
+    if (!window.confirm(copy.toolbar.resetConfirm(example.title))) return;
+    loadProject(ProjectStore.resetExample(example));
+    showToast(copy.toolbar.resetDone(example.title));
+  }
   function loadProject(next: ProjectStore) {
     if (running) stop();
     previewLive = false;
@@ -361,8 +383,10 @@ export function startPlayground(app: HTMLElement): void {
     exampleTitle.textContent =
       example?.title ?? (project.origin.kind === "share" ? copy.gallery.sharedProject : copy.gallery.ownProject);
     gallery.select(example?.slug ?? null);
-    openFile(ENTRY);
+    if (!location.hash.startsWith("#v1=")) project.rememberLast();
+    openFile(Object.hasOwn(project.files, project.activeFile) ? project.activeFile : ENTRY);
     for (const stage of STAGES) if (lamps[stage].state === "active") setLamp(stage, "ready", "");
+    renderReset();
     renderRunButtons();
     renderProblems();
     renderPreviewEmpty();
@@ -738,8 +762,9 @@ export function startPlayground(app: HTMLElement): void {
     if (epoch !== runEpoch) return;
     building = false;
     lastBuilt = { revision, project: snapshot, build };
+    const cachedBuild = build.ms.check === 0 && build.ms.compile === 0 && build.ms.link === 0;
     const cold = !toolchainWarm;
-    toolchainWarm = true;
+    if (!cachedBuild) toolchainWarm = true;
     inspect.showBuild(build);
     renderInspectStale();
     setLamp("compile", "ready", `${Math.round(build.ms.compile)} ms`);
@@ -1075,6 +1100,7 @@ export function startPlayground(app: HTMLElement): void {
   for (const button of app.querySelectorAll<HTMLElement>("[data-pg=share], [data-pg=mobile-share]")) {
     button.addEventListener("click", () => void share());
   }
+  part(app, "reset").addEventListener("click", () => resetExample());
   part(app, "download").addEventListener("click", () => void download());
   part(app, "drawer-toggle").addEventListener("click", () => toggleDrawer());
   part(app, "mobile-files").addEventListener("click", () => toggleDrawer());

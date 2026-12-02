@@ -9,6 +9,7 @@ const CATEGORIES: ExampleDefinition["category"][] = ["Language", "Runtime", "Bro
 
 export interface GalleryController extends Popover {
   select(slug: string | null): void;
+  setModified(slugs: ReadonlySet<string>): void;
 }
 
 export function createGallery(
@@ -25,10 +26,11 @@ export function createGallery(
     const group = examples.filter((candidate) => candidate.category === category);
     const list = el("ul", {});
     for (const example of group) {
+      const badge = el("em", { class: "pg-gallery-badge", hidden: "" }, copy.gallery.edited);
       const pick = el(
         "button",
         { type: "button", class: "pg-gallery-pick" },
-        el("b", {}, example.title),
+        el("b", {}, example.title, badge),
         el("span", {}, example.summary),
       );
       pick.addEventListener("click", () => {
@@ -60,6 +62,14 @@ export function createGallery(
     ...disclosure,
     select(slug) {
       for (const [key, item] of items) item.toggleAttribute("aria-current", key === slug);
+    },
+    setModified(slugs) {
+      for (const [key, item] of items) {
+        const modified = slugs.has(key);
+        item.toggleAttribute("data-modified", modified);
+        const badge = item.querySelector<HTMLElement>(".pg-gallery-badge");
+        if (badge) badge.hidden = !modified;
+      }
     },
   };
 }
