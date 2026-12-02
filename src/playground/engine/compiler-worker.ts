@@ -8,6 +8,7 @@
 import type { Files, Op, Operations, Progress, Reply, Request, Snapshot } from '../types.ts';
 import { AssetManager, validateManifestStructure } from './assets.ts';
 import { clearBuildStore, openBuildStore } from './build-cache.ts';
+import { compileBatchInWorkers } from './cc-pool.ts';
 import { Builder, DiagnosticsError, openCompiler, Toolchain, titanSources, type Compiler } from './toolchain.ts';
 
 // The dedicated Worker scope; the site type-checks against the DOM library only.
@@ -55,7 +56,7 @@ function loadTier1(): Promise<Tier1> {
 /** Tier 2: YoWASP Clang/LLD, Binaryen, the SDK archives and headers. */
 function loadToolchain(): Promise<Toolchain> {
   if (!toolchain) {
-    toolchain = Toolchain.open(requireAssets());
+    toolchain = Toolchain.open(requireAssets(), { compileBatch: compileBatchInWorkers });
     toolchain.catch(() => { toolchain = null; });
   }
   return toolchain;

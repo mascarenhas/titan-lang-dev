@@ -125,7 +125,7 @@ export function imageIdentity(version: string, files: Files): Promise<string> {
   return recipeDigest([IMAGE_RECIPE, version, ...paths.flatMap(path => [path, sources[path]])]);
 }
 
-interface Recipe {
+export interface Recipe {
   cc1: string[];
   wasmLd: string[];
   wasmOpt: string[];
@@ -137,12 +137,32 @@ interface Recipe {
   };
 }
 
-interface Llvm {
+export interface Llvm {
   provideResources(resources: { modules(): Promise<Record<string, WebAssembly.Module>>; archive(): Promise<ArrayBuffer> }): void;
   runLLVM(args: string[], files: Tree | Record<string, unknown>, options: {
     stdout?: (bytes: Uint8Array | null) => void; stderr?: (bytes: Uint8Array | null) => void;
     decodeASCII?: boolean; fetchProgress?: () => void;
   }): Promise<Record<string, unknown>>;
+}
+
+/** Pre-loaded YoWASP assets structured-cloned into parallel compilation sub-workers. */
+export interface CompileWorkerBundle {
+  readonly recipe: Recipe;
+  readonly llvmModules: Record<string, WebAssembly.Module>;
+  readonly llvmMjs: Uint8Array;
+  readonly resourceArchive: Uint8Array;
+  readonly headersTar: Uint8Array;
+}
+
+/** Optional parallel batch compiler (browser sub-workers); returns objects keyed by unit path. */
+export type CompileBatch = (
+  bundle: CompileWorkerBundle,
+  files: Files,
+  keys: readonly string[],
+) => Promise<Map<string, Uint8Array>>;
+
+export interface ToolchainOptions {
+  compileBatch?: CompileBatch;
 }
 
 interface EmscriptenModule {
@@ -179,7 +199,7 @@ function join(directory: string, name: string): string | null {
 }
 
 /** Generated files as the nested tree runLLVM mounts. */
-function filesTree(files: Files): Tree {
+export function filesTree(files: Files): Tree {
   const root: Record<string, unknown> = Object.create(null);
   for (const [key, text] of Object.entries(files)) {
     const parts = key.split('/');
@@ -220,14 +240,44 @@ export function headerClosure(files: Files, unit: string): string[] {
   return [...seen].sort();
 }
 
-function collect(): { sink: (bytes: Uint8Array | null) => void; text(): string } {
+/** Mounts `tree` at slash-separated `root` for `runLLVM`. */
+export function mountTree(root: string, tree: Tree): Record<string, unknown> {
+  const parts = root.split('/').filter(Boolean);
+  let node: Record<string, unknown> = tree;
+  for (const part of parts.reverse()) node = { [part]: node };
+  return node;
+}
+
+/** Substitutes the per-unit placeholders in `recipe.cc1` for generated unit `key`. */
+export function compileUnitArgv(recipe: Recipe, key: string): string[] {
+  const p = recipe.placeholders;
+  const directory = dirname(key);
+  return recipe.cc1.map(arg =>
+    arg === p.unitSource ? `/work/${key}` :
+    arg === p.unitDirectory ? (directory ? `/work/${directory}` : '/work') :
+    arg === p.unitObject ? '/unit.o' :
+    arg === p.unitMainFile ? key.slice(directory ? directory.length + 1 : 0) : arg);
+}
+
+/** Runs a YoWASP LLVM tool (`clang` or `wasm-ld`), throwing `ToolchainError` with captured output on failure. */
+export async function runLlvmTool(
+  llvm: Llvm,
+  tool: string,
+  args: string[],
+  files: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
   const decoder = new TextDecoder();
   let out = '';
-  return {
-    sink: bytes => { if (bytes) out += decoder.decode(bytes, { stream: true }); },
-    text: () => out + decoder.decode(),
-  };
+  const sink = (bytes: Uint8Array | null) => { if (bytes) out += decoder.decode(bytes, { stream: true }); };
+  try {
+    return await llvm.runLLVM(args, files, { stdout: sink, stderr: sink, decodeASCII: false });
+  } catch (error) {
+    const output = (out + decoder.decode()).trim();
+    throw new ToolchainError(`${tool} failed${output ? `:\n${output}` : ` (${String(error)})`}`);
+  }
 }
+
+const MIN_PARALLEL_UNIT_BYTES = 32 * 1024;
 
 interface ToolchainParts {
   llvm: Llvm;
@@ -235,6 +285,8 @@ interface ToolchainParts {
   recipe: Recipe;
   headers: Tree;
   archives: Tree;
+  workerBundle: CompileWorkerBundle | null;
+  compileBatch: CompileBatch | null;
 }
 
 /** The Tier 2 tools, loaded once and kept warm across builds and Stop. */
@@ -255,12 +307,12 @@ export class Toolchain {
     this.factory = factory;
     this.loader = loader;
   }
-  static async open(assets: AssetSource): Promise<Toolchain> {
+  static async open(assets: AssetSource, options: ToolchainOptions = {}): Promise<Toolchain> {
     const text = async (path: string) => new TextDecoder().decode(await assets.bytes(path));
     // A packed asset written by scripts/build-playground-assets.mjs.
     const recipe = JSON.parse(await text('llvm-recipe.json')) as Recipe;
     if (recipe.archives.names.join() !== SDK_ARCHIVES.join()) throw new ToolchainError('llvm-recipe.json names other SDK archives');
-    const [llvmExports, wasmOptExports, wasmOptModule, headers, factory, loader, archives] = await Promise.all([
+    const [llvmExports, wasmOptExports, wasmOptModule, headersTar, factory, loader, archives, llvmModules, resourceArchive, llvmMjs] = await Promise.all([
       assets.importModule('llvm.mjs'),
       assets.importModule('wasm-opt.mjs'),
       assets.wasmModule('wasm-opt.wasm'),
@@ -268,6 +320,10 @@ export class Toolchain {
       text('titan-wasm-factory.mjs'),
       text('titan-browser.mjs'),
       Promise.all(recipe.archives.names.map(name => assets.bytes(name))),
+      Promise.all(LLVM_CORE_MODULES.map(async name => [name, await assets.wasmModule(name)] as const))
+        .then(entries => Object.fromEntries(entries) as Record<string, WebAssembly.Module>),
+      assets.bytes('llvm-resources-c99.tar'),
+      options.compileBatch ? assets.bytes('llvm.mjs') : Promise.resolve(null),
     ]);
     const { runLLVM, provideResources } = llvmExports;
     const createWasmOpt = wasmOptExports.default;
@@ -280,51 +336,54 @@ export class Toolchain {
     const archiveTree: Tree = Object.create(null);
     recipe.archives.names.forEach((name, index) => { archiveTree[name] = archives[index]; });
     llvm.provideResources({
-      modules: async () => Object.fromEntries(await Promise.all(LLVM_CORE_MODULES.map(async name =>
-        [name, await assets.wasmModule(name)] as const))),
+      modules: async () => llvmModules,
       // The tar reader may keep views into this buffer; hand it a private copy.
-      archive: async () => (await assets.bytes('llvm-resources-c99.tar')).slice().buffer,
+      archive: async () => resourceArchive.slice().buffer,
     });
     // An argument-less run only stages the toolchain resources.
     await llvm.runLLVM(null as unknown as string[], {}, { fetchProgress: () => {} });
-    return new Toolchain({ llvm, wasmOpt: { factory: createWasmOpt as WasmOptFactory, module: wasmOptModule }, recipe,
-      headers: tarTree(headers), archives: archiveTree }, assets, factory, loader);
-  }
-
-  private async run(tool: string, args: string[], files: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const log = collect();
-    try {
-      return await this.parts.llvm.runLLVM(args, files, { stdout: log.sink, stderr: log.sink, decodeASCII: false });
-    } catch (error) {
-      const output = log.text().trim();
-      throw new ToolchainError(`${tool} failed${output ? `:\n${output}` : ` (${String(error)})`}`);
-    }
-  }
-
-  private mount(root: string, tree: Tree): Record<string, unknown> {
-    const parts = root.split('/').filter(Boolean);
-    let node: Record<string, unknown> = tree;
-    for (const part of parts.reverse()) node = { [part]: node };
-    return node;
+    const workerBundle: CompileWorkerBundle | null = options.compileBatch && llvmMjs
+      ? { recipe, llvmModules, llvmMjs, resourceArchive, headersTar }
+      : null;
+    return new Toolchain({
+      llvm,
+      wasmOpt: { factory: createWasmOpt as WasmOptFactory, module: wasmOptModule },
+      recipe,
+      headers: tarTree(headersTar),
+      archives: archiveTree,
+      workerBundle,
+      compileBatch: options.compileBatch ?? null,
+    }, assets, factory, loader);
   }
 
   /** Compiles generated unit `key` of `files` to a relocatable object. */
   async compile(files: Files, key: string): Promise<Uint8Array> {
-    const { recipe, headers } = this.parts;
-    const p = recipe.placeholders;
-    const directory = dirname(key);
-    const argv = recipe.cc1.map(arg =>
-      arg === p.unitSource ? `/work/${key}` :
-      arg === p.unitDirectory ? (directory ? `/work/${directory}` : '/work') :
-      arg === p.unitObject ? '/unit.o' :
-      arg === p.unitMainFile ? key.slice(directory ? directory.length + 1 : 0) : arg);
-    const tree = { work: filesTree(files), ...this.mount(recipe.headers.mount, headers) };
-    const result = await this.run('clang', argv, tree);
+    const { llvm, recipe, headers } = this.parts;
+    const argv = compileUnitArgv(recipe, key);
+    const tree = { work: filesTree(files), ...mountTree(recipe.headers.mount, headers) };
+    const result = await runLlvmTool(llvm, 'clang', argv, tree);
     const object = result['unit.o'];
     if (!(object instanceof Uint8Array)) throw new ToolchainError(`clang produced no object for ${key}`);
     return object;
   }
 
+  /** Compiles `keys` of `files`, fanning out to `compileBatch` when 2+ substantial units are uncached. */
+  async compileMany(files: Files, keys: readonly string[]): Promise<Map<string, Uint8Array>> {
+    if (keys.length === 0) return new Map();
+    if (keys.length === 1) return new Map([[keys[0], await this.compile(files, keys[0])]]);
+    const sorted = [...keys].sort((a, b) => (files[b]?.length ?? 0) - (files[a]?.length ?? 0));
+    const bigCount = sorted.filter(key => (files[key]?.length ?? 0) >= MIN_PARALLEL_UNIT_BYTES).length;
+    if (this.parts.compileBatch && this.parts.workerBundle && bigCount >= 2) {
+      try {
+        return await this.parts.compileBatch(this.parts.workerBundle, files, sorted);
+      } catch (error) {
+        if (error instanceof ToolchainError) throw error;
+      }
+    }
+    const out = new Map<string, Uint8Array>();
+    for (const key of sorted) out.set(key, await this.compile(files, key));
+    return out;
+  }
   /** Links the entry and unit objects with the SDK archives. */
   async link(entry: Uint8Array, units: Uint8Array[]): Promise<Uint8Array> {
     const { recipe, archives } = this.parts;
@@ -335,8 +394,8 @@ export class Toolchain {
       arg === p.linkOutput ? ['/image.wasm'] :
       arg === p.linkEntry ? ['/entry.o'] :
       arg === p.linkUnits ? units.map((_, index) => `/objects/${index}.o`) : [arg]);
-    const tree = { 'entry.o': entry, objects, ...this.mount(recipe.archives.mount, archives) };
-    const result = await this.run('wasm-ld', argv, tree);
+    const tree = { 'entry.o': entry, objects, ...mountTree(recipe.archives.mount, archives) };
+    const result = await runLlvmTool(this.parts.llvm, 'wasm-ld', argv, tree);
     const image = result['image.wasm'];
     if (!(image instanceof Uint8Array)) throw new ToolchainError('wasm-ld produced no image');
     return image;
@@ -489,26 +548,6 @@ export class Builder {
     return { ...persisted.build, reused: persisted.units, ms: { check: 0, compile: 0, link: 0 } };
   }
 
-  private async object(toolchain: Toolchain, emit: Emit, key: string, reused: string[]): Promise<Uint8Array> {
-    const closure = headerClosure(emit.files, key);
-    const cacheKey = await recipeDigest([OBJECT_RECIPE, this.version, key, emit.files[key],
-      ...closure.flatMap(header => [header, emit.files[header]])]);
-    const cached = this.objects.get(cacheKey);
-    if (cached) {
-      reused.push(key);
-      return cached;
-    }
-    const persisted = await this.store?.getObject(cacheKey);
-    if (persisted) {
-      this.objects.set(cacheKey, persisted);
-      reused.push(key);
-      return persisted;
-    }
-    const object = await toolchain.compile(emit.files, key);
-    this.objects.set(cacheKey, object);
-    await this.store?.putObject(cacheKey, object);
-    return object;
-  }
   async build(files: Files, toolchain: Toolchain, onStage: StageListener = () => {}): Promise<Build> {
     const timed = async <T>(stage: Stage, work: () => Promise<T>): Promise<[T, number]> => {
       onStage(stage, 'start');
@@ -528,9 +567,36 @@ export class Builder {
     });
     const reused: string[] = [];
     const [[entry, units], compile] = await timed('compile', async () => {
-      const objects: Uint8Array[] = [];
-      for (const key of emit.units) objects.push(await this.object(toolchain, emit, key, reused));
-      return [await this.object(toolchain, emit, emit.entry, []), objects] as const;
+      const allKeys = [...emit.units, emit.entry];
+      const cacheKeys = await Promise.all(allKeys.map(key => {
+        const closure = headerClosure(emit.files, key);
+        return recipeDigest([OBJECT_RECIPE, this.version, key, emit.files[key],
+          ...closure.flatMap(header => [header, emit.files[header]])]);
+      }));
+      const resolved = new Map<string, Uint8Array>();
+      const missing: { key: string; cacheKey: string }[] = [];
+      await Promise.all(allKeys.map(async (key, index) => {
+        const cacheKey = cacheKeys[index];
+        let object = this.objects.get(cacheKey);
+        if (!object) {
+          object = await this.store?.getObject(cacheKey);
+          if (object) this.objects.set(cacheKey, object);
+        }
+        if (object) resolved.set(key, object);
+        else missing.push({ key, cacheKey });
+      }));
+      for (const key of emit.units) if (resolved.has(key)) reused.push(key);
+      if (missing.length > 0) {
+        const compiled = await toolchain.compileMany(emit.files, missing.map(item => item.key));
+        for (const { key, cacheKey } of missing) {
+          const object = compiled.get(key);
+          if (!object) throw new ToolchainError(`clang produced no object for ${key}`);
+          resolved.set(key, object);
+          this.objects.set(cacheKey, object);
+          await this.store?.putObject(cacheKey, object);
+        }
+      }
+      return [resolved.get(emit.entry) as Uint8Array, emit.units.map(key => resolved.get(key) as Uint8Array)] as const;
     });
     const [image, link] = await timed('link', async () => {
       const linked = await toolchain.link(entry, units);
