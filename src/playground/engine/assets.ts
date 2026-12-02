@@ -1,12 +1,10 @@
 // The engine's asset manager: every manifest file is fetched once from the
-// versioned base, checked against its wire size and SHA-256, boundedly
-// decompressed when `encoding === 'gzip'`, checked against its decoded size
-// and SHA-256 before anything trusts, persists, compiles or imports it, and
-// kept decoded in the `titan-playground-v2-<hash>` Cache Storage bucket for
-// later visits. When Cache Storage is unavailable, or fails later, assets last
-// for the session and a `storage` progress event says so; network, size, and
-// integrity failures still fail the request.
-
+// versioned base, checked against its exact wire byte size, boundedly
+// decompressed when `encoding === 'gzip'` (checking gzip framing and exact
+// decoded size), and kept decoded in the `titan-playground-v2-<version>` Cache
+// Storage bucket for later visits. When Cache Storage is unavailable, or fails
+// later, assets last for the session and a `storage` progress event says so;
+// network, size, and decompression failures still fail the request.
 import type { PlaygroundAsset, PlaygroundManifest, Progress } from '../types.ts';
 import type { AssetSource } from './toolchain.ts';
 
@@ -16,31 +14,18 @@ const LEGACY_CACHE_PREFIX = 'titan-playground-v1-';
 export const MAX_WIRE_BYTES = 25 * 1024 * 1024;
 /** Hard upper bound on any single decompressed asset (128 MiB). */
 export const MAX_DECODED_BYTES = 128 * 1024 * 1024;
-const HEX64 = /^[0-9a-f]{64}$/;
+const VERSION_ID = /^[A-Za-z0-9._-]+$/;
 const ASSET_PATH = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
 
-export async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>));
-  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
-}
-
-/** Physical relative path under `<hash>/`: `<path>.gz` for gzip rows, `<path>` for identity rows. */
+/** Physical relative path under `<version>/`: `<path>.gz` for gzip rows, `<path>` for identity rows. */
 export function physicalAssetPath(row: Pick<PlaygroundAsset, 'path' | 'encoding'>): string {
   return row.encoding === 'gzip' ? `${row.path}.gz` : row.path;
-}
-
-/** Recomputes the manifest version hash exactly as the packer defines it. */
-export async function manifestHash(manifest: PlaygroundManifest): Promise<string> {
-  const assets = manifest.assets.map(({ path, tier, bytes, sha256, mime, encoding, wireBytes, wireSha256 }) =>
-    ({ path, tier, bytes, sha256, mime, encoding, wireBytes, wireSha256 }));
-  const canonical = JSON.stringify({ schema: 2, titanRevision: manifest.titanRevision, profile: 'validation', assets });
-  return sha256Hex(new TextEncoder().encode(canonical));
 }
 
 /** Validates one manifest row's structural invariants and size caps without allocating. */
 export function validateAssetRow(row: PlaygroundAsset): void {
   if (!row || typeof row !== 'object') throw new Error('playground asset row must be an object');
-  const { path, tier, bytes, sha256, mime, encoding, wireBytes, wireSha256 } = row;
+  const { path, tier, bytes, mime, encoding, wireBytes } = row;
   if (typeof path !== 'string' || !ASSET_PATH.test(path) || path.split('/').some(seg => seg === '.' || seg === '..')) {
     throw new Error(`invalid playground asset path ${JSON.stringify(path)}`);
   }
@@ -53,22 +38,23 @@ export function validateAssetRow(row: PlaygroundAsset): void {
   if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > MAX_DECODED_BYTES) {
     throw new Error(`${path}: bytes ${String(bytes)} out of bounds (<= ${MAX_DECODED_BYTES})`);
   }
-  if (typeof sha256 !== 'string' || !HEX64.test(sha256)) throw new Error(`${path}: invalid sha256`);
-  if (typeof wireSha256 !== 'string' || !HEX64.test(wireSha256)) throw new Error(`${path}: invalid wireSha256`);
   if (typeof mime !== 'string' || !mime) throw new Error(`${path}: missing mime`);
-  if (encoding === 'identity' && (wireBytes !== bytes || wireSha256 !== sha256)) {
-    throw new Error(`${path}: identity row wire metadata must equal decoded metadata`);
+  if (encoding === 'identity' && wireBytes !== bytes) {
+    throw new Error(`${path}: identity row wireBytes must equal bytes`);
   }
 }
 
-/** Validates manifest structure (schema 2, caps, collision-free paths) synchronously. */
+/** Validates manifest structure (schema 2, version folder ID, caps, collision-free paths) synchronously. */
 export function validateManifestStructure(manifest: unknown): asserts manifest is PlaygroundManifest {
   if (!manifest || typeof manifest !== 'object') throw new Error('the playground asset manifest is invalid');
   const candidate = manifest as Record<string, unknown>;
   if (candidate.schema !== 2) throw new Error(`unsupported playground manifest schema ${String(candidate.schema)}`);
   if (candidate.profile !== 'validation') throw new Error('unsupported playground manifest profile');
   if (typeof candidate.titanRevision !== 'string' || !candidate.titanRevision) throw new Error('missing titanRevision');
-  if (typeof candidate.hash !== 'string' || !HEX64.test(candidate.hash)) throw new Error('invalid playground manifest hash');
+  if (typeof candidate.version !== 'string' || candidate.version.length === 0 || candidate.version.length > 128 ||
+      candidate.version === '.' || candidate.version === '..' || !VERSION_ID.test(candidate.version)) {
+    throw new Error('invalid playground manifest version');
+  }
   if (!Array.isArray(candidate.assets) || candidate.assets.length === 0) throw new Error('playground manifest has no assets');
   const physicalKeys = new Set<string>(['playground-assets.json']);
   let previous: string | null = null;
@@ -81,16 +67,6 @@ export function validateManifestStructure(manifest: unknown): asserts manifest i
     const physical = physicalAssetPath(row);
     if (physicalKeys.has(physical)) throw new Error(`playground manifest physical key collision at ${physical}`);
     physicalKeys.add(physical);
-  }
-}
-
-/** Full manifest verification: schema 2 structure, caps, and canonical version hash. */
-export async function verifyManifest(manifest: unknown): Promise<boolean> {
-  try {
-    validateManifestStructure(manifest);
-    return await manifestHash(manifest) === manifest.hash;
-  } catch {
-    return false;
   }
 }
 
@@ -152,7 +128,7 @@ export async function readBoundedMax(response: Response, maxExclusiveBytes: numb
   return out;
 }
 
-/** Decompresses a verified gzip wire payload while enforcing `expectedBytes` before copying. */
+/** Decompresses a gzip wire payload while enforcing `expectedBytes` before copying. */
 async function gunzipBounded(wire: Uint8Array, expectedBytes: number, label: string): Promise<Uint8Array> {
   let offset = 0;
   const source = new ReadableStream<Uint8Array<ArrayBuffer>>({
@@ -175,7 +151,7 @@ async function gunzipBounded(wire: Uint8Array, expectedBytes: number, label: str
 }
 
 export class AssetManager implements AssetSource {
-  readonly manifestHash: string;
+  readonly version: string;
   private persistent: boolean | null = null;
   private readonly rows = new Map<string, PlaygroundAsset>();
   private readonly payloads = new Map<string, Promise<Uint8Array>>();
@@ -186,7 +162,7 @@ export class AssetManager implements AssetSource {
 
   constructor(manifest: PlaygroundManifest, base: string, onProgress: (event: Progress) => void) {
     validateManifestStructure(manifest);
-    this.manifestHash = manifest.hash;
+    this.version = manifest.version;
     this.base = base;
     this.onProgress = onProgress;
     for (const row of manifest.assets) this.rows.set(row.path, row);
@@ -201,7 +177,7 @@ export class AssetManager implements AssetSource {
 
   private async openCache(): Promise<Cache | null> {
     try {
-      const name = CACHE_PREFIX + this.manifestHash;
+      const name = CACHE_PREFIX + this.version;
       // Older versions' buckets (including v1) are ours to drop; the current one is kept.
       for (const key of await caches.keys()) {
         if ((key.startsWith(CACHE_PREFIX) && key !== name) || key.startsWith(LEGACY_CACHE_PREFIX)) {
@@ -229,24 +205,20 @@ export class AssetManager implements AssetSource {
     }
   }
 
-  /** Physical wire URL for a manifest asset (`<hash>/<path>.gz` for gzip rows). */
+  /** Physical wire URL for a manifest asset (`<version>/<path>.gz` for gzip rows). */
   url(path: string): string {
-    return new URL(`${this.manifestHash}/${physicalAssetPath(this.row(path))}`, this.base).href;
+    return new URL(`${this.version}/${physicalAssetPath(this.row(path))}`, this.base).href;
   }
 
   /** Logical Cache Storage key for decoded bytes. */
   private cacheUrl(path: string): string {
-    return new URL(`${this.manifestHash}/${path}`, this.base).href;
+    return new URL(`${this.version}/${path}`, this.base).href;
   }
 
   private row(path: string): PlaygroundAsset {
     const row = this.rows.get(path);
     if (!row) throw new Error(`playground asset ${path} is not in the manifest`);
     return row;
-  }
-
-  private async verifyDecoded(row: PlaygroundAsset, bytes: Uint8Array): Promise<boolean> {
-    return bytes.length === row.bytes && await sha256Hex(bytes) === row.sha256;
   }
 
   private async load(row: PlaygroundAsset): Promise<Uint8Array> {
@@ -268,7 +240,7 @@ export class AssetManager implements AssetSource {
       } else if (row.bytes === 0) {
         stored = new Uint8Array(0);
       }
-      if (stored && await this.verifyDecoded(row, stored)) {
+      if (stored && stored.length === row.bytes) {
         this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
         return stored;
       }
@@ -293,14 +265,9 @@ export class AssetManager implements AssetSource {
     if (row.wireBytes === 0) {
       this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: 0, total: 0, cached: false });
     }
-    if (await sha256Hex(wire) !== row.wireSha256) throw new Error(`${row.path}: wire digest mismatch`);
-    let decoded: Uint8Array;
-    if (row.encoding === 'gzip') {
-      decoded = await gunzipBounded(wire, row.bytes, row.path);
-      if (!await this.verifyDecoded(row, decoded)) throw new Error(`${row.path}: digest mismatch`);
-    } else {
-      decoded = wire;
-    }
+    const decoded = row.encoding === 'gzip'
+      ? await gunzipBounded(wire, row.bytes, row.path)
+      : wire;
     await this.cached(cache => cache.put(cacheKey, new Response(decoded as Uint8Array<ArrayBuffer>, { headers: { 'Content-Type': row.mime } })));
     return decoded;
   }

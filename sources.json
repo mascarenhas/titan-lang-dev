@@ -1,4 +1,7 @@
 {
+  "playground": {
+    "version": "0.6.3-1"
+  },
   "titan": {
     "repo": "mascarenhas/titan",
     "ref": "v0.6.3",

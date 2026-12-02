@@ -25,6 +25,50 @@ const GENERATED_DIR = path.join(ROOT, ".generated");
 const CACHE_DIR = path.join(GENERATED_DIR, "cache");
 const SOURCES_DIR = path.join(GENERATED_DIR, "sources");
 const STAMP_PATH = path.join(SOURCES_DIR, ".stamp.json");
+const PLAYGROUND_MANIFEST_PATH = path.join(ROOT, "public/play/playground-assets.json");
+const PLAYGROUND_CDN_BASE = "https://cdn.titan-lang.dev/playground/";
+
+async function syncPlaygroundManifest(sources) {
+  const baseVersion = sources?.playground?.version;
+  if (typeof baseVersion !== "string" || !baseVersion) return;
+  // Never clobber CI's downloaded manifest artifact or an explicit local staged server manifest.
+  if ((process.env.CI === "true" || process.env.PUBLIC_PLAYGROUND_CDN_BASE) && fs.existsSync(PLAYGROUND_MANIFEST_PATH)) {
+    return;
+  }
+  if (fs.existsSync(PLAYGROUND_MANIFEST_PATH)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(PLAYGROUND_MANIFEST_PATH, "utf8"));
+      const matchesVersion = existing?.version === baseVersion || existing?.version?.startsWith(`${baseVersion}-`);
+      if (existing?.schema === 2 && matchesVersion && existing.titanRevision === sources.titan.sha) {
+        return;
+      }
+    } catch {
+      // Re-fetch below if unreadable.
+    }
+  }
+  const url = `${PLAYGROUND_CDN_BASE}${baseVersion}/playground-assets.json`;
+  try {
+    const res = await fetch(url, {
+      redirect: "follow",
+      headers: { "User-Agent": "titan-lang-dev-fetch-sources/1.0" },
+    });
+    if (!res.ok) {
+      console.warn(`[fetch-sources] Playground manifest ${baseVersion} is not published at ${url} (HTTP ${res.status}); keeping local state.`);
+      return;
+    }
+    const body = Buffer.from(await res.arrayBuffer());
+    const parsed = JSON.parse(body.toString("utf8"));
+    if (parsed?.schema !== 2 || parsed.version !== baseVersion || parsed.titanRevision !== sources.titan.sha) {
+      console.warn(`[fetch-sources] Ignoring unexpected playground manifest from ${url}.`);
+      return;
+    }
+    fs.mkdirSync(path.dirname(PLAYGROUND_MANIFEST_PATH), { recursive: true });
+    fs.writeFileSync(PLAYGROUND_MANIFEST_PATH, body);
+    console.log(`[fetch-sources] Synced public/play/playground-assets.json (${baseVersion})`);
+  } catch (error) {
+    console.warn(`[fetch-sources] Could not fetch ${url} (${error.message}); keeping local state.`);
+  }
+}
 
 function expandHome(p) {
   if (!p) return "";
@@ -236,6 +280,7 @@ async function main() {
         fs.existsSync(path.join(ROOT, "public/fonts/LICENSES.txt"));
       if (prev.sourcesHash === sourcesHash && prev.mode === "github" && sentinelsOk) {
         normalizeStagedMarkdownTables(SOURCES_DIR);
+        await syncPlaygroundManifest(sources);
         console.log(`[fetch-sources] Up to date (${sources.titan.ref}, vscode@${sources.vscodeTitan.sha.slice(0, 7)})`);
         return;
       }
@@ -275,6 +320,7 @@ async function main() {
   }
 
   syncPublicLogo();
+  await syncPlaygroundManifest(sources);
   const normalizedCount = normalizeStagedMarkdownTables(SOURCES_DIR);
   if (normalizedCount > 0) {
     console.log(`[fetch-sources] Escaped unescaped table backtick pipes in ${normalizedCount} staged Markdown file(s)`);

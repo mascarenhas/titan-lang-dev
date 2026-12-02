@@ -112,16 +112,14 @@ export interface PlaygroundAsset {
   path: string;
   tier: 1 | 2;
   bytes: number;
-  sha256: string;
   mime: string;
   encoding: AssetEncoding;
   wireBytes: number;
-  wireSha256: string;
 }
 
 export interface PlaygroundManifest {
   schema: 2;
-  hash: string;
+  version: string;
   titanRevision: string;
   profile: 'validation';
   assets: PlaygroundAsset[];

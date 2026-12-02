@@ -5,7 +5,7 @@ import type {
   Engine, EngineRequestError, Image, Op, Operations, PlaygroundManifest, Progress, Project, Reply, Request, RunEvent,
   RunOptions,
 } from '../types.ts';
-import { AssetManager, MAX_WIRE_BYTES, readBoundedMax, verifyManifest } from './assets.ts';
+import { AssetManager, MAX_WIRE_BYTES, readBoundedMax, validateManifestStructure } from './assets.ts';
 import { buildBundle } from './bundle.ts';
 import { startPreview, type ThreeSources } from './preview.ts';
 import type { RunnerEvent, RunnerStart } from './runner-worker.ts';
@@ -36,7 +36,7 @@ export function assetBase(configured: string | undefined = import.meta.env.PUBLI
 
 let manifestPromise: Promise<PlaygroundManifest> | null = null;
 
-/** Single memoized, bounded, integrity-verified loader for the site's manifest pointer. */
+/** Single memoized, bounded loader for the site's manifest pointer. */
 export function loadManifest(): Promise<PlaygroundManifest> {
   manifestPromise ??= fetch(new URL(MANIFEST_URL, location.href), { cache: 'no-cache' }).then(async response => {
     if (!response.ok) {
@@ -45,8 +45,8 @@ export function loadManifest(): Promise<PlaygroundManifest> {
     }
     const bytes = await readBoundedMax(response, MAX_WIRE_BYTES, 'playground-assets.json');
     const manifest: unknown = JSON.parse(text.decode(bytes));
-    if (!await verifyManifest(manifest)) throw new Error('the playground asset manifest is invalid');
-    return manifest as PlaygroundManifest;
+    validateManifestStructure(manifest);
+    return manifest;
   });
   manifestPromise.catch(() => { manifestPromise = null; });
   return manifestPromise;

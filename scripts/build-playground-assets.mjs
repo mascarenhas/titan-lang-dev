@@ -1,22 +1,22 @@
 #!/usr/bin/env node
-// Packs the playground's content-hashed asset set (CONTRACTS.md §2):
+// Packs one versioned playground asset set:
 //
 //   node scripts/build-playground-assets.mjs --titan-bundle <PLAYGROUND_OUT>
 //     --titan-revision <sha> --wasm-opt <dir> --wasi-sdk <WASI_SDK_PATH>
-//     --out <staged-dir> [--site-manifest public/play/playground-assets.json]
-//     [--measure]
+//     --out <staged-dir> [--version <id>] [--preview]
+//     [--site-manifest public/play/playground-assets.json] [--measure]
 //
-// writes `<out>/<hash>/<path>` for every manifest row, the immutable
-// `<out>/<hash>/playground-assets.json`, and the byte-identical stable pointer
-// `<out>/playground-assets.json` (and `--site-manifest`, when given). Identical
-// inputs give identical bytes and therefore the identical version hash.
-//
+// writes `<out>/<version>/<path>` for every manifest row, the immutable
+// `<out>/<version>/playground-assets.json`, and the byte-identical pointer
+// `<out>/playground-assets.json` (and `--site-manifest`, when given). When
+// `--version` is omitted, reads `playground.version` from `sources.json`
+// (appending `-preview-<hex>` when `--preview` is set).
 //   node scripts/build-playground-assets.mjs serve --dir <staged-dir> [--port 4174]
 //
 // serves a staged set at `http://127.0.0.1:<port>/playground/` with the CORS
 // and media types of the CDN, for `PUBLIC_PLAYGROUND_CDN_BASE` in local work.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -166,6 +166,12 @@ const text = new TextEncoder();
 function fail(message) {
   console.error(`build-playground-assets: ${message}`);
   process.exit(1);
+}
+
+const VERSION_RE = /^[A-Za-z0-9._-]+$/;
+function isValidVersionId(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 &&
+    value !== '.' && value !== '..' && VERSION_RE.test(value);
 }
 
 export function mimeOf(name) {
@@ -452,7 +458,7 @@ const PROBES = [
 
 async function probeToolchain(staging, assets) {
   const toolchain = await Toolchain.open({
-    manifestHash: 'pack-probe',
+    version: 'pack-probe',
     bytes: async name => assets.get(name).bytes,
     wasmModule: async name => WebAssembly.compile(assets.get(name).bytes),
     importModule: async name => import(pathToFileURL(path.join(staging, name)).href),
@@ -475,10 +481,6 @@ async function loadAdaptedLlvm(staging, assets) {
     archive: async () => assets.get('llvm-resources-c99.tar').bytes.slice().buffer,
   });
   return llvm;
-}
-
-function manifestHash(titanRevision, rows) {
-  return sha256(text.encode(JSON.stringify({ schema: 2, titanRevision, profile: 'validation', assets: rows })));
 }
 
 async function pack(options) {
@@ -609,32 +611,32 @@ async function pack(options) {
       path: name,
       tier,
       bytes: bytes.length,
-      sha256: sha256(bytes),
       mime: mimeOf(name),
       encoding,
       wireBytes: wire.length,
-      wireSha256: sha256(wire),
     };
   });
-  const hash = manifestHash(options['titan-revision'], rows);
-  const manifest = text.encode(JSON.stringify({ schema: 2, hash, titanRevision: options['titan-revision'],
+  const baseVersion = options.version ?? readJson(path.join(ROOT, 'sources.json')).playground?.version;
+  const versionId = options.preview ? `${baseVersion}-preview-${randomBytes(4).toString('hex')}` : baseVersion;
+  if (!isValidVersionId(versionId)) fail(`invalid playground version ${JSON.stringify(versionId)}`);
+  const manifest = text.encode(JSON.stringify({ schema: 2, version: versionId, titanRevision: options['titan-revision'],
     profile: 'validation', assets: rows }, null, 2) + '\n');
   if (manifest.length >= MAX_WIRE_BYTES) fail(`playground-assets.json reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
-  const version = path.join(out, hash);
+  const versionDir = path.join(out, versionId);
   for (const row of rows) {
     const physical = row.encoding === 'gzip' ? `${row.path}.gz` : row.path;
-    const file = path.join(version, physical);
+    const file = path.join(versionDir, physical);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, wires.get(row.path));
   }
-  fs.writeFileSync(path.join(version, 'playground-assets.json'), manifest);
+  fs.writeFileSync(path.join(versionDir, 'playground-assets.json'), manifest);
   fs.writeFileSync(path.join(out, 'playground-assets.json'), manifest);
   if (options['site-manifest']) {
     fs.mkdirSync(path.dirname(path.resolve(options['site-manifest'])), { recursive: true });
     fs.writeFileSync(path.resolve(options['site-manifest']), manifest);
   }
 
-  console.log(`playground assets ${hash} (${rows.length} files, schema 2) in ${version}`);
+  console.log(`playground assets ${versionId} (${rows.length} files, schema 2) in ${versionDir}`);
   for (const row of rows) {
     let line = `  tier ${row.tier}  wire ${String(row.wireBytes).padStart(10)}  raw ${String(row.bytes).padStart(10)}  ${row.encoding.padEnd(8)}  ${row.path}`;
     if (options.measure) {
@@ -681,8 +683,9 @@ if (import.meta.main) {
     allowPositionals: true,
     options: {
       'titan-bundle': { type: 'string' }, 'titan-revision': { type: 'string' }, 'wasm-opt': { type: 'string' },
-      'wasi-sdk': { type: 'string' }, out: { type: 'string' }, 'site-manifest': { type: 'string' },
-      measure: { type: 'boolean' }, dir: { type: 'string' }, port: { type: 'string' },
+      'wasi-sdk': { type: 'string' }, out: { type: 'string' }, version: { type: 'string' },
+      preview: { type: 'boolean' }, 'site-manifest': { type: 'string' }, measure: { type: 'boolean' },
+      dir: { type: 'string' }, port: { type: 'string' },
     },
   });
   if (positionals[0] === 'serve') {

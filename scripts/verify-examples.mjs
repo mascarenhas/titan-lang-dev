@@ -14,7 +14,6 @@
 // reuses the build, `#v1=` round-trips, and each downloaded zip runs from a
 // fresh origin. Exits nonzero on any failure.
 
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import { registerHooks } from 'node:module';
@@ -332,21 +331,23 @@ const selected = examples.filter(example => !options.only || options.only.includ
 const isPreview = example => 'bindings.js' in example.files || example.previewMode !== 'console';
 
 // ---------------------------------------------------------------------------
-// The staged asset version, verified like the compiler Worker does.
+// The staged asset version, validated like the compiler Worker does.
 
 const MAX_WIRE_BYTES = 25 * 1024 * 1024;
 const MAX_DECODED_BYTES = 128 * 1024 * 1024;
+const VERSION_ID = /^[A-Za-z0-9._-]+$/;
 const physicalPath = row => (row.encoding === 'gzip' ? `${row.path}.gz` : row.path);
 
 const staged = path.resolve(options.assets);
 const manifest = JSON.parse(fs.readFileSync(path.join(staged, 'playground-assets.json'), 'utf8'));
 {
-  const assets = manifest.assets.map(({ path: p, tier, bytes, sha256, mime, encoding, wireBytes, wireSha256 }) =>
-    ({ path: p, tier, bytes, sha256, mime, encoding, wireBytes, wireSha256 }));
-  const hash = createHash('sha256').update(JSON.stringify({ schema: 2, titanRevision: manifest.titanRevision,
-    profile: 'validation', assets })).digest('hex');
-  if (manifest.schema !== 2 || hash !== manifest.hash) fatal('the staged manifest hash does not verify');
-  for (const row of assets) {
+  if (manifest.schema !== 2 || manifest.profile !== 'validation') fatal('the staged manifest schema or profile is invalid');
+  if (typeof manifest.version !== 'string' || manifest.version.length === 0 || manifest.version.length > 128 ||
+      manifest.version === '.' || manifest.version === '..' || !VERSION_ID.test(manifest.version)) {
+    fatal(`invalid staged manifest version ${JSON.stringify(manifest.version)}`);
+  }
+  if (!Array.isArray(manifest.assets) || manifest.assets.length === 0) fatal('the staged manifest has no assets');
+  for (const row of manifest.assets) {
     if (row.path.endsWith('.gz')) fatal(`${row.path}: logical asset path must not end in .gz`);
     if (row.encoding !== 'identity' && row.encoding !== 'gzip') fatal(`${row.path}: invalid encoding ${row.encoding}`);
     if (!Number.isSafeInteger(row.wireBytes) || row.wireBytes < 0 || row.wireBytes >= MAX_WIRE_BYTES) {
@@ -355,9 +356,12 @@ const manifest = JSON.parse(fs.readFileSync(path.join(staged, 'playground-assets
     if (!Number.isSafeInteger(row.bytes) || row.bytes < 0 || row.bytes > MAX_DECODED_BYTES) {
       fatal(`${row.path}: bytes ${row.bytes} out of bounds (<= 128 MiB)`);
     }
+    if (row.encoding === 'identity' && row.wireBytes !== row.bytes) {
+      fatal(`${row.path}: identity row wireBytes must equal bytes`);
+    }
   }
 }
-const versionDir = path.join(staged, manifest.hash);
+const versionDir = path.join(staged, manifest.version);
 const rows = new Map(manifest.assets.map(row => [row.path, row]));
 const verified = new Map();
 function assetBytes(name) {
@@ -365,22 +369,21 @@ function assetBytes(name) {
     const row = rows.get(name);
     if (!row) throw new Error(`${name} is not in the manifest`);
     const wire = new Uint8Array(fs.readFileSync(path.join(versionDir, physicalPath(row))));
-    if (wire.length >= MAX_WIRE_BYTES || wire.length !== row.wireBytes ||
-        createHash('sha256').update(wire).digest('hex') !== row.wireSha256) {
-      throw new Error(`${name}: wire digest mismatch`);
+    if (wire.length >= MAX_WIRE_BYTES || wire.length !== row.wireBytes) {
+      throw new Error(`${name}: wire size mismatch (${wire.length}/${row.wireBytes})`);
     }
     const bytes = row.encoding === 'gzip'
       ? new Uint8Array(zlib.gunzipSync(wire, { maxOutputLength: Math.max(row.bytes, 1) }))
       : wire;
-    if (bytes.length !== row.bytes || createHash('sha256').update(bytes).digest('hex') !== row.sha256) {
-      throw new Error(`${name}: digest mismatch`);
+    if (bytes.length !== row.bytes) {
+      throw new Error(`${name}: decoded size mismatch (${bytes.length}/${row.bytes})`);
     }
     verified.set(name, bytes);
   }
   return verified.get(name);
 }
 const nodeAssets = {
-  manifestHash: manifest.hash,
+  version: manifest.version,
   bytes: async name => assetBytes(name),
   wasmModule: async name => WebAssembly.compile(assetBytes(name)),
   importModule: async name => {
@@ -392,7 +395,7 @@ const nodeAssets = {
 };
 
 // The release carries the link plan and the notices of everything it
-// redistributes, each verified against its manifest digest.
+// redistributes, each checked against its manifest size.
 for (const name of ['link-plan.json', 'licenses/image-NOTICES.txt', 'licenses/binaryen-LICENSE.txt',
   'licenses/emscripten/emscripten-LICENSE.txt', 'licenses/toolchain/llvm-LICENSE.txt', 'licenses/toolchain/wasi-libc-LICENSE.txt',
   'licenses/toolchain/yowasp-clang-LICENSE.txt', 'licenses/toolchain/yowasp-runtime-LICENSE.txt', 'licenses/titan-LICENSE.txt',
@@ -803,7 +806,7 @@ function main(_args: {string}): integer
 end
 `,
 } };
-console.log(`playground assets ${manifest.hash} (titan ${manifest.titanRevision})`);
+console.log(`playground assets ${manifest.version} (titan ${manifest.titanRevision})`);
 console.log('Node phase');
 let started = performance.now();
 const compiler = await openCompiler(nodeAssets);
@@ -812,7 +815,7 @@ started = performance.now();
 const toolchain = await Toolchain.open(nodeAssets);
 const tier2Ms = performance.now() - started;
 console.log(`  tier 1 open ${tier1Ms.toFixed(0)} ms, tier 2 open ${tier2Ms.toFixed(0)} ms`);
-const builder = new Builder(compiler, manifest.hash);
+const builder = new Builder(compiler, manifest.version);
 
 for (const example of selected) {
   const slug = example.slug;
@@ -1253,10 +1256,10 @@ console.log('Browser phase');
 {
   const context = await newContext();
   const page = await openHarness(context);
-  const catalog = `${assetBase}${manifest.hash}/${physicalPath(rows.get('stdlib_catalog.bin'))}`;
+  const catalog = `${assetBase}${manifest.version}/${physicalPath(rows.get('stdlib_catalog.bin'))}`;
   await page.route(catalog, route => route.fulfill({ status: 200, body: 'corrupt', contentType: 'application/gzip' }));
   const failure = await page.evaluate(() => window.harness.failedEngine());
-  check(failure !== null && /digest|size/.test(failure), `a corrupt Tier 1 asset fails createEngine (${failure})`);
+  check(failure !== null && /size|gzip/.test(failure), `a corrupt Tier 1 asset fails createEngine (${failure})`);
   await page.waitForTimeout(200);
   check(page.workers().length === 0, `a failed createEngine leaves no Worker running (${page.workers().length})`);
   await page.unroute(catalog);
@@ -1301,7 +1304,7 @@ check(await page.evaluate(() => window.crossOriginIsolated === true), '/play/ ha
 // Tier 1 intelligence keeps working while Tier 2 is still downloading.
 {
   const { promise: held, resolve: release } = Promise.withResolvers();
-  const core = `${assetBase}${manifest.hash}/${physicalPath(rows.get('llvm.core.wasm'))}`;
+  const core = `${assetBase}${manifest.version}/${physicalPath(rows.get('llvm.core.wasm'))}`;
   await page.route(core, async route => { await held; await route.continue(); });
   const tier1 = await page.evaluate(() => window.harness.createEngine());
   await page.evaluate(() => window.harness.startWarm());

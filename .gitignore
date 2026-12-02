@@ -5,5 +5,6 @@ dist/
 public/assets/titan-logo.svg
 public/fonts/
 public/titan-programming-language.pdf
+public/play/playground-assets.json
 .DS_Store
 *.log

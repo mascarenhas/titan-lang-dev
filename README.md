@@ -29,10 +29,10 @@ The `/play/` route runs the entire Titan browser toolchain client-side with zero
 - **Tier 1 (instant):** `titanc.wasm`, `titanc.mjs`, and `stdlib_catalog.bin` power live diagnostics, hover types, completion, and generated C99 inspection.
 - **Tier 2 (cached once):** `@yowasp/clang`, trimmed `wasi-sdk` 34 C99 headers/sysroot, single-threaded Binaryen 133 `wasm-opt`, and lean browser `titan.a` compile, link, optimize, and execute programs inside disposable Workers and sandboxed `srcdoc` preview iframes (`bindings.js`).
 
-Immutable, content-hashed playground bundles are served from `https://cdn.titan-lang.dev/playground/` (Cloudflare R2). For local development against a locally built `make playground-sdk` bundle and browser `wasm-opt` build (`scripts/build-wasm-opt.sh`):
+Versioned playground bundles are served from `https://cdn.titan-lang.dev/playground/<version>/` (Cloudflare R2), using `playground.version` from `sources.json` (with a random `-pr<N>-<hex>` suffix on PR previews when bumping to an unpublished version). `public/play/playground-assets.json` is generated (gitignored): `npm run dev` and `npm run build` automatically fetch the matching manifest from the CDN when published, and CI builds and uploads a new version whenever `playground.version` in `sources.json` is bumped. For local development against a locally built `make playground-sdk` bundle and browser `wasm-opt` build (`scripts/build-wasm-opt.sh`):
 
 ```sh
-# 1. Stage content-hashed assets and write the local manifest pointer
+# 1. Stage versioned assets and write the local manifest pointer
 node scripts/build-playground-assets.mjs \
   --titan-bundle /path/to/titan-bundle \
   --titan-revision <40-char-titan-sha> \
@@ -46,7 +46,7 @@ node scripts/build-playground-assets.mjs serve --dir .generated/playground
 PUBLIC_PLAYGROUND_CDN_BASE=http://127.0.0.1:4174/playground/ npm run dev
 ```
 
-To compile, link, and test all 10 curated examples end-to-end (requires Node 26+ with WebAssembly JSPI and a JSPI-capable Chrome/Chromium):
+To compile, link, and test all 13 curated examples end-to-end (requires Node 26+ with WebAssembly JSPI and a JSPI-capable Chrome/Chromium):
 
 ```sh
 node scripts/verify-examples.mjs --assets .generated/playground [--chrome /path/to/chrome] [--only saturns-moons]
@@ -69,7 +69,7 @@ When `VSCODE_TITAN_LOCAL_DIR` (or `--vscode-dir`) is set, `fetch-sources.mjs` al
 
 ## Updating Upstream Releases (`sources.json`)
 
-1. Update `ref`, `sha` (40-character commit SHA), and `version` in `sources.json`.
+1. Update `ref`, `sha` (40-character commit SHA), and `version` in `sources.json`, and bump `playground.version` whenever the playground bundle needs to be rebuilt and published.
 2. Add release highlights to `src/content/site/changelog.md` and update `src/content/site/install.json` if install instructions changed.
 3. Run `npm run build && npm run verify`, then open a PR to inspect the automatic Cloudflare preview deployment before merging to `main`.
 

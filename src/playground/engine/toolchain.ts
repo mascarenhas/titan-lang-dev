@@ -12,9 +12,9 @@ import type { Build, Completion, Cursor, Diagnostic, Emit, Files, Hover, Image, 
 import { tarTree, type Tree } from './tar.ts';
 import { wasmSections } from './wasm-sections.ts';
 
-/** Verified manifest assets, however the host stores and loads them. */
+/** Playground manifest assets, however the host stores and loads them. */
 export interface AssetSource {
-  readonly manifestHash: string;
+  readonly version: string;
   bytes(path: string): Promise<Uint8Array>;
   wasmModule(path: string): Promise<WebAssembly.Module>;
   importModule(path: string): Promise<Record<string, unknown>>;
@@ -115,13 +115,13 @@ const IMAGE_RECIPE = 'titan-playground-image/2';
 const OBJECT_RECIPE = 'titan-playground-object/1';
 
 /**
- * The image identity: the manifest hash (SDK, tools, packed flags), this
+ * The image identity: the asset version (SDK, tools, packed flags), this
  * pipeline's recipe version, and every `.titan` path with its exact text.
  */
-export function imageIdentity(manifestHash: string, files: Files): Promise<string> {
+export function imageIdentity(version: string, files: Files): Promise<string> {
   const sources = titanSources(files);
   const paths = Object.keys(sources).sort();
-  return recipeDigest([IMAGE_RECIPE, manifestHash, ...paths.flatMap(path => [path, sources[path]])]);
+  return recipeDigest([IMAGE_RECIPE, version, ...paths.flatMap(path => [path, sources[path]])]);
 }
 
 interface Recipe {
@@ -193,7 +193,7 @@ function filesTree(files: Files): Tree {
  * The generated headers a unit can reach through quoted or angle includes,
  * resolved like the compiler: the including file's directory, then the
  * unit's own directory (its include root). SDK headers are fixed by the
- * manifest hash and are not part of the closure.
+ * asset version and are not part of the closure.
  */
 export function headerClosure(files: Files, unit: string): string[] {
   const seen = new Set<string>();
@@ -256,7 +256,7 @@ export class Toolchain {
   }
   static async open(assets: AssetSource): Promise<Toolchain> {
     const text = async (path: string) => new TextDecoder().decode(await assets.bytes(path));
-    // A packed, digest-verified asset written by scripts/build-playground-assets.mjs.
+    // A packed asset written by scripts/build-playground-assets.mjs.
     const recipe = JSON.parse(await text('llvm-recipe.json')) as Recipe;
     if (recipe.archives.names.join() !== SDK_ARCHIVES.join()) throw new ToolchainError('llvm-recipe.json names other SDK archives');
     const [llvmExports, wasmOptExports, wasmOptModule, headers, factory, loader, archives] = await Promise.all([
@@ -458,15 +458,15 @@ export class Builder {
   private readonly compiler: Compiler;
   /** The last successful build; an unchanged identity (e.g. a bindings-only edit) returns it as is. */
   private last: { identity: string; units: string[]; build: Build } | null = null;
-  readonly manifestHash: string;
+  readonly version: string;
 
-  constructor(compiler: Compiler, manifestHash: string) {
+  constructor(compiler: Compiler, version: string) {
     this.compiler = compiler;
-    this.manifestHash = manifestHash;
+    this.version = version;
   }
 
   async emit(files: Files): Promise<Emit> {
-    return this.compiler.emit_c(titanSources(files), await imageIdentity(this.manifestHash, files));
+    return this.compiler.emit_c(titanSources(files), await imageIdentity(this.version, files));
   }
 
   clearObjects(): void {
@@ -476,7 +476,7 @@ export class Builder {
 
   private async object(toolchain: Toolchain, emit: Emit, key: string, reused: string[]): Promise<Uint8Array> {
     const closure = headerClosure(emit.files, key);
-    const cacheKey = await recipeDigest([OBJECT_RECIPE, this.manifestHash, key, emit.files[key],
+    const cacheKey = await recipeDigest([OBJECT_RECIPE, this.version, key, emit.files[key],
       ...closure.flatMap(header => [header, emit.files[header]])]);
     const cached = this.objects.get(cacheKey);
     if (cached) {
@@ -497,7 +497,7 @@ export class Builder {
       onStage(stage, 'end', ms);
       return [value, ms];
     };
-    const identity = await imageIdentity(this.manifestHash, files);
+    const identity = await imageIdentity(this.version, files);
     if (this.last?.identity === identity) {
       return { ...this.last.build, reused: this.last.units, ms: { check: 0, compile: 0, link: 0 } };
     }

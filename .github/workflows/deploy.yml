@@ -23,9 +23,9 @@ env:
   PYPDF_VERSION: "7.1.1"
   CF_MAX_ASSET_BYTES: "26214400"
   CF_MAX_ASSET_FILES: "20000"
-  # Playground assets: the committed pointer names one content-hashed version that
-  # must be live at https://cdn.titan-lang.dev/playground/<hash>/ before the site ships.
-  PLAYGROUND_POINTER: public/play/playground-assets.json
+  # Playground assets: sources.json names `playground.version`. Main publishes to
+  # `playground/<version>/`; PR previews for an unpublished version publish to a
+  # unique `playground/<version>-pr<N>-<hex>/` folder so deploys never collide.
   R2_BUCKET: titan-lang-cdn
   TITAN_NODE_VERSION: "26.13.0"
   # The only Titan repository a playground version may be built from.
@@ -39,7 +39,7 @@ env:
   WASI_SDK_SHA256: "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4"
   BINARYEN_VERSION: "133"
   BINARYEN_SHA256: "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
-  # scripts/build-wasm-opt.sh refuses any other Emscripten: the manifest hashes wasm-opt's bytes.
+  # scripts/build-wasm-opt.sh refuses any other Emscripten.
   EMSDK_VERSION: "6.0.13"
 
 jobs:
@@ -67,13 +67,14 @@ jobs:
       - name: Check the R2 uploader against a fake bucket (no network)
         run: node scripts/upload-r2.check.mjs
 
-      # The pointer must come from the Titan commit sources.json pins, whatever the CDN holds.
+      # Read the pinned Titan commit and playground bundle version from sources.json.
       - &pin-titan
-        name: Read the pinned Titan revision
+        name: Read the pinned Titan revision and playground version
         run: |
           set -euo pipefail
           repo="$(jq -er .titan.repo sources.json)"
           sha="$(jq -er .titan.sha sources.json)"
+          ver="$(jq -er .playground.version sources.json)"
           if [ "$repo" != "$TITAN_REPO" ]; then
             echo "::error::sources.json pins $repo; playground versions are built only from $TITAN_REPO."
             exit 1
@@ -82,16 +83,22 @@ jobs:
             echo "::error::sources.json titan.sha must be a full commit ID, got '$sha'."
             exit 1
           fi
+          if ! [[ "$ver" =~ ^[A-Za-z0-9._-]+$ ]] || [ "$ver" = "." ] || [ "$ver" = ".." ] || [ "${#ver}" -gt 64 ]; then
+            echo "::error::sources.json playground.version is invalid: '$ver'."
+            exit 1
+          fi
           echo "TITAN_SHA=$sha" >> "$GITHUB_ENV"
+          echo "PLAYGROUND_BASE_VERSION=$ver" >> "$GITHUB_ENV"
+          echo "Playground base version: $ver (Titan $sha)"
 
-      - name: Verify the pinned version on the CDN
+      - name: Verify the playground version on the CDN
         id: live
         env:
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           set -uo pipefail
           status=0
-          node scripts/upload-r2.mjs --verify-live --manifest "$PLAYGROUND_POINTER" --titan-revision "$TITAN_SHA" \
+          node scripts/upload-r2.mjs --verify-live --version "$PLAYGROUND_BASE_VERSION" --titan-revision "$TITAN_SHA" \
             --download "$RUNNER_TEMP/playground" || status=$?
           case "$status" in
             0)
@@ -101,10 +108,10 @@ jobs:
             3)
               echo "live=false" >> "$GITHUB_OUTPUT"
               if [ "$IS_FORK_PR" = "true" ]; then
-                echo "::error::$PLAYGROUND_POINTER names a playground version that is not on the CDN; fork PRs cannot publish it. Ask a maintainer to publish it first."
+                echo "::error::Playground version $PLAYGROUND_BASE_VERSION is not on the CDN; fork PRs cannot publish it. Ask a maintainer to publish it first."
                 exit 1
               fi
-              echo "::notice::Playground version not published yet; the playground-publish job rebuilds and uploads it."
+              echo "::notice::Playground version $PLAYGROUND_BASE_VERSION not published yet; the playground-publish job builds and uploads it."
               ;;
             *) exit "$status" ;;
           esac
@@ -164,9 +171,19 @@ jobs:
         if: env.PLAYGROUND_VERIFY == 'true'
         run: node scripts/verify-examples.mjs --assets "$RUNNER_TEMP/playground" --chrome "$TITAN_CHROME"
 
-  # Rebuilds the pointer's version from sources.json's Titan revision when it is not on
-  # the CDN yet, requires the rebuild to reproduce the committed hash, verifies every
-  # example against the staged bytes, and uploads it. Never runs for fork PRs.
+      - name: Upload verified playground manifest artifact
+        if: env.PLAYGROUND_VERIFY == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: playground-manifest
+          path: ${{ runner.temp }}/playground/playground-assets.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Builds the playground bundle when sources.json's `playground.version` is not on the
+  # CDN yet (PR previews use a unique random `-pr<N>-<hex>` folder; main uses `<version>`),
+  # verifies every example, uploads to R2, and passes the manifest artifact downstream.
   playground-publish:
     name: Playground assets (rebuild + publish to R2)
     needs: playground-assets
@@ -183,6 +200,21 @@ jobs:
         uses: actions/checkout@v7
 
       - *pin-titan
+
+      - name: Select publish folder version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            suffix="$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            ver="${PLAYGROUND_BASE_VERSION}-pr${PR_NUMBER}-${suffix}"
+          else
+            ver="$PLAYGROUND_BASE_VERSION"
+          fi
+          echo "PLAYGROUND_VERSION=$ver" >> "$GITHUB_ENV"
+          echo "Publishing playground folder: $ver"
 
       - name: Checkout Titan at the pinned revision
         uses: actions/checkout@v7
@@ -204,6 +236,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libreadline-dev ninja-build
 
       - *setup-node-26
+
 
       - name: Restore wasi-sdk and Binaryen
         uses: actions/cache@v6
@@ -281,27 +314,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Stage the playground version and check it reproduces the pointer
+      - name: Stage the playground version
         run: |
           set -euo pipefail
           staged="$RUNNER_TEMP/playground"
           node scripts/build-playground-assets.mjs \
             --titan-bundle "$TITAN_BUNDLE" \
             --titan-revision "$TITAN_SHA" \
+            --version "$PLAYGROUND_VERSION" \
             --wasm-opt "$HOME/.cache/playground-toolchain/wasm-opt" \
             --wasi-sdk "$WASI_SDK_PATH" \
             --out "$staged"
-          if ! cmp -s "$staged/playground-assets.json" "$PLAYGROUND_POINTER"; then
-            {
-              echo "### Playground rebuild does not reproduce \`$PLAYGROUND_POINTER\`"
-              echo "The committed pointer must be the manifest this rebuild produced:"
-              echo '```json'
-              cat "$staged/playground-assets.json"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::Rebuilt playground manifest differs from $PLAYGROUND_POINTER (see the job summary)."
-            exit 1
-          fi
 
       - *restore-chrome
       - *install-chrome
@@ -317,7 +340,16 @@ jobs:
         run: node scripts/upload-r2.mjs --dir "$RUNNER_TEMP/playground"
 
       - name: Verify the published version on the CDN
-        run: node scripts/upload-r2.mjs --verify-live --manifest "$PLAYGROUND_POINTER" --titan-revision "$TITAN_SHA"
+        run: node scripts/upload-r2.mjs --verify-live --version "$PLAYGROUND_VERSION" --titan-revision "$TITAN_SHA"
+
+      - name: Upload published playground manifest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: playground-manifest
+          path: ${{ runner.temp }}/playground/playground-assets.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
 
   preview:
     name: PR Build, Verify & Preview
@@ -377,6 +409,15 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Download playground manifest artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: playground-manifest
+          path: public/play
+
+      - name: Check downloaded playground manifest
+        run: test -f public/play/playground-assets.json
+
       - name: Build site, Typst PDF book, and Pagefind index
         run: npm run build
 
@@ -393,6 +434,7 @@ jobs:
           set -euo pipefail
           test -f "$SITE_DIST_DIR/index.html" || { echo "::error::Missing $SITE_DIST_DIR/index.html"; exit 1; }
           test -f "$SITE_DIST_DIR/404.html" || { echo "::error::Missing $SITE_DIST_DIR/404.html (not_found_handling is 404-page)"; exit 1; }
+          test -f "$SITE_DIST_DIR/play/playground-assets.json" || { echo "::error::Missing $SITE_DIST_DIR/play/playground-assets.json"; exit 1; }
 
           file_count="$(find "$SITE_DIST_DIR" -type f | wc -l)"
           echo "Static asset files: $file_count (limit: $CF_MAX_ASSET_FILES)"
@@ -563,6 +605,15 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Download playground manifest artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: playground-manifest
+          path: public/play
+
+      - name: Check downloaded playground manifest
+        run: test -f public/play/playground-assets.json
+
       - name: Build site, Typst PDF book, and Pagefind index
         run: npm run build
 
@@ -579,6 +630,7 @@ jobs:
           set -euo pipefail
           test -f "$SITE_DIST_DIR/index.html" || { echo "::error::Missing $SITE_DIST_DIR/index.html"; exit 1; }
           test -f "$SITE_DIST_DIR/404.html" || { echo "::error::Missing $SITE_DIST_DIR/404.html (not_found_handling is 404-page)"; exit 1; }
+          test -f "$SITE_DIST_DIR/play/playground-assets.json" || { echo "::error::Missing $SITE_DIST_DIR/play/playground-assets.json"; exit 1; }
 
           file_count="$(find "$SITE_DIST_DIR" -type f | wc -l)"
           echo "Static asset files: $file_count (limit: $CF_MAX_ASSET_FILES)"
