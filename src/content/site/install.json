@@ -16,10 +16,10 @@
       {
         "num": "03",
         "label": "Titan from LuaRocks",
-        "commands": "export PATH=\"$PREFIX/bin:$PATH\"\nluarocks install titan\ntitanc --print-root"
+        "commands": "export PATH=\"$PREFIX/bin:$PATH\"\nluarocks install titan\ntitanc --print-root\n# Optional browser WebAssembly target (wasi-sdk 34, Binaryen 133, Node 26+):\n# luarocks install titan-browser"
       }
     ],
-    "note": "Requires gcc/clang, make, cmake, git, readline-dev, openssl-dev, and pkg-config.",
+    "note": "Requires gcc/clang, make, cmake, git, readline-dev, openssl-dev, and pkg-config. Install the optional browser target via luarocks install titan-browser.",
     "docsLabel": "Full Linux & macOS guide",
     "docsHref": "/book/installation/"
   },
@@ -40,10 +40,10 @@
       {
         "num": "03",
         "label": "Titan from LuaRocks",
-        "commands": "export PATH=\"$PREFIX/bin:$PATH\"\nluarocks install titan\ntitanc --print-root"
+        "commands": "export PATH=\"$PREFIX/bin:$PATH\"\nluarocks install titan\ntitanc --print-root\n# Optional browser WebAssembly target (wasi-sdk 34, Binaryen 133, Node 26+):\n# luarocks install titan-browser"
       }
     ],
-    "note": "Xcode Command Line Tools provides clang, git, curl, tar, and shasum. Homebrew readline is keg-only, so MYCFLAGS/MYLDFLAGS point Lua at it.",
+    "note": "Xcode Command Line Tools provides clang, git, curl, tar, and shasum. Homebrew readline is keg-only, so MYCFLAGS/MYLDFLAGS point Lua at it. Install the optional browser target via luarocks install titan-browser.",
     "docsLabel": "Full Linux & macOS guide",
     "docsHref": "/book/installation/"
   },
@@ -67,7 +67,7 @@
         "commands": "mingw32-make -f Makefile.win lua PREFIX=/c/Titan/sdk\nmingw32-make -f Makefile.win luarocks PREFIX=/c/Titan/sdk\nmingw32-make -f Makefile.win compiler PREFIX=/c/Titan/sdk"
       }
     ],
-    "note": "The native x64 Windows port is experimental. Run from MSYS2 CLANG64 (with UCRT Clang, CMake, Ninja, Perl, and OpenSSL 3+ SDK installed, or pass OPENSSL_MODE=bundled); keep Lua SDK and LuaRocks tree in the same physical directory.",
+    "note": "The native x64 Windows port is experimental. Run from MSYS2 CLANG64 (with UCRT Clang, CMake, Ninja, Perl, and OpenSSL 3+ SDK installed, or pass OPENSSL_MODE=bundled); keep Lua SDK and LuaRocks tree in the same physical directory. Install the optional browser target via luarocks.exe install titan-browser.",
     "docsLabel": "Full Windows build guide",
     "docsHref": "/book/windows-build/"
   }

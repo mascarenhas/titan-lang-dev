@@ -69,7 +69,7 @@ When `VSCODE_TITAN_LOCAL_DIR` (or `--vscode-dir`) is set, `fetch-sources.mjs` al
 
 ## Updating Upstream Releases (`sources.json`)
 
-1. Update `ref`, `sha` (40-character commit SHA), and `version` in `sources.json`, and bump `playground.version` whenever the playground bundle needs to be rebuilt and published.
+1. Update `ref`, `sha` (40-character commit SHA), and `version` in `sources.json`, and bump `playground.version` whenever the playground bundle needs to be rebuilt and published. To refresh `/book/` from a later docs-only commit without changing the pinned playground toolchain, set optional `titan.docsSha` alongside `titan.sha`.
 2. Add release highlights to `src/content/site/changelog.md` and update `src/content/site/install.json` if install instructions changed.
 3. Run `npm run build && npm run verify`, then open a PR to inspect the automatic Cloudflare preview deployment before merging to `main`.
 
