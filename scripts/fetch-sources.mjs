@@ -302,8 +302,11 @@ async function main() {
       console.log(`[fetch-sources] titan <- local copy ${opts.titanDir} (${titanMeta.sha.slice(0, 7)})`);
     }
   } else {
-    titanMeta = await extractFromGithubTarball("titan", sources.titan, titanDest);
-    console.log(`[fetch-sources] titan <- GitHub ${sources.titan.repo}@${sources.titan.sha.slice(0, 7)}`);
+    const titanDocsSpec = sources.titan.docsSha
+      ? { ...sources.titan, sha: sources.titan.docsSha }
+      : sources.titan;
+    titanMeta = await extractFromGithubTarball("titan", titanDocsSpec, titanDest);
+    console.log(`[fetch-sources] titan <- GitHub ${titanDocsSpec.repo}@${titanDocsSpec.sha.slice(0, 7)}`);
   }
 
   // 2. vscode-titan docs + TextMate grammar

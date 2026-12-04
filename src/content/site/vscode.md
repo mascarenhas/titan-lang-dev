@@ -20,10 +20,10 @@ A target-specific VSIX is self-contained for ordinary native and browser editing
 
 ## Quick Start: VS Code Extension
 
-Install a platform VSIX (or build one from source with `make package install-vsix`) and open any trusted workspace folder containing `.titan` files:
+Download the prebuilt platform VSIX from the [`vscode-titan` GitHub Releases](https://github.com/mascarenhas/vscode-titan/releases/latest) page (`titan-linux-x64.vsix`, `titan-linux-arm64.vsix`, `titan-darwin-arm64.vsix`, `titan-darwin-x64.vsix`, or `titan-win32-x64.vsix`, verified with `SHA256SUMS`), or build one from source with `make package install-vsix`, then install and open any trusted workspace folder containing `.titan` files:
 
 ```sh
-code --install-extension .build/vsix/titan-linux-x64.vsix --force
+code --install-extension titan-linux-x64.vsix --force
 ```
 
 Projects default to `./src` and `target = "native"`. Add an optional `titan-config.lua` at the workspace root to configure source roots, C include directories, or the browser target:

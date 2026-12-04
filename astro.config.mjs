@@ -17,7 +17,7 @@ const remarkCassiniDocs = createRemarkCassiniDocs({
     {
       matchPath: "/.generated/sources/titan/",
       repoUrl: `https://github.com/${sources.titan.repo}`,
-      ref: sources.titan.sha,
+      ref: sources.titan.docsSha ?? sources.titan.sha,
       resolveInternal(repoRel, frag) {
         if (repoRel === "doc/style-guide.md") {
           return `/book/style-guide/${frag}`;

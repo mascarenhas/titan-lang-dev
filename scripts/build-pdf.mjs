@@ -27,7 +27,7 @@ const result = await buildTitanBookPdf({
   copyToPaths,
   siteBase: "https://titan-lang.dev",
   repoUrl: `https://github.com/${sources.titan.repo}`,
-  repoSha: sources.titan.sha,
+  repoSha: sources.titan.docsSha ?? sources.titan.sha,
   version: sources.titan.version,
   title: "The Titan Programming Language",
   coverTitle: ["The Titan", "Programming Language"],
