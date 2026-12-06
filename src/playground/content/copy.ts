@@ -126,7 +126,7 @@ export const copy = {
     console: "Console",
     consoleChannels: "stdout · stderr",
     empty:
-      "Open a browser example or add bindings.js, then press Run to launch an isolated preview.",
+      "Open a browser example or add a .d.ts / bindings.js file, then press Run to launch an isolated preview.",
     frameTitle: (entry: string) => `Sandboxed Titan preview for ${entry}`,
     expand: "Expand",
     expandHint: "Expand preview to full page",

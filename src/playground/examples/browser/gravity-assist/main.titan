@@ -1,11 +1,14 @@
 -- 3D Gravity Assist Simulator — Cassini, Saturn, and Titan in Three.js.
--- Multi-module Titan architecture: `orbit` (3D Velocity Verlet physics & presets),
--- `textures` (procedural RGBA textures & buffers), `scene` (Three.js scene, plume,
--- mirrored 2W trail, orbit camera), `hud` (DOM, CSS, thruster indicator, Help modal),
--- and `main` (fixed-timestep accumulator, focus-safe inputs, LIFO teardown).
+-- Multi-module Titan architecture: `dom.d.ts` + `three.d.ts` (zero handwritten
+-- `bindings.js`), `orbit` (3D Velocity Verlet physics & presets), `textures`
+-- (procedural RGBA textures & buffers), `scene` (Three.js scene, plume,
+-- mirrored 2W trail, orbit camera), `hud` (DOM, CSS, thruster indicator, Help
+-- modal), and `main` (fixed-timestep accumulator, coalescing DOM/rAF/resize
+-- listeners, and `browser.HandleScope` LIFO teardown).
 
 local async = import "async"
 local browser = import "browser"
+local dom = import "dom"
 local math = import "math"
 local strings = import "string"
 local orbit = import "orbit"
@@ -13,7 +16,6 @@ local scene_mod = import "scene"
 local hud_mod = import "hud"
 
 local type Value = browser.BrowserValue
-local type Handle = browser.BrowserHandle
 
 local const IGNORE_KEY_SELECTOR: string = "input,button,select,textarea,[contenteditable]"
 local const PREVENT_KEY_CODES: string =
@@ -31,29 +33,63 @@ local function ignore_listener_error(...: Value): Value
 end
 
 local function val_str(v: Value): string
-  case v when is_string(s) then return s else return "" end
+  case v
+  when is_string(s) then return s
+  when is_handle(h) then h:close()
+  else
+  end
+  return ""
 end
 
 local function val_bool(v: Value): boolean
-  case v when is_boolean(b) then return b else return false end
+  case v
+  when is_boolean(b) then return b
+  when is_handle(h) then h:close()
+  else
+  end
+  return false
 end
 
 local function val_float(v: Value): float
-  case v when is_float(f) then return f else return 0.0 end
+  case v
+  when is_float(f) then return f
+  when is_integer(n) then return n as float
+  when is_handle(h) then h:close()
+  else
+  end
+  return 0.0
 end
 
 local function val_int(v: Value): integer
-  case v when is_integer(n) then return n else return 0 end
+  const n? = v:as_safe_int()
+  if n ~= nil then return n end
+  case v
+  when is_handle(h) then h:close()
+  else
+  end
+  return 0
 end
 
-local function close_handles(list: {Handle})
-  for i = #list, 1, -1 do list[i]:close() end
-end
-
-local function bind_tmp(list: {Handle}, name: string): Handle
-  local const h = browser.binding(name)
-  list[#list + 1] = h
-  return h
+local function event_spec(
+  ev_type: string,
+  coalesce: string?,
+  prevent_default: boolean?,
+  prevent_codes: string?,
+  ignore_selector: string?
+): browser.DomEventSpec
+  return browser.DomEventSpec {
+    type = ev_type,
+    coalesce = coalesce,
+    passive = nil,
+    capture = nil,
+    prevent_default = prevent_default,
+    prevent_codes = prevent_codes,
+    stop_propagation = nil,
+    ignore_selector = ignore_selector,
+    ignore_skips_emit = ignore_selector ~= nil and true or nil,
+    match_selector = nil,
+    extract_attr = nil,
+  }
 end
 
 local function phase_info(phase: orbit.MissionPhase, dv: float): (string, string)
@@ -84,7 +120,7 @@ local const FLIGHT_AND_CAM_KEYS: const {string} = {
 }
 
 local function is_key_down(keys: {string: boolean}, code: string): boolean
-  local const v? = keys[code]
+  const v? = keys[code]
   return v == true
 end
 
@@ -98,8 +134,7 @@ local record App
   closed: boolean
   const scene: scene_mod.Scene
   const hud: hud_mod.Hud
-  const reqs: {browser.BrowserRequest}
-  const b_on_raf: Handle
+  const req_scope: browser.HandleScope
 
   preset_id: integer
   best: integer
@@ -133,7 +168,7 @@ local function App:is_flying(): boolean
 end
 
 local function App:sync_controls()
-  local const kd = self.keys_down
+  const kd = self.keys_down
   self.ctrl.prograde = is_key_down(kd, "Space") or is_key_down(kd, "KeyB")
     or self.burn_ptr_id ~= nil or self.pulse_prograde > 0.0
   self.ctrl.retrograde = is_key_down(kd, "ShiftLeft") or is_key_down(kd, "ShiftRight")
@@ -153,7 +188,7 @@ end
 
 local function App:sync_thruster_hud()
   self:sync_controls()
-  local const want = self.ctrl.prograde or self.ctrl.retrograde or self.ctrl.normal_up or self.ctrl.normal_down
+  const want = self.ctrl.prograde or self.ctrl.retrograde or self.ctrl.normal_up or self.ctrl.normal_down
   if self:is_flying() and want then
     if self.craft.fuel <= 0.0 then self.hud:set_thruster("empty", "FUEL EMPTY")
     elseif self.ctrl.prograde then self.hud:set_thruster("prograde", "▲ PROGRADE +Δv")
@@ -170,51 +205,53 @@ local function App:refresh_thruster()
   self.scene:sync_plume(self.craft.pos, self.craft.vel, self:active_burn_mode())
 end
 
+local function App:clear_all_holds()
+  clear_keys(self.keys_down)
+  self.burn_ptr_id = nil; self.retro_ptr_id = nil
+  self.pulse_prograde = 0.0; self.pulse_retro = 0.0
+  self.scene:clear_drag(); self.hud:set_canvas_cursor("grab")
+  self:refresh_thruster(); self.dirty = true
+end
+
 local function App:sync_guide()
   if self.show_guide then
-    local bytes, count = orbit.predict_path(self.plan, 130)
+    const bytes, count = orbit.predict_path(self.plan, 130)
     self.scene:set_guide(bytes, count)
   else
     self.scene:hide_guide()
   end
 end
 
-local function App:render_now(animate_spins: boolean)
+local function App:sync_telemetry()
   self:sync_thruster_hud()
-  local tag, phase_note = phase_info(self.craft.phase, self.craft.dv_gain)
-  local const kd = self.keys_down
-  local const cam_active = is_key_down(kd, "ArrowLeft") or is_key_down(kd, "ArrowRight")
+  const tag, phase_note = phase_info(self.craft.phase, self.craft.dv_gain)
+  const kd = self.keys_down
+  const cam_active = is_key_down(kd, "ArrowLeft") or is_key_down(kd, "ArrowRight")
     or is_key_down(kd, "ArrowUp") or is_key_down(kd, "ArrowDown")
     or self.cam_hint_timer > 0.0 or self.scene:is_dragging()
-  local const note = cam_active and "CAMERA ORBIT (Space/Shift = Burn/Retro)" or phase_note
-  local const hud_text = strings.format("%s | v %.2f | Δv %+.2f | Titan %.1f | Fuel %.0f%%",
+  const note = cam_active and "CAMERA ORBIT (Space/Shift = Burn/Retro)" or phase_note
+  const hud_line = strings.format(
+    "%s | v %.2f | Δv %+.2f | Titan %.1f | Fuel %.0f%%",
     tag, self.craft.vel:length(), self.craft.dv_gain, self.craft.titan_dist, self.craft.fuel)
-  self.hud:set_telemetry(hud_text, self.best, note)
+  self.hud:set_telemetry(hud_line, self.best, note)
+end
+
+local function App:render_now(animate_spins: boolean)
+  self:sync_telemetry()
   self.scene:render(self.craft, self.plan, self:active_burn_mode(), animate_spins)
   self.dirty = false
 end
 
-local function App:clear_all_holds()
-  clear_keys(self.keys_down)
-  self.burn_ptr_id = nil; self.retro_ptr_id = nil
-  self.pulse_prograde = 0.0; self.pulse_retro = 0.0
-  self.scene:clear_drag()
-  self.hud:set_canvas_cursor("grab")
-  self:refresh_thruster()
-end
-
-local function App:open_help(by_key: boolean)
-  if self.hud:is_help_open() then return end
-  self.help_opened_by_key = by_key
+local function App:open_help(via_key: boolean)
   self:clear_all_holds()
+  self.help_opened_by_key = via_key
   self.hud:set_help_open(true, false)
 end
 
 local function App:close_help()
-  if not self.hud:is_help_open() then return end
-  local const to_canvas = self.help_opened_by_key
+  const back_to_canvas = self.help_opened_by_key
   self.help_opened_by_key = false
-  self.hud:set_help_open(false, to_canvas)
+  self.hud:set_help_open(false, back_to_canvas)
 end
 
 local function App:select_preset(index: integer)
@@ -236,15 +273,21 @@ local function App:enter_plan()
 end
 
 local function App:launch_mission()
+  const was_playing = self.playing
   self.craft = orbit.Craft.from_plan(self.plan, true)
   self.sim_accum = 0.0; self.playing = true
   self.hud:dismiss_play_button()
   self.scene:reset_trail()
-  self:render_now(false)
+  if was_playing then
+    self:sync_telemetry()
+    self.dirty = true
+  else
+    self:render_now(false)
+  end
 end
 
 local function App:on_slider_change(index: integer, raw_text: string)
-  local const parsed? = math.tonumber(raw_text)
+  const parsed? = math.tonumber(raw_text)
   if parsed == nil then return end
   if index == 1 then self.plan.angle_deg = parsed
   elseif index == 2 then self.plan.speed = parsed
@@ -254,8 +297,7 @@ local function App:on_slider_change(index: integer, raw_text: string)
   self:enter_plan()
 end
 
-local function App:on_key(ev_type: string, code: string, key: string,
-                          repeat_key: boolean, ignored: boolean)
+local function App:on_key(ev_type: string, code: string, key: string, repeat_key: boolean)
   if ev_type == "keyup" then
     if is_key_down(self.keys_down, code) then
       self.keys_down[code] = nil
@@ -270,7 +312,6 @@ local function App:on_key(ev_type: string, code: string, key: string,
     if key == "?" and not repeat_key then self:close_help() end
     return
   end
-  if ignored then return end
   if key == "?" then
     if not repeat_key then self:open_help(true) end
     return
@@ -316,7 +357,7 @@ local function App:on_raf_frame(now_ms: float)
   end
 
   if raw_dt > 0.0 then
-    local const kd = self.keys_down
+    const kd = self.keys_down
     local dyaw = 0.0; local dpitch = 0.0
     if is_key_down(kd, "ArrowLeft") then dyaw = dyaw - 1.5 * raw_dt end
     if is_key_down(kd, "ArrowRight") then dyaw = dyaw + 1.5 * raw_dt end
@@ -339,7 +380,7 @@ local function App:on_raf_frame(now_ms: float)
     while self.sim_accum >= orbit.FIXED_TICK_DT and steps < MAX_STEPS_PER_FRAME do
       self.sim_accum = self.sim_accum - orbit.FIXED_TICK_DT
       steps = steps + 1
-      local const cue? = self.craft:step(orbit.FIXED_TICK_DT, self.plan, self.ctrl)
+      const cue? = self.craft:step(orbit.FIXED_TICK_DT, self.plan, self.ctrl)
       local should_append = false
       case self.craft.phase
       when flying(_, _, _) then should_append = true
@@ -361,63 +402,66 @@ end
 local function App:close()
   if self.closed then return end
   self.closed = true
-  for i = #self.reqs, 1, -1 do
-    self.reqs[i]:cancel(); self.reqs[i]:close()
-  end
-  self.b_on_raf:close()
+  self.req_scope:close()
 end
 
-local function App:bind_hold_button(b_ptr: Handle, b_clk: Handle, btn: Handle, is_prograde: boolean)
-  self.reqs[#self.reqs + 1] = b_ptr:listen(function (...: Value): Value
-    local const kind = val_str(...[1])
-    local const pid = val_int(...[5])
-    if kind == "pointerdown" then
-      if is_prograde then
-        if self.burn_ptr_id ~= nil then return Value.is_nil() end
-        self.burn_ptr_id = pid; self.burn_pointer_used = true
-      else
-        if self.retro_ptr_id ~= nil then return Value.is_nil() end
-        self.retro_ptr_id = pid; self.retro_pointer_used = true
+local function App:bind_hold_button(btn: dom.HTMLElement, is_prograde: boolean)
+  const specs: {browser.DomEventSpec} = {
+    event_spec("pointerdown", "none", true, nil, nil),
+    event_spec("pointerup", "none", nil, nil, nil),
+    event_spec("pointerleave", "none", nil, nil, nil),
+    event_spec("pointercancel", "none", nil, nil, nil),
+    event_spec("click", "none", nil, nil, nil),
+  }
+  self.req_scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_dom_events(btn:raw_handle(), specs, function (...: Value): Value
+      const kind = val_str(...[1])
+      if kind == "pointerdown" then
+        const pid = val_int(...[8])
+        if is_prograde then
+          if self.burn_ptr_id ~= nil then return Value.is_nil() end
+          self.burn_ptr_id = pid; self.burn_pointer_used = true
+        else
+          if self.retro_ptr_id ~= nil then return Value.is_nil() end
+          self.retro_ptr_id = pid; self.retro_pointer_used = true
+        end
+        self.playing = true; self.hud:dismiss_play_button(); self.hud:focus_canvas()
+        self:refresh_thruster(); self.dirty = true
+      elseif kind == "pointerup" or kind == "pointercancel" or kind == "pointerleave" then
+        const pid = val_int(...[8])
+        if is_prograde then
+          const cur? = self.burn_ptr_id
+          if cur == nil or cur ~= pid then return Value.is_nil() end
+          self.burn_ptr_id = nil
+        else
+          const cur? = self.retro_ptr_id
+          if cur == nil or cur ~= pid then return Value.is_nil() end
+          self.retro_ptr_id = nil
+        end
+        self:refresh_thruster(); self.dirty = true
+      elseif kind == "click" then
+        const is_pointer_click = #val_str(...[9]) > 0
+        if is_prograde then
+          if is_pointer_click and self.burn_pointer_used then self.burn_pointer_used = false; return Value.is_nil() end
+          self.burn_pointer_used = false; self.pulse_prograde = TAP_PULSE_SECS
+        else
+          if is_pointer_click and self.retro_pointer_used then self.retro_pointer_used = false; return Value.is_nil() end
+          self.retro_pointer_used = false; self.pulse_retro = TAP_PULSE_SECS
+        end
+        self.playing = true; self.hud:dismiss_play_button()
+        self:refresh_thruster(); self.dirty = true
       end
-      self.playing = true; self.hud:dismiss_play_button(); self.hud:focus_canvas()
-      self:refresh_thruster(); self.dirty = true
-    else
-      if is_prograde then
-        local const cur? = self.burn_ptr_id
-        if cur == nil or cur ~= pid then return Value.is_nil() end
-        self.burn_ptr_id = nil
-      else
-        local const cur? = self.retro_ptr_id
-        if cur == nil or cur ~= pid then return Value.is_nil() end
-        self.retro_ptr_id = nil
-      end
-      self:refresh_thruster(); self.dirty = true
-    end
-    return Value.is_nil()
-  end, ignore_listener_error, Value.is_handle(btn), Value.is_boolean(false), Value.is_boolean(true))
-
-  self.reqs[#self.reqs + 1] = b_clk:listen(function (...: Value): Value
-    local const detail = val_int(...[1])
-    if is_prograde then
-      if detail ~= 0 and self.burn_pointer_used then self.burn_pointer_used = false; return Value.is_nil() end
-      self.burn_pointer_used = false; self.pulse_prograde = TAP_PULSE_SECS
-    else
-      if detail ~= 0 and self.retro_pointer_used then self.retro_pointer_used = false; return Value.is_nil() end
-      self.retro_pointer_used = false; self.pulse_retro = TAP_PULSE_SECS
-    end
-    self.playing = true; self.hud:dismiss_play_button()
-    self:refresh_thruster(); self.dirty = true
-    return Value.is_nil()
-  end, ignore_listener_error, Value.is_handle(btn))
+      return Value.is_nil()
+    end, ignore_listener_error, nil)
+  end)
 end
 
 local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
-  local const tmp: {Handle} = {}
-  local const b_on_raf = browser.binding("on_raf")
-  local const plan = orbit.make_preset(1)
-  local const craft = orbit.Craft.from_plan(plan, true)
-  local const self = App {
-    closed = false, scene = scene, hud = hud, reqs = {}, b_on_raf = b_on_raf,
+  const req_scope = browser.HandleScope(28)
+  const plan = orbit.make_preset(1)
+  const craft = orbit.Craft.from_plan(plan, true)
+  const self = App {
+    closed = false, scene = scene, hud = hud, req_scope = req_scope,
     preset_id = 1, best = 0, plan = plan, craft = craft,
     ctrl = orbit.Controls(false, false, false, false),
     playing = not hud.reduced_motion, show_guide = false, speed_idx = 1,
@@ -427,65 +471,102 @@ local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
     pulse_prograde = 0.0, pulse_retro = 0.0, cam_hint_timer = 0.0,
   }
   local ok = false
-  defer do
-    close_handles(tmp)
-    if not ok then self:close() end
+  defer if not ok then self:close() end
+
+  const on_click = function (btn: dom.HTMLElement, fn: function ())
+    self.req_scope:acquire_request(function (): browser.BrowserRequest
+      return browser.listen_dom_events(btn:raw_handle(), { event_spec("click", "none", nil, nil, nil) },
+        function (...: Value): Value fn(); return Value.is_nil() end, ignore_listener_error, nil)
+    end)
   end
 
-  local const b_resize = bind_tmp(tmp, "on_resize")
-  local const b_key = bind_tmp(tmp, "on_window_key")
-  local const b_ptr = bind_tmp(tmp, "on_pointer")
-  local const b_clk = bind_tmp(tmp, "on_click")
-  local const b_wheel = bind_tmp(tmp, "on_wheel")
-  local const b_input = bind_tmp(tmp, "on_input")
-  local const b_blur = bind_tmp(tmp, "on_focus_loss")
-
-  local const reg = function (req: browser.BrowserRequest) self.reqs[#self.reqs + 1] = req end
-  local const on_click = function (btn: Handle, fn: function ())
-    reg(b_clk:listen(function (...: Value): Value fn(); return Value.is_nil() end,
-      ignore_listener_error, Value.is_handle(btn)))
-  end
-
-  reg(b_key:listen(function (...: Value): Value
-    self:on_key(val_str(...[1]), val_str(...[2]), val_str(...[3]), val_bool(...[4]), val_bool(...[7]))
-    return Value.is_nil()
-  end, ignore_listener_error, Value.is_string(PREVENT_KEY_CODES), Value.is_string(IGNORE_KEY_SELECTOR)))
-
-  reg(b_blur:listen(function (...: Value): Value
-    self.sim_accum = 0.0; self.last_raf_ms = -1.0; self:clear_all_holds()
-    return Value.is_nil()
-  end, ignore_listener_error))
-
-  reg(b_resize:listen(function (...: Value): Value
-    self.scene:on_resize(val_float(...[1]), val_float(...[2])); self.dirty = true
-    return Value.is_nil()
-  end, ignore_listener_error, Value.is_handle(hud.canvas)))
-
-  reg(b_ptr:listen(function (...: Value): Value
-    local const kind = val_str(...[1])
-    local const cx = val_float(...[3]); local const cy = val_float(...[4])
-    local const pid = val_int(...[5])
-    if kind == "pointerdown" then
-      if self.scene:begin_drag(pid, cx, cy) then
-        self.hud:focus_canvas(); self.hud:set_canvas_cursor("grabbing")
-        self.cam_hint_timer = CAM_HINT_SECS; self:render_now(false)
+  const win_specs: {browser.DomEventSpec} = {
+    event_spec("keydown", "none", nil, PREVENT_KEY_CODES, IGNORE_KEY_SELECTOR),
+    event_spec("keyup", "none", nil, nil, nil),
+    event_spec("blur", "none", nil, nil, nil),
+  }
+  self.req_scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_dom_events(hud.win:raw_handle(), win_specs, function (...: Value): Value
+      const ev_type = val_str(...[1])
+      if ev_type == "blur" then
+        self.sim_accum = 0.0; self.last_raf_ms = -1.0; self:clear_all_holds()
+        return Value.is_nil()
       end
-    elseif kind == "pointermove" then
-      if self.scene:move_drag(pid, cx, cy) then
-        self.cam_hint_timer = CAM_HINT_SECS; self.dirty = true
+      self:on_key(ev_type, val_str(...[4]), val_str(...[5]), val_bool(...[6]))
+      return Value.is_nil()
+    end, ignore_listener_error, nil)
+  end)
+
+  -- Pressing `?` while the Help dialog (or its Close button) is focused closes Help cleanly.
+  self.req_scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_dom_events(hud.btn_help_close:raw_handle(), { event_spec("keydown", "none", nil, nil, nil) },
+      function (...: Value): Value
+        if self.hud:is_help_open() and val_str(...[5]) == "?" and not val_bool(...[6]) then
+          self:close_help()
+        end
+        return Value.is_nil()
+      end, ignore_listener_error, nil)
+  end)
+
+  self.req_scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_dom_events(hud.doc:raw_handle(), { event_spec("visibilitychange", "none", nil, nil, nil) },
+      function (...: Value): Value
+        if val_bool(...[4]) then
+          self.sim_accum = 0.0; self.last_raf_ms = -1.0; self:clear_all_holds()
+        end
+        return Value.is_nil()
+      end, ignore_listener_error, nil)
+  end)
+
+  self.req_scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_resize(hud.canvas:raw_handle(),
+      function (cw: float, ch: float, _bw: float, _bh: float, dpr: float)
+        self.scene:on_resize(cw, ch, dpr); self.dirty = true
+      end,
+      function (_msg: string, thrown: browser.BrowserHandle, _term: boolean) thrown:close() end,
+      nil, nil)
+  end)
+
+  const canvas_specs: {browser.DomEventSpec} = {
+    event_spec("pointerdown", "none", true, nil, nil),
+    event_spec("pointermove", "replace", true, nil, nil),
+    event_spec("pointerup", "none", nil, nil, nil),
+    event_spec("pointerleave", "none", nil, nil, nil),
+    event_spec("pointercancel", "none", nil, nil, nil),
+    event_spec("wheel", "accumulate", true, nil, nil),
+  }
+  self.req_scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_dom_events(hud.canvas:raw_handle(), canvas_specs, function (...: Value): Value
+      const kind = val_str(...[1])
+      if kind == "wheel" then
+        self.scene:zoom_by(val_float(...[5])); self.dirty = true
         if not self.playing then self:render_now(false) end
+        return Value.is_nil()
       end
-    elseif self.scene:end_drag(pid) then
-      self.hud:set_canvas_cursor("grab"); self.dirty = true
-    end
-    return Value.is_nil()
-  end, ignore_listener_error, Value.is_handle(hud.canvas), Value.is_boolean(true), Value.is_boolean(true)))
-
-  reg(b_wheel:listen(function (...: Value): Value
-    self.scene:zoom_by(val_float(...[1])); self.dirty = true
-    if not self.playing then self:render_now(false) end
-    return Value.is_nil()
-  end, ignore_listener_error, Value.is_handle(hud.canvas), Value.is_boolean(true)))
+      const cx = val_float(...[4]); const cy = val_float(...[5])
+      const pid = val_int(...[8])
+      if kind == "pointerleave" then
+        if self.scene:end_drag(pid) then
+          self.hud:set_canvas_cursor("grab"); self.dirty = true
+        end
+        return Value.is_nil()
+      end
+      if kind == "pointerdown" then
+        if self.scene:begin_drag(pid, cx, cy) then
+          self.hud:focus_canvas(); self.hud:set_canvas_cursor("grabbing")
+          self.cam_hint_timer = CAM_HINT_SECS; self:render_now(false)
+        end
+      elseif kind == "pointermove" then
+        if self.scene:move_drag(pid, cx, cy) then
+          self.cam_hint_timer = CAM_HINT_SECS; self.dirty = true
+          if not self.playing then self:render_now(false) end
+        end
+      elseif self.scene:end_drag(pid) then
+        self.hud:set_canvas_cursor("grab"); self.dirty = true
+      end
+      return Value.is_nil()
+    end, ignore_listener_error, nil)
+  end)
 
   on_click(hud.btn_preset1, function () self:select_preset(1) end)
   on_click(hud.btn_preset2, function () self:select_preset(2) end)
@@ -501,7 +582,7 @@ local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
     self.hud:set_guide_enabled(self.show_guide); self:sync_guide(); self:render_now(false)
   end)
   on_click(hud.btn_follow, function ()
-    local const next_state = not self.scene:is_following()
+    const next_state = not self.scene:is_following()
     self.scene:set_follow(next_state); self.hud:set_follow_enabled(next_state); self:render_now(false)
   end)
   on_click(hud.btn_help, function ()
@@ -509,23 +590,28 @@ local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
   end)
   on_click(hud.btn_help_close, function () self:close_help() end)
 
-  local const play_btn? = hud.btn_play
-  if play_btn then
+  const play_btn? = hud.btn_play
+  if play_btn ~= nil then
     on_click(play_btn, function ()
       self.sim_accum = 0.0; self.last_raf_ms = -1.0
       self.playing = true; self.hud:dismiss_play_button()
     end)
   end
 
-  self:bind_hold_button(b_ptr, b_clk, hud.btn_burn, true)
-  self:bind_hold_button(b_ptr, b_clk, hud.btn_retro, false)
+  self:bind_hold_button(hud.btn_burn, true)
+  self:bind_hold_button(hud.btn_retro, false)
 
-  local const sliders: {Handle} = { hud.slider_angle, hud.slider_speed, hud.slider_pitch, hud.slider_phase }
+  const sliders: {dom.HTMLInputElement} = { hud.slider_angle, hud.slider_speed, hud.slider_pitch, hud.slider_phase }
   for i = 1, #sliders do
-    local const idx = i
-    reg(b_input:listen(function (...: Value): Value
-      self:on_slider_change(idx, val_str(...[1])); return Value.is_nil()
-    end, ignore_listener_error, Value.is_handle(sliders[i])))
+    const idx = i
+    const slider = sliders[i]
+    self.req_scope:acquire_request(function (): browser.BrowserRequest
+      return browser.listen_dom_events(slider:raw_handle(), { event_spec("input", "none", nil, nil, nil) },
+        function (...: Value): Value
+          self:on_slider_change(idx, val_str(...[4]))
+          return Value.is_nil()
+        end, ignore_listener_error, nil)
+    end)
   end
 
   hud:set_active_preset(1); hud:sync_sliders(plan)
@@ -537,34 +623,33 @@ local function App.open(scene: scene_mod.Scene, hud: hud_mod.Hud): App
   return self
 end
 
-local function open_frames(source: Handle): async.CoalescingSubscription<|float, string|>
+local function open_frames(): async.CoalescingSubscription<|float, string|>
   local req: browser.BrowserRequest? = nil
   return async.CoalescingSubscription<|float, string|>(
     function (publish, fail, _): async.SubscriptionActions<|float|>
-      local const actions = async.SubscriptionActions<|float|>(
-        function () local const open? = req; if open then open:cancel() end end,
-        function (_) local const open? = req; if open then req = nil; open:close() end end
+      const actions = async.SubscriptionActions<|float|>(
+        function () const open? = req; if open ~= nil then open:cancel() end end,
+        function (_) const open? = req; if open ~= nil then req = nil; open:close() end end
       )
-      req = source:listen(function (...: Value): Value
-        case ...[1] when is_float(now_ms) then publish(now_ms) else end
-        return Value.is_nil()
-      end, function (...: Value): Value
-        fail(browser.failure_text(...[1], ...[2]) or "animation frame failed")
-        return Value.is_nil()
-      end)
+      req = browser.listen_raf(function (now_ms: float, _: integer)
+        publish(now_ms)
+      end, function (message: string, thrown: browser.BrowserHandle, _: boolean)
+        thrown:close()
+        fail(#message > 0 and message or "animation frame failed")
+      end, nil)
       return actions
     end
   )
 end
 
 function main(_args: {string}): integer
-  local const scene = scene_mod.Scene.open()
+  const scene = scene_mod.Scene.open()
   defer scene:close()
-  local const hud = hud_mod.Hud.open()
+  const hud = hud_mod.Hud.open()
   defer hud:close()
-  local const app = App.open(scene, hud)
+  const app = App.open(scene, hud)
   defer app:close()
-  local const frames = open_frames(app.b_on_raf)
+  const frames = open_frames()
   defer frames:close()
 
   while true do

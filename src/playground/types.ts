@@ -68,6 +68,23 @@ export interface Emit {
   diagnostics: Diagnostic[];
 }
 
+/** Result of compiling project `.d.ts` files through `titanc`'s built-in bindgen. */
+export interface GeneratedDts {
+  files: Files;
+  bindings: Files;
+  combined_bindings: string | null;
+  imports: string[];
+  requested_roots: string[];
+  requested_global_anchors: string[];
+  diagnostics: Diagnostic[];
+}
+
+/** Generated `.bindings.mjs` payload carried alongside a built image when `.d.ts` files are present. */
+export interface GeneratedBindings {
+  combined: string;
+  imports: string[];
+}
+
 export interface ImageCapabilities {
   storage: 'vfs' | 'sql' | null;
   process: boolean;
@@ -96,6 +113,8 @@ export interface Build {
   reused: string[];
   /** `link` covers wasm-ld, wasm-opt, and the trace table. */
   ms: { check: number; compile: number; link: number };
+  /** Generated `.bindings.mjs` bundle when the project includes `.d.ts` files. */
+  generatedBindings?: GeneratedBindings | null;
 }
 
 export interface Cursor {
@@ -134,6 +153,7 @@ export interface Operations {
   hover: [Cursor, Hover | null];
   complete: [Cursor, Completion | null];
   emit_c: [null, Emit];
+  generate_dts: [null, GeneratedDts];
   build: [null, Build];
   stdlib: [null, Files];
   clearCache: [null, null];

@@ -6,13 +6,20 @@
 // imported from this frame's own blob URLs. `error` messages are terminal
 // (the parent then tears the run down); uncaught errors in the program's own
 // JavaScript are forwarded as console errors and leave the preview running.
-/* global describe */
+/* global describe, resolveHostBindings */
+
+// Capture authentic browser primitives before any project module evaluates.
+const NativeBlob = globalThis.Blob;
+const nativeCreateObjectURL = URL.createObjectURL.bind(URL);
+const nativeRevokeObjectURL = URL.revokeObjectURL.bind(URL);
+const nativeObjectKeys = Object.keys;
 
 const stage = document.getElementById('stage');
 let port = null;
 let run = 0;
 let instance = null;
 let controller = null;
+let closing = false;
 const urls = [];
 
 function send(message, transfer = []) {
@@ -20,7 +27,7 @@ function send(message, transfer = []) {
 }
 
 function blob(data, type) {
-  const url = URL.createObjectURL(new Blob([data], { type }));
+  const url = nativeCreateObjectURL(new NativeBlob([data], { type }));
   urls.push(url);
   return url;
 }
@@ -91,39 +98,64 @@ async function start(message) {
     document.head.append(map);
   }
 
-  let bindings = {};
-  if (typeof message.bindings === 'string') {
-    let module;
+  // Import the trusted image module BEFORE evaluating generated or custom
+  // project bindings so `titan-browser.mjs` captures the authentic native
+  // `globalThis.Blob` before any project JS executes (W3P-1).
+  const wasm = blob(message.wasm, 'application/wasm');
+  const trace = blob(message.trace, 'application/octet-stream');
+  let create;
+  try {
+    const imageMod = await import(blob(message.mjs, 'text/javascript'));
+    create = imageMod.default;
+    if (typeof create !== 'function') {
+      send({ type: 'error', message: 'image module did not export default create()' });
+      return;
+    }
+  } catch (error) {
+    send({ type: 'error', message: `image module: ${describe([error])}` });
+    return;
+  }
+
+  let genMod = null;
+  if (typeof message.generatedBindings === 'string') {
     try {
-      module = await import(blob(message.bindings, 'text/javascript'));
+      genMod = await import(blob(message.generatedBindings, 'text/javascript'));
+    } catch (error) {
+      send({ type: 'error', message: `generated bindings: ${describe([error])}` });
+      return;
+    }
+  }
+  let customMod = null;
+  if (typeof message.bindings === 'string') {
+    try {
+      customMod = await import(blob(message.bindings, 'text/javascript'));
     } catch (error) {
       send({ type: 'error', message: `bindings.js: ${describe([error])}` });
       return;
     }
-    if (typeof module.default !== 'function') {
-      send({ type: 'error', message: 'bindings.js must export default function createBindings(host)' });
-      return;
+  }
+  let bindings = {};
+  let reflection;
+  try {
+    const resolved = resolveHostBindings(genMod, customMod, host);
+    bindings = resolved.bindings;
+    reflection = resolved.reflection;
+    const visibleBindings = nativeObjectKeys(bindings).filter(name => !name.startsWith('__dts_'));
+    if (visibleBindings.length > 0 || resolved.hasGenerated) {
+      send({ type: 'bindings', names: visibleBindings.length > 0 ? visibleBindings : ['generated (.d.ts)'] });
     }
-    try {
-      bindings = module.default(host);
-    } catch (error) {
-      send({ type: 'error', message: `createBindings(host) threw ${describe([error])}` });
-      return;
-    }
-    if (bindings === null || typeof bindings !== 'object' || Array.isArray(bindings) || typeof bindings.then === 'function') {
-      send({ type: 'error', message: 'createBindings(host) must return a plain object of bindings' });
-      return;
-    }
-    send({ type: 'bindings', names: Object.keys(bindings) });
+  } catch (error) {
+    send({ type: 'error', message: describe([error]) });
+    return;
   }
 
-  const wasm = blob(message.wasm, 'application/wasm');
-  const trace = blob(message.trace, 'application/octet-stream');
   let stdin = message.stdin ?? null;
+  if (closing) return;
   try {
-    const { default: create } = await import(blob(message.mjs, 'text/javascript'));
     instance = create({
       bindings,
+      ...(reflection !== undefined ? { reflection } : {}),
+      directBlobBorrow: true,
       requireTrace: true,
       env: message.env,
       locateFile: name => name.endsWith('.wasm.trace') ? trace : wasm,
@@ -134,25 +166,36 @@ async function start(message) {
       onEngineFailure: ({ kind, cause }) => send({ type: 'error', message: `engine ${kind}: ${describe([cause])}` }),
     });
     await instance.initialize();
+    if (closing) return;
     send({ type: 'ready' });
     const result = await instance.run([]);
-    send({ type: 'result', kind: result.kind, status: result.status,
-      bytes: result.bytes ?? new Uint8Array(0), trace: result.trace ?? new Uint8Array(0) });
+    if (!closing) {
+      send({ type: 'result', kind: result.kind, status: result.status,
+        bytes: result.bytes ?? new Uint8Array(0), trace: result.trace ?? new Uint8Array(0) });
+    }
   } catch (error) {
-    send(titanFailure(error) ?? { type: 'error', message: describe([error]) });
+    if (!closing) {
+      send(titanFailure(error) ?? { type: 'error', message: describe([error]) });
+    }
   }
 }
 
 // Graceful close: JS teardown first (host.signal), then the instance's own
 // disposal (finalizers, pinned callables, output flush), then the blob URLs.
 async function close() {
+  closing = true;
   controller?.abort();
+  let disposeError = null;
   try {
     await instance?.dispose();
   } catch (error) {
-    send({ type: 'console', level: 'error', text: `dispose: ${describe([error])}` });
+    disposeError = error;
   }
-  for (const url of urls) URL.revokeObjectURL(url);
-  send({ type: 'closed' });
+  for (const url of urls) nativeRevokeObjectURL(url);
+  if (disposeError !== null) {
+    send({ type: 'error', message: `dispose: ${describe([disposeError])}` });
+  } else {
+    send({ type: 'closed' });
+  }
   port.close();
 }

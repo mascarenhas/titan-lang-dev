@@ -2,8 +2,8 @@
 // the compiler Worker, the console runner Workers and the preview frames.
 
 import type {
-  Engine, EngineRequestError, Image, Op, Operations, PlaygroundManifest, Progress, Project, Reply, Request, RunEvent,
-  RunOptions,
+  Engine, EngineRequestError, GeneratedBindings, Image, Op, Operations, PlaygroundManifest, Progress, Project, Reply,
+  Request, RunEvent, RunOptions,
 } from '../types.ts';
 import { AssetManager, MAX_WIRE_BYTES, readBoundedMax, validateManifestStructure } from './assets.ts';
 import { buildBundle } from './bundle.ts';
@@ -11,11 +11,12 @@ import { startPreview, type ThreeSources } from './preview.ts';
 import type { RunnerEvent, RunnerStart } from './runner-worker.ts';
 import { decodeShare, encodeShare, SHARE_WARN_BYTES } from './share.ts';
 import virtualProcessSource from './virtual-process.js?raw';
+import { isValidGeneratedBindings } from './paths.ts';
 
 export { decodeShare, encodeShare, SHARE_WARN_BYTES };
-export { pathProblem, projectProblem } from './paths.ts';
+export { hasDtsFiles, isCompilerSourcePath, isDtsPath, isTitanPath, isValidGeneratedBindings, pathProblem, projectProblem, unsupportedDtsImports } from './paths.ts';
 /** The assets each tier loads eagerly, for progress denominators (byte totals come from the manifest). */
-export { TIER1_PATHS, TIER2_PATHS } from './toolchain.ts';
+export { compilerSources, TIER1_PATHS, TIER2_PATHS } from './toolchain.ts';
 
 export const MANIFEST_URL = '/play/playground-assets.json';
 const PRODUCTION_BASE = 'https://cdn.titan-lang.dev/playground/';
@@ -64,14 +65,23 @@ function pageAssets(onProgress: (event: Progress) => void = () => {}): Promise<A
 
 const text = new TextDecoder();
 
-async function threeSources(): Promise<ThreeSources> {
-  const assets = await pageAssets();
-  const [module, core] = await Promise.all([assets.bytes('vendor/three.module.js'), assets.bytes('vendor/three.core.js')]);
-  return { module: text.decode(module), core: text.decode(core) };
+let threeSourcesPromise: Promise<ThreeSources> | null = null;
+
+function threeSources(): Promise<ThreeSources> {
+  threeSourcesPromise ??= pageAssets().then(async assets => {
+    const [module, core] = await Promise.all([assets.bytes('vendor/three.module.js'), assets.bytes('vendor/three.core.js')]);
+    return { module: text.decode(module), core: text.decode(core) };
+  });
+  threeSourcesPromise.catch(() => { threeSourcesPromise = null; });
+  return threeSourcesPromise;
 }
 
 /** The deployable zip of `image`, the exact build of `project`. */
-export async function exportBundle(project: Project, image: Image): Promise<Blob> {
+export async function exportBundle(
+  project: Project,
+  image: Image,
+  generatedBindings: GeneratedBindings | null = null,
+): Promise<Blob> {
   const assets = await pageAssets();
   return buildBundle(project, image, {
     three: async () => {
@@ -88,7 +98,7 @@ export async function exportBundle(project: Project, image: Image): Promise<Blob
       }
       return readBoundedMax(response, MAX_WIRE_BYTES, `/play/data/${name}`);
     },
-  });
+  }, generatedBindings);
 }
 
 function requestError(reply: Extract<Reply, { ok: false }>): EngineRequestError {
@@ -248,9 +258,18 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
     return handle;
   }
 
-  /** A preview frame; with bindings.js it first loads the verified Three graph. */
+  /** A preview frame; loads the verified Three graph when custom bindings or `.d.ts` imports need it. */
   function runPreview(options: RunOptions, env: Record<string, string>, stdin: Uint8Array | undefined): { stop(): void } {
     const bindings = options.project.files['bindings.js'] ?? null;
+    const requiresDts = Object.keys(options.project.files).some(path => path.endsWith('.d.ts'));
+    const rawGen = options.build.generatedBindings ?? null;
+    if (!isValidGeneratedBindings(rawGen, requiresDts)) {
+      options.onEvent({ type: 'error', message: 'build generatedBindings does not match project .d.ts policy' });
+      options.onEvent({ type: 'stopped' });
+      return { stop() {} };
+    }
+    const generatedBindings = requiresDts && rawGen ? rawGen.combined : null;
+    const needsThree = bindings !== null || (requiresDts && (rawGen?.imports.includes('three') ?? false));
     let inner: { stop(): void } | null = null;
     let stopped = false;
     const handle = {
@@ -261,10 +280,11 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
         else options.onEvent({ type: 'stopped' });
       },
     };
-    (bindings === null ? Promise.resolve(null) : threeSources()).then(three => {
+    (needsThree ? threeSources() : Promise.resolve(null)).then(three => {
       if (stopped) return;
       inner = startPreview({
-        mount: options.preview, image: options.build.image, bindings, three, mode: options.project.previewMode, env, stdin,
+        mount: options.preview, image: options.build.image, bindings, generatedBindings, three,
+        mode: options.project.previewMode, env, stdin,
         onEvent: event => {
           if (event.type === 'stopped') stopped = true;
           options.onEvent(event);
@@ -291,8 +311,12 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
         if (event.type === 'stopped' && handle) live.delete(handle);
         if (!disposed) options.onEvent(event);
       };
-      // A project with bindings.js always runs in the opaque frame.
-      handle = 'bindings.js' in options.project.files || options.project.previewMode !== 'console' ?
+      // A project with bindings.js, generated `.d.ts` bindings, or non-console mode runs in the opaque frame.
+      const usesFrame = 'bindings.js' in options.project.files ||
+        Boolean(options.build.generatedBindings?.combined) ||
+        Object.keys(options.project.files).some(path => path.endsWith('.d.ts')) ||
+        options.project.previewMode !== 'console';
+      handle = usesFrame ?
         runPreview({ ...options, onEvent }, env, stdin) : runConsole({ ...options, onEvent }, env, stdin);
       live.add(handle);
       return handle;

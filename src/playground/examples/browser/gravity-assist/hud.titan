@@ -1,12 +1,11 @@
 -- HUD DOM construction, scoped observatory CSS, mission controls, live thruster
--- indicator, keyboard-operable Help overlay, and clean DOM teardown in Titan.
+-- indicator, keyboard-operable Help overlay, and clean LIFO DOM teardown via
+-- `dom.d.ts` and `browser.HandleScope`.
 
 local browser = import "browser"
+local dom = import "dom"
 local strings = import "string"
 local orbit = import "orbit"
-
-local type Value = browser.BrowserValue
-local type Handle = browser.BrowserHandle
 
 local const SCOPED_CSS: string = [[
 .ga-topbar,.ga-note,.ga-controls{width:100%;max-width:640px;box-sizing:border-box;}
@@ -61,6 +60,8 @@ local const CANVAS_CSS: string =
   "border-radius:6px;border:1px solid rgba(226,216,152,0.22);background:#060807;" ..
   "outline:none;cursor:grab;touch-action:none;"
 
+local const FOCUS_OPTS = dom.FocusOptions { prevent_scroll = true }
+
 local const HELP_LINES: const {string} = {
   "Space / B or Burn +Δv: Prograde thrust (+Δv, gold exhaust plume)",
   "Shift / X or Retro -Δv: Retrograde brake (-Δv, orange exhaust plume)",
@@ -72,167 +73,135 @@ local const HELP_LINES: const {string} = {
   "? key or ? Help: Toggle this help dialog (Escape stops playground run)",
 }
 
-local function expect_handle(v: Value, label: string): Handle
-  case v
-  when is_handle(h) then return h
-  else raise "expected JS handle from " .. label
-  end
-end
-
-local function expect_bool(v: Value): boolean
-  case v
-  when is_boolean(b) then return b
-  else return false
-  end
-end
-
-local function close_handles(list: {Handle})
-  for i = #list, 1, -1 do
-    list[i]:close()
-  end
-end
-
-local function bind_list(list: {Handle}, name: string): Handle
-  local const h = browser.binding(name)
-  list[#list + 1] = h
-  return h
-end
-
 local record DomBuilder
-  const handles: {Handle}
-  const b_create: Handle
-  const b_text: Handle
-  const b_attr: Handle
-  const b_prop_str: Handle
-  const b_append: Handle
+  const scope: browser.HandleScope
+  const doc: dom.Document
 end
 
-local function DomBuilder:el(tag: string, cls: string?): Handle
-  local const node = expect_handle(self.b_create:call(Value.is_string(tag)), "dom_create")
-  self.handles[#self.handles + 1] = node
-  if cls then self.b_attr:call(Value.is_handle(node), Value.is_string("class"), Value.is_string(cls)) end
+local function DomBuilder:el(tag: string, cls: string?): dom.HTMLElement
+  const node = self.doc:create_element(tag)
+  self.scope:track_handle(node:raw_handle())
+  if cls ~= nil then node:set_attribute("class", cls) end
   return node
 end
 
-local function DomBuilder:btn(label: string, control: string, cls: string): Handle
-  local const b = self:el("button", cls)
-  self.b_attr:call(Value.is_handle(b), Value.is_string("type"), Value.is_string("button"))
-  self.b_attr:call(Value.is_handle(b), Value.is_string("data-control"), Value.is_string(control))
-  self.b_text:call(Value.is_handle(b), Value.is_string(label))
+local function DomBuilder:btn(label: string, control: string, cls: string): dom.HTMLElement
+  const b = self:el("button", cls)
+  b:set_attribute("type", "button")
+  b:set_attribute("data-control", control)
+  b:set_text_content(label)
   return b
 end
 
 local record SliderDom
-  const input: Handle
-  const val_span: Handle
+  const input: dom.HTMLInputElement
+  const val_span: dom.HTMLElement
   const unit: string
   const decimals: boolean
 end
 
-local function DomBuilder:add_slider(parent: Handle, param: string, label: string,
-                                     lo: string, hi: string, step: string,
-                                     init_v: string, unit: string, decimals: boolean): SliderDom
-  local const wrap = self:el("label", "ga-slider-label")
-  local const head = self:el("span", "ga-slider-head")
-  local const lbl = self:el("span", nil)
-  self.b_text:call(Value.is_handle(lbl), Value.is_string(label))
-  local const val_span = self:el("strong", "ga-slider-val")
-  self.b_text:call(Value.is_handle(val_span), Value.is_string(init_v .. unit))
-  self.b_append:call(Value.is_handle(head), Value.is_handle(lbl))
-  self.b_append:call(Value.is_handle(head), Value.is_handle(val_span))
+local function DomBuilder:add_slider(
+  parent: dom.HTMLElement, param: string, label: string,
+  lo: string, hi: string, step: string,
+  init_v: string, unit: string, decimals: boolean
+): SliderDom
+  const wrap = self:el("label", "ga-slider-label")
+  const head = self:el("span", "ga-slider-head")
+  const lbl = self:el("span", nil)
+  lbl:set_text_content(label)
+  const val_span = self:el("strong", "ga-slider-val")
+  val_span:set_text_content(init_v .. unit)
+  head:append(lbl)
+  head:append(val_span)
 
-  local const input = self:el("input", "ga-slider-input")
-  self.b_attr:call(Value.is_handle(input), Value.is_string("type"), Value.is_string("range"))
-  self.b_attr:call(Value.is_handle(input), Value.is_string("data-param"), Value.is_string(param))
-  self.b_attr:call(Value.is_handle(input), Value.is_string("aria-label"), Value.is_string(label))
-  self.b_attr:call(Value.is_handle(input), Value.is_string("min"), Value.is_string(lo))
-  self.b_attr:call(Value.is_handle(input), Value.is_string("max"), Value.is_string(hi))
-  self.b_attr:call(Value.is_handle(input), Value.is_string("step"), Value.is_string(step))
-  self.b_prop_str:call(Value.is_handle(input), Value.is_string("value"), Value.is_string(init_v))
-  self.b_append:call(Value.is_handle(wrap), Value.is_handle(head))
-  self.b_append:call(Value.is_handle(wrap), Value.is_handle(input))
-  self.b_append:call(Value.is_handle(parent), Value.is_handle(wrap))
+  const input = self.doc:create_input()
+  self.scope:track_handle(input:raw_handle())
+  input:set_attribute("class", "ga-slider-input")
+  input:set_attribute("type", "range")
+  input:set_attribute("data-param", param)
+  input:set_attribute("aria-label", label)
+  input:set_attribute("min", lo)
+  input:set_attribute("max", hi)
+  input:set_attribute("step", step)
+  input:set_value(init_v)
+  wrap:append(head)
+  wrap:append(input:as_html_element())
+  parent:append(wrap)
   return SliderDom(input, val_span, unit, decimals)
 end
 
-local function build_help_modal(db: DomBuilder, root: Handle): (Handle, Handle)
-  local const overlay = db:el("div", "ga-help-backdrop")
-  db.b_attr:call(Value.is_handle(overlay), Value.is_string("id"), Value.is_string("ga-help-modal"))
-  db.b_attr:call(Value.is_handle(overlay), Value.is_string("data-role"), Value.is_string("help-overlay"))
-  db.b_attr:call(Value.is_handle(overlay), Value.is_string("role"), Value.is_string("dialog"))
-  db.b_attr:call(Value.is_handle(overlay), Value.is_string("aria-modal"), Value.is_string("true"))
-  db.b_attr:call(Value.is_handle(overlay), Value.is_string("aria-label"), Value.is_string("Gravity Assist Help"))
-  db.b_attr:call(Value.is_handle(overlay), Value.is_string("aria-hidden"), Value.is_string("true"))
-  local const card = db:el("div", "ga-help-card")
-  local const head = db:el("div", "ga-help-head")
-  local const title = db:el("span", "ga-help-title")
-  db.b_text:call(Value.is_handle(title), Value.is_string("3D Gravity Assist — Mission Guide & Controls"))
-  local const close_btn = db:btn("Close", "help-close", "ga-btn ga-btn-accent")
-  db.b_append:call(Value.is_handle(head), Value.is_handle(title))
-  db.b_append:call(Value.is_handle(head), Value.is_handle(close_btn))
+local function build_help_modal(db: DomBuilder, root: dom.HTMLElement): (dom.HTMLElement, dom.HTMLElement)
+  const overlay = db:el("div", "ga-help-backdrop")
+  overlay:set_attribute("id", "ga-help-modal")
+  overlay:set_attribute("data-role", "help-overlay")
+  overlay:set_attribute("role", "dialog")
+  overlay:set_attribute("aria-modal", "true")
+  overlay:set_attribute("aria-label", "Gravity Assist Help")
+  overlay:set_attribute("aria-hidden", "true")
+  const card = db:el("div", "ga-help-card")
+  const head = db:el("div", "ga-help-head")
+  const title = db:el("span", "ga-help-title")
+  title:set_text_content("3D Gravity Assist — Mission Guide & Controls")
+  const close_btn = db:btn("Close", "help-close", "ga-btn ga-btn-accent")
+  head:append(title)
+  head:append(close_btn)
 
-  local const intro = db:el("div", nil)
-  db.b_text:call(Value.is_handle(intro), Value.is_string(
+  const intro = db:el("div", nil)
+  intro:set_text_content(
     "Unpowered coasting impacts Titan (CAPTURED). Fire short prograde burns in flight, " ..
-    "slow time to 0.5x for precise burns, or tune Plan sliders to slingshot past Titan through the 3D Beacon Gate."))
+    "slow time to 0.5x for precise burns, or tune Plan sliders to slingshot past Titan through the 3D Beacon Gate.")
 
-  local const ul = db:el("ul", "ga-help-list")
+  const ul = db:el("ul", "ga-help-list")
   for i = 1, #HELP_LINES do
-    local const li = db:el("li", nil)
-    db.b_text:call(Value.is_handle(li), Value.is_string(HELP_LINES[i]))
-    db.b_append:call(Value.is_handle(ul), Value.is_handle(li))
+    const li = db:el("li", nil)
+    li:set_text_content(HELP_LINES[i])
+    ul:append(li)
   end
 
-  db.b_append:call(Value.is_handle(card), Value.is_handle(head))
-  db.b_append:call(Value.is_handle(card), Value.is_handle(intro))
-  db.b_append:call(Value.is_handle(card), Value.is_handle(ul))
-  db.b_append:call(Value.is_handle(overlay), Value.is_handle(card))
-  db.b_append:call(Value.is_handle(root), Value.is_handle(overlay))
+  card:append(head)
+  card:append(intro)
+  card:append(ul)
+  overlay:append(card)
+  db.scope:track_cleanup(function () overlay:remove() catch end)
+  root:append(overlay)
   return overlay, close_btn
 end
 
 record Hud
   local closed: boolean
   const reduced_motion: boolean
+  local const scope: browser.HandleScope
 
-  local const b_dom_set_text: Handle
-  local const b_dom_set_attr: Handle
-  local const b_dom_set_prop_str: Handle
-  local const b_dom_set_prop_bool: Handle
-  local const b_dom_set_css: Handle
-  local const b_dom_remove: Handle
-  local const b_dom_focus: Handle
+  const win: dom.Window
+  const doc: dom.Document
+  const canvas: dom.HTMLCanvasElement
+  const btn_preset1: dom.HTMLElement
+  const btn_preset2: dom.HTMLElement
+  const btn_preset3: dom.HTMLElement
+  const btn_launch: dom.HTMLElement
+  const btn_burn: dom.HTMLElement
+  const btn_retro: dom.HTMLElement
+  const btn_restart: dom.HTMLElement
+  const btn_speed: dom.HTMLElement
+  const btn_guide: dom.HTMLElement
+  const btn_follow: dom.HTMLElement
+  const btn_help: dom.HTMLElement
+  const btn_help_close: dom.HTMLElement
+  const btn_play: dom.HTMLElement?
+  const help_overlay: dom.HTMLElement
 
-  const canvas: Handle
-  const btn_preset1: Handle
-  const btn_preset2: Handle
-  const btn_preset3: Handle
-  const btn_launch: Handle
-  const btn_burn: Handle
-  const btn_retro: Handle
-  const btn_restart: Handle
-  const btn_speed: Handle
-  const btn_guide: Handle
-  const btn_follow: Handle
-  const btn_help: Handle
-  const btn_help_close: Handle
-  const btn_play: Handle?
+  const slider_angle: dom.HTMLInputElement
+  const slider_speed: dom.HTMLInputElement
+  const slider_pitch: dom.HTMLInputElement
+  const slider_phase: dom.HTMLInputElement
 
-  const slider_angle: Handle
-  const slider_speed: Handle
-  const slider_pitch: Handle
-  const slider_phase: Handle
-
-  local const hud_status: Handle
-  local const thruster_pill: Handle
-  local const note_text: Handle
-  local const best_badge: Handle
-  local const help_overlay: Handle
+  local const hud_status: dom.HTMLElement
+  local const thruster_pill: dom.HTMLElement
+  local const note_text: dom.HTMLElement
+  local const best_badge: dom.HTMLElement
   local const sliders: {SliderDom}
-  local const preset_btns: {Handle}
-  local const bg_elements: {Handle}
-  local const mounted_roots: {Handle}
-  local const owned_handles: {Handle}
+  local const preset_btns: {dom.HTMLElement}
+  local const bg_elements: {dom.HTMLElement}
   local help_open: boolean
   local play_removed: boolean
   local last_hud_text: string
@@ -244,265 +213,267 @@ record Hud
 end
 
 function Hud.open(): Hud
-  local const tmp: {Handle} = {}
-  local const retained: {Handle} = {}
-  local const handles: {Handle} = {}
-  local const mounted: {Handle} = {}
-
-  local const b_text = bind_list(retained, "dom_set_text")
-  local const b_attr = bind_list(retained, "dom_set_attr")
-  local const b_prop_str = bind_list(retained, "dom_set_prop_str")
-  local const b_prop_bool = bind_list(retained, "dom_set_prop_bool")
-  local const b_css = bind_list(retained, "dom_set_css")
-  local const b_remove = bind_list(retained, "dom_remove")
-  local const b_focus = bind_list(retained, "dom_focus")
-
+  const scope = browser.HandleScope(64)
   local ok = false
-  defer do
-    close_handles(tmp)
-    if not ok then
-      for i = #mounted, 1, -1 do b_remove:call(Value.is_handle(mounted[i])) end
-      close_handles(handles); close_handles(retained)
-    end
+  defer if not ok then scope:close() end
+
+  const win = dom.win()
+  scope:track_handle(win:raw_handle())
+  const doc = dom.doc()
+  scope:track_handle(doc:raw_handle())
+  const root = dom.root()
+  scope:track_handle(root:raw_handle())
+  const canvas = dom.canvas()
+  scope:track_handle(canvas:raw_handle())
+
+  local reduced = false
+  do
+    const mql = win:match_media("(prefers-reduced-motion: reduce)")
+    defer mql:close()
+    reduced = mql:matches()
+  catch
   end
 
-  local const b_root = bind_list(tmp, "host_root")
-  local const b_canvas = bind_list(tmp, "host_canvas")
-  local const b_reduced = bind_list(tmp, "host_reduced_motion")
-  local const b_create = bind_list(tmp, "dom_create")
-  local const b_append = bind_list(tmp, "dom_append")
-  local const b_prepend = bind_list(tmp, "dom_prepend")
+  const db = DomBuilder(scope, doc)
+  root:set_css_text(ROOT_CSS)
+  canvas:set_css_text(CANVAS_CSS)
+  canvas:set_attribute("tabindex", "0")
 
-  local const db = DomBuilder(handles, b_create, b_text, b_attr, b_prop_str, b_append)
-  local const root = expect_handle(b_root:call(), "host_root"); handles[#handles + 1] = root
-  local const canvas = expect_handle(b_canvas:call(), "host_canvas"); handles[#handles + 1] = canvas
-  local const reduced = expect_bool(b_reduced:call())
+  const style_el = db:el("style", nil)
+  style_el:set_text_content(SCOPED_CSS)
+  scope:track_cleanup(function () style_el:remove() catch end)
+  root:prepend(style_el)
 
-  b_css:call(Value.is_handle(root), Value.is_string(ROOT_CSS))
-  b_css:call(Value.is_handle(canvas), Value.is_string(CANVAS_CSS))
-  b_attr:call(Value.is_handle(canvas), Value.is_string("tabindex"), Value.is_string("0"))
+  const top_bar = db:el("div", "ga-topbar")
+  const hud_status = db:el("div", "ga-status")
+  hud_status:set_attribute("role", "status")
+  hud_status:set_attribute("aria-live", "polite")
+  hud_status:set_text_content("TITAN SLINGSHOT · INITIALIZING")
 
-  local const style_el = db:el("style", nil)
-  b_text:call(Value.is_handle(style_el), Value.is_string(SCOPED_CSS))
-  b_prepend:call(Value.is_handle(root), Value.is_handle(style_el))
-  mounted[#mounted + 1] = style_el
+  const preset_wrap = db:el("div", "ga-presets")
+  const btn_preset1 = db:btn("1 Slingshot", "preset1", "ga-btn")
+  const btn_preset2 = db:btn("2 Polar", "preset2", "ga-btn")
+  const btn_preset3 = db:btn("3 Brake", "preset3", "ga-btn")
+  preset_wrap:append(btn_preset1)
+  preset_wrap:append(btn_preset2)
+  preset_wrap:append(btn_preset3)
+  top_bar:append(hud_status)
+  top_bar:append(preset_wrap)
+  scope:track_cleanup(function () top_bar:remove() catch end)
+  root:prepend(top_bar)
 
-  local const top_bar = db:el("div", "ga-topbar")
-  local const hud_status = db:el("div", "ga-status")
-  b_attr:call(Value.is_handle(hud_status), Value.is_string("role"), Value.is_string("status"))
-  b_attr:call(Value.is_handle(hud_status), Value.is_string("aria-live"), Value.is_string("polite"))
-  b_text:call(Value.is_handle(hud_status), Value.is_string("TITAN SLINGSHOT · INITIALIZING"))
+  const note_line = db:el("div", "ga-note")
+  const note_left = db:el("div", "ga-note-left")
+  const thruster_pill = db:el("span", "ga-thruster")
+  thruster_pill:set_attribute("data-role", "thruster-indicator")
+  thruster_pill:set_attribute("data-state", "idle")
+  thruster_pill:set_text_content("THRUST: IDLE")
 
-  local const preset_wrap = db:el("div", "ga-presets")
-  local const btn_preset1 = db:btn("1 Slingshot", "preset1", "ga-btn")
-  local const btn_preset2 = db:btn("2 Polar", "preset2", "ga-btn")
-  local const btn_preset3 = db:btn("3 Brake", "preset3", "ga-btn")
-  b_append:call(Value.is_handle(preset_wrap), Value.is_handle(btn_preset1))
-  b_append:call(Value.is_handle(preset_wrap), Value.is_handle(btn_preset2))
-  b_append:call(Value.is_handle(preset_wrap), Value.is_handle(btn_preset3))
-  b_append:call(Value.is_handle(top_bar), Value.is_handle(hud_status))
-  b_append:call(Value.is_handle(top_bar), Value.is_handle(preset_wrap))
-  b_prepend:call(Value.is_handle(root), Value.is_handle(top_bar))
-  mounted[#mounted + 1] = top_bar
+  const note_text = db:el("span", nil)
+  note_text:set_attribute("data-role", "status-note")
+  note_text:set_text_content("Space/B burn · Shift/X retro · Arrows orbit camera · ? Help")
 
-  local const note_line = db:el("div", "ga-note")
-  local const note_left = db:el("div", "ga-note-left")
-  local const thruster_pill = db:el("span", "ga-thruster")
-  b_attr:call(Value.is_handle(thruster_pill), Value.is_string("data-role"), Value.is_string("thruster-indicator"))
-  b_attr:call(Value.is_handle(thruster_pill), Value.is_string("data-state"), Value.is_string("idle"))
-  b_text:call(Value.is_handle(thruster_pill), Value.is_string("THRUST: IDLE"))
+  const best_badge = db:el("span", "ga-best")
+  best_badge:set_text_content("BEST 0")
+  note_left:append(thruster_pill)
+  note_left:append(note_text)
+  note_line:append(note_left)
+  note_line:append(best_badge)
+  scope:track_cleanup(function () note_line:remove() catch end)
+  root:append(note_line)
 
-  local const note_text = db:el("span", nil)
-  b_attr:call(Value.is_handle(note_text), Value.is_string("data-role"), Value.is_string("status-note"))
-  b_text:call(Value.is_handle(note_text), Value.is_string("Space/B burn · Shift/X retro · Arrows orbit camera · ? Help"))
+  const controls_panel = db:el("div", "ga-controls")
+  const slider_row = db:el("div", "ga-sliders")
+  const s_angle = db:add_slider(slider_row, "angle", "Angle", "-25", "25", "1", "0", "°", false)
+  const s_speed = db:add_slider(slider_row, "speed", "Speed", "4.5", "6.2", "0.05", "4.60", "", true)
+  const s_pitch = db:add_slider(slider_row, "pitch", "3D Pitch", "-25", "25", "1", "4", "°", false)
+  const s_phase = db:add_slider(slider_row, "phase", "Titan φ", "0", "140", "1", "70", "°", false)
 
-  local const best_badge = db:el("span", "ga-best")
-  b_text:call(Value.is_handle(best_badge), Value.is_string("BEST 0"))
-  b_append:call(Value.is_handle(note_left), Value.is_handle(thruster_pill))
-  b_append:call(Value.is_handle(note_left), Value.is_handle(note_text))
-  b_append:call(Value.is_handle(note_line), Value.is_handle(note_left))
-  b_append:call(Value.is_handle(note_line), Value.is_handle(best_badge))
-  b_append:call(Value.is_handle(root), Value.is_handle(note_line))
-  mounted[#mounted + 1] = note_line
-
-  local const controls_panel = db:el("div", "ga-controls")
-  local const slider_row = db:el("div", "ga-sliders")
-  local const s_angle = db:add_slider(slider_row, "angle", "Angle", "-25", "25", "1", "0", "°", false)
-  local const s_speed = db:add_slider(slider_row, "speed", "Speed", "4.5", "6.2", "0.05", "4.60", "", true)
-  local const s_pitch = db:add_slider(slider_row, "pitch", "3D Pitch", "-25", "25", "1", "4", "°", false)
-  local const s_phase = db:add_slider(slider_row, "phase", "Titan φ", "0", "140", "1", "70", "°", false)
-
-  local const button_row = db:el("div", "ga-btn-row")
-  local btn_play: Handle? = nil
+  const button_row = db:el("div", "ga-btn-row")
+  local btn_play: dom.HTMLElement? = nil
   if reduced then
-    local const p = db:btn("▶ Play", "play", "ga-btn ga-btn-play")
-    b_append:call(Value.is_handle(button_row), Value.is_handle(p))
+    const p = db:btn("▶ Play", "play", "ga-btn ga-btn-play")
+    button_row:append(p)
     btn_play = p
   end
-  local const btn_launch = db:btn("▶ Launch", "launch", "ga-btn ga-btn-accent")
-  local const btn_burn = db:btn("▲ Burn +Δv", "burn", "ga-btn")
-  local const btn_retro = db:btn("◀ Retro -Δv", "retro", "ga-btn")
-  local const btn_restart = db:btn("↻ Plan", "restart", "ga-btn")
-  local const btn_speed = db:btn("Speed: 1x", "speed", "ga-btn")
-  local const btn_guide = db:btn("Guide: OFF", "guide", "ga-btn")
-  b_attr:call(Value.is_handle(btn_guide), Value.is_string("aria-pressed"), Value.is_string("false"))
-  local const btn_follow = db:btn("◎ Orbit Saturn", "follow", "ga-btn ga-btn-mint")
-  local const btn_help = db:btn("? Help", "help", "ga-btn")
-  b_attr:call(Value.is_handle(btn_help), Value.is_string("aria-expanded"), Value.is_string("false"))
-  b_attr:call(Value.is_handle(btn_help), Value.is_string("aria-controls"), Value.is_string("ga-help-modal"))
+  const btn_launch = db:btn("▶ Launch", "launch", "ga-btn ga-btn-accent")
+  const btn_burn = db:btn("▲ Burn +Δv", "burn", "ga-btn")
+  const btn_retro = db:btn("◀ Retro -Δv", "retro", "ga-btn")
+  const btn_restart = db:btn("↻ Plan", "restart", "ga-btn")
+  const btn_speed = db:btn("Speed: 1x", "speed", "ga-btn")
+  const btn_guide = db:btn("Guide: OFF", "guide", "ga-btn")
+  btn_guide:set_attribute("aria-pressed", "false")
+  const btn_follow = db:btn("◎ Orbit Saturn", "follow", "ga-btn ga-btn-mint")
+  const btn_help = db:btn("? Help", "help", "ga-btn")
+  btn_help:set_attribute("aria-expanded", "false")
+  btn_help:set_attribute("aria-controls", "ga-help-modal")
 
-  local const row_btns: {Handle} = {
+  const row_btns: {dom.HTMLElement} = {
     btn_launch, btn_burn, btn_retro, btn_restart, btn_speed, btn_guide, btn_follow, btn_help,
   }
   for i = 1, #row_btns do
-    b_append:call(Value.is_handle(button_row), Value.is_handle(row_btns[i]))
+    button_row:append(row_btns[i])
   end
-  b_append:call(Value.is_handle(controls_panel), Value.is_handle(slider_row))
-  b_append:call(Value.is_handle(controls_panel), Value.is_handle(button_row))
-  b_append:call(Value.is_handle(root), Value.is_handle(controls_panel))
-  mounted[#mounted + 1] = controls_panel
+  controls_panel:append(slider_row)
+  controls_panel:append(button_row)
+  scope:track_cleanup(function () controls_panel:remove() catch end)
+  root:append(controls_panel)
 
-  local help_overlay, btn_help_close = build_help_modal(db, root)
-  b_prop_bool:call(Value.is_handle(help_overlay), Value.is_string("inert"), Value.is_boolean(true))
-  b_css:call(Value.is_handle(help_overlay), Value.is_string("display:none;"))
-  mounted[#mounted + 1] = help_overlay
+  const help_overlay, btn_help_close = build_help_modal(db, root)
+  help_overlay:set_inert(true)
+  help_overlay:set_css_text("display:none;")
 
-  ok = true
-  return Hud {
-    closed = false, reduced_motion = reduced,
-    b_dom_set_text = b_text, b_dom_set_attr = b_attr,
-    b_dom_set_prop_str = b_prop_str, b_dom_set_prop_bool = b_prop_bool,
-    b_dom_set_css = b_css, b_dom_remove = b_remove, b_dom_focus = b_focus,
-    canvas = canvas, btn_preset1 = btn_preset1, btn_preset2 = btn_preset2, btn_preset3 = btn_preset3,
-    btn_launch = btn_launch, btn_burn = btn_burn, btn_retro = btn_retro, btn_restart = btn_restart,
-    btn_speed = btn_speed, btn_guide = btn_guide, btn_follow = btn_follow,
-    btn_help = btn_help, btn_help_close = btn_help_close, btn_play = btn_play,
-    slider_angle = s_angle.input, slider_speed = s_speed.input,
-    slider_pitch = s_pitch.input, slider_phase = s_phase.input,
-    hud_status = hud_status, thruster_pill = thruster_pill, note_text = note_text,
-    best_badge = best_badge, help_overlay = help_overlay,
+  const hud = Hud {
+    closed = false,
+    reduced_motion = reduced,
+    scope = scope,
+    win = win,
+    doc = doc,
+    canvas = canvas,
+    btn_preset1 = btn_preset1,
+    btn_preset2 = btn_preset2,
+    btn_preset3 = btn_preset3,
+    btn_launch = btn_launch,
+    btn_burn = btn_burn,
+    btn_retro = btn_retro,
+    btn_restart = btn_restart,
+    btn_speed = btn_speed,
+    btn_guide = btn_guide,
+    btn_follow = btn_follow,
+    btn_help = btn_help,
+    btn_help_close = btn_help_close,
+    btn_play = btn_play,
+    help_overlay = help_overlay,
+    slider_angle = s_angle.input,
+    slider_speed = s_speed.input,
+    slider_pitch = s_pitch.input,
+    slider_phase = s_phase.input,
+    hud_status = hud_status,
+    thruster_pill = thruster_pill,
+    note_text = note_text,
+    best_badge = best_badge,
     sliders = { s_angle, s_speed, s_pitch, s_phase },
     preset_btns = { btn_preset1, btn_preset2, btn_preset3 },
-    bg_elements = { top_bar, canvas, note_line, controls_panel },
-    mounted_roots = mounted, owned_handles = handles,
-    help_open = false, play_removed = false,
-    last_hud_text = "", last_thruster_state = "idle", last_thruster_text = "THRUST: IDLE",
-    last_note_text = "", last_best = -1, last_preset = -1,
+    bg_elements = { top_bar, canvas:as_html_element(), note_line, controls_panel },
+    help_open = false,
+    play_removed = false,
+    last_hud_text = "",
+    last_thruster_state = "idle",
+    last_thruster_text = "THRUST: IDLE",
+    last_note_text = "",
+    last_best = -1,
+    last_preset = -1,
   }
+  ok = true
+  return hud
 end
 
 function Hud:close()
   if self.closed then return end
   self.closed = true
   if self.help_open then
-    self.b_dom_set_prop_bool:call(Value.is_handle(self.canvas), Value.is_string("inert"), Value.is_boolean(false))
-    self.b_dom_set_attr:call(Value.is_handle(self.canvas), Value.is_string("aria-hidden"), Value.is_nil())
+    do self.canvas:set_inert(false) catch end
+    do self.canvas:remove_attribute("aria-hidden") catch end
   end
-  for i = #self.mounted_roots, 1, -1 do
-    self.b_dom_remove:call(Value.is_handle(self.mounted_roots[i]))
-  end
-  close_handles(self.owned_handles)
-  self.b_dom_set_text:close(); self.b_dom_set_attr:close()
-  self.b_dom_set_prop_str:close(); self.b_dom_set_prop_bool:close()
-  self.b_dom_set_css:close(); self.b_dom_remove:close(); self.b_dom_focus:close()
+  self.scope:close()
 end
 
-function Hud:focus_canvas() self.b_dom_focus:call(Value.is_handle(self.canvas)) end
+function Hud:focus_canvas() self.canvas:focus(FOCUS_OPTS) end
 function Hud:is_help_open(): boolean return self.help_open end
 
 function Hud:set_canvas_cursor(cursor: string)
-  self.b_dom_set_css:call(Value.is_handle(self.canvas), Value.is_string(CANVAS_CSS .. "cursor:" .. cursor .. ";"))
+  self.canvas:set_css_text(CANVAS_CSS .. "cursor:" .. cursor .. ";")
 end
 
 function Hud:dismiss_play_button()
   if self.play_removed then return end
-  local const p? = self.btn_play
-  if p then self.play_removed = true; self.b_dom_remove:call(Value.is_handle(p)) end
+  const p? = self.btn_play
+  if p ~= nil then self.play_removed = true; do p:remove() catch end end
 end
 
 function Hud:sync_sliders(plan: orbit.MissionPlan)
-  local const vals: {float} = { plan.angle_deg, plan.speed, plan.pitch_deg, plan.titan_phase_deg }
+  const vals: {float} = { plan.angle_deg, plan.speed, plan.pitch_deg, plan.titan_phase_deg }
   for i = 1, #self.sliders do
-    local const s = self.sliders[i]
-    local const formatted = s.decimals and strings.format("%.2f", vals[i]) or strings.format("%.0f", vals[i])
-    self.b_dom_set_prop_str:call(Value.is_handle(s.input), Value.is_string("value"), Value.is_string(formatted))
-    self.b_dom_set_text:call(Value.is_handle(s.val_span), Value.is_string(formatted .. s.unit))
+    const s = self.sliders[i]
+    const formatted = s.decimals and strings.format("%.2f", vals[i]) or strings.format("%.0f", vals[i])
+    s.input:set_value(formatted)
+    s.val_span:set_text_content(formatted .. s.unit)
   end
 end
 
 function Hud:update_slider_label(index: integer, val: float)
-  local const s = self.sliders[index]
-  local const formatted = s.decimals and strings.format("%.2f", val) or strings.format("%.0f", val)
-  self.b_dom_set_text:call(Value.is_handle(s.val_span), Value.is_string(formatted .. s.unit))
+  const s = self.sliders[index]
+  const formatted = s.decimals and strings.format("%.2f", val) or strings.format("%.0f", val)
+  s.val_span:set_text_content(formatted .. s.unit)
 end
 
 function Hud:set_active_preset(preset_id: integer)
   if preset_id == self.last_preset then return end
   self.last_preset = preset_id
   for i = 1, #self.preset_btns do
-    local const cls = i == preset_id and "ga-btn ga-btn-accent" or "ga-btn"
-    self.b_dom_set_attr:call(Value.is_handle(self.preset_btns[i]), Value.is_string("class"), Value.is_string(cls))
+    const cls = i == preset_id and "ga-btn ga-btn-accent" or "ga-btn"
+    self.preset_btns[i]:set_attribute("class", cls)
   end
 end
 
 function Hud:set_speed_label(label: string)
-  self.b_dom_set_text:call(Value.is_handle(self.btn_speed), Value.is_string("Speed: " .. label))
+  self.btn_speed:set_text_content("Speed: " .. label)
 end
 
 function Hud:set_guide_enabled(on: boolean)
-  self.b_dom_set_text:call(Value.is_handle(self.btn_guide), Value.is_string(on and "Guide: ON" or "Guide: OFF"))
-  self.b_dom_set_attr:call(Value.is_handle(self.btn_guide), Value.is_string("aria-pressed"), Value.is_string(on and "true" or "false"))
-  self.b_dom_set_attr:call(Value.is_handle(self.btn_guide), Value.is_string("class"), Value.is_string(on and "ga-btn ga-btn-mint" or "ga-btn"))
+  self.btn_guide:set_text_content(on and "Guide: ON" or "Guide: OFF")
+  self.btn_guide:set_attribute("aria-pressed", on and "true" or "false")
+  self.btn_guide:set_attribute("class", on and "ga-btn ga-btn-mint" or "ga-btn")
 end
 
 function Hud:set_follow_enabled(on: boolean)
-  self.b_dom_set_text:call(Value.is_handle(self.btn_follow), Value.is_string(on and "◎ Follow Probe" or "◎ Orbit Saturn"))
+  self.btn_follow:set_text_content(on and "◎ Follow Probe" or "◎ Orbit Saturn")
 end
 
 function Hud:set_help_open(open: boolean, return_to_canvas: boolean)
   if open == self.help_open then return end
   self.help_open = open
   for i = 1, #self.bg_elements do
-    local const bg = self.bg_elements[i]
-    self.b_dom_set_prop_bool:call(Value.is_handle(bg), Value.is_string("inert"), Value.is_boolean(open))
-    self.b_dom_set_attr:call(Value.is_handle(bg), Value.is_string("aria-hidden"),
-      open and Value.is_string("true") or Value.is_nil())
+    const bg = self.bg_elements[i]
+    bg:set_inert(open)
+    if open then bg:set_attribute("aria-hidden", "true") else bg:remove_attribute("aria-hidden") end
   end
-  self.b_dom_set_prop_bool:call(Value.is_handle(self.help_overlay), Value.is_string("inert"), Value.is_boolean(not open))
-  self.b_dom_set_css:call(Value.is_handle(self.help_overlay), Value.is_string(open and "display:flex;" or "display:none;"))
-  self.b_dom_set_attr:call(Value.is_handle(self.help_overlay), Value.is_string("aria-hidden"), Value.is_string(open and "false" or "true"))
-  self.b_dom_set_attr:call(Value.is_handle(self.btn_help), Value.is_string("aria-expanded"), Value.is_string(open and "true" or "false"))
+  self.help_overlay:set_inert(not open)
+  self.help_overlay:set_css_text(open and "display:flex;" or "display:none;")
+  self.help_overlay:set_attribute("aria-hidden", open and "false" or "true")
+  self.btn_help:set_attribute("aria-expanded", open and "true" or "false")
   if open then
-    self.b_dom_focus:call(Value.is_handle(self.btn_help_close))
+    self.btn_help_close:focus(FOCUS_OPTS)
+  elseif return_to_canvas then
+    self.canvas:focus(FOCUS_OPTS)
   else
-    self.b_dom_focus:call(Value.is_handle(return_to_canvas and self.canvas or self.btn_help))
+    self.btn_help:focus(FOCUS_OPTS)
   end
 end
 
 function Hud:set_thruster(state: string, text: string)
   if state ~= self.last_thruster_state then
     self.last_thruster_state = state
-    self.b_dom_set_attr:call(Value.is_handle(self.thruster_pill), Value.is_string("data-state"), Value.is_string(state))
+    self.thruster_pill:set_attribute("data-state", state)
   end
   if text ~= self.last_thruster_text then
     self.last_thruster_text = text
-    self.b_dom_set_text:call(Value.is_handle(self.thruster_pill), Value.is_string(text))
+    self.thruster_pill:set_text_content(text)
   end
 end
 
 function Hud:set_telemetry(hud_text: string, best: integer, note: string)
   if hud_text ~= self.last_hud_text then
     self.last_hud_text = hud_text
-    self.b_dom_set_text:call(Value.is_handle(self.hud_status), Value.is_string(hud_text))
-    self.b_dom_set_attr:call(Value.is_handle(self.canvas), Value.is_string("aria-label"),
-      Value.is_string("3D Gravity Assist Simulator: " .. hud_text))
+    self.hud_status:set_text_content(hud_text)
+    self.canvas:set_attribute("aria-label", "3D Gravity Assist Simulator: " .. hud_text)
   end
   if best ~= self.last_best then
     self.last_best = best
-    self.b_dom_set_text:call(Value.is_handle(self.best_badge), Value.is_string("BEST " .. best))
+    self.best_badge:set_text_content("BEST " .. best)
   end
   if note ~= self.last_note_text then
     self.last_note_text = note
-    self.b_dom_set_text:call(Value.is_handle(self.note_text), Value.is_string(note))
+    self.note_text:set_text_content(note)
   end
 end

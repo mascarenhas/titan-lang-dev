@@ -1,6 +1,9 @@
 --- Mini-React in Titan: virtual DOM diffing, hooks, and named-argument elements.
+-- Uses `dom.d.ts` (compiled directly by `titanc`), `browser.listen_dom_events`,
+-- and `browser.HandleScope` — zero handwritten `bindings.js`.
 local async = import "async"
 local browser = import "browser"
+local dom = import "dom"
 local iteration = import "iteration"
 local styles = import "styles"
 
@@ -38,78 +41,11 @@ union VNode
   )
 end
 
--- Exact 12 raw host DOM binding handles acquired once per `render` session.
-local record Dom
-  const root: browser.BrowserHandle
-  const element: browser.BrowserHandle
-  const text: browser.BrowserHandle
-  const set_text: browser.BrowserHandle
-  const set_attr: browser.BrowserHandle
-  const remove_attr: browser.BrowserHandle
-  const set_prop_str: browser.BrowserHandle
-  const set_prop_bool: browser.BrowserHandle
-  const insert: browser.BrowserHandle
-  const remove: browser.BrowserHandle
-  const clear: browser.BrowserHandle
-  const event: browser.BrowserHandle
-end
-
-local function Dom.open(): Dom
-  local ok = false
-  const opened: {browser.BrowserHandle} = {}
-  defer if not ok then
-    for i = #opened, 1, -1 do opened[i]:close() end
-  end
-  const track = function (h: browser.BrowserHandle): browser.BrowserHandle
-    opened[#opened + 1] = h
-    return h
-  end
-
-  const root = track(browser.binding("dom_root"))
-  const element = track(browser.binding("dom_element"))
-  const text = track(browser.binding("dom_text"))
-  const set_text = track(browser.binding("dom_set_text"))
-  const set_attr = track(browser.binding("dom_set_attr"))
-  const remove_attr = track(browser.binding("dom_remove_attr"))
-  const set_prop_str = track(browser.binding("dom_set_prop_str"))
-  const set_prop_bool = track(browser.binding("dom_set_prop_bool"))
-  const insert = track(browser.binding("dom_insert"))
-  const remove = track(browser.binding("dom_remove"))
-  const clear = track(browser.binding("dom_clear"))
-  const event = track(browser.binding("dom_event"))
-  ok = true
-  return Dom(
-    root, element, text, set_text, set_attr, remove_attr,
-    set_prop_str, set_prop_bool, insert, remove, clear, event
-  )
-end
-
-local function Dom:close()
-  self.root:close()
-  self.element:close()
-  self.text:close()
-  self.set_text:close()
-  self.set_attr:close()
-  self.remove_attr:close()
-  self.set_prop_str:close()
-  self.set_prop_bool:close()
-  self.insert:close()
-  self.remove:close()
-  self.clear:close()
-  self.event:close()
-end
-
-local function expect_handle(v: Value): browser.BrowserHandle
-  case v
-  when is_handle(handle) then return handle
-  end
-  raise "expected a DOM BrowserHandle from bindings.js"
-end
-
 local function string_or_empty(v: Value): string
   case v
   when is_string(text) then return text
   when is_handle(handle) then handle:close()
+  else
   end
   return ""
 end
@@ -118,80 +54,79 @@ local function bool_or_false(v: Value): boolean
   case v
   when is_boolean(flag) then return flag
   when is_handle(handle) then handle:close()
+  else
   end
   return false
 end
 
+local function safe_remove_child(parent: dom.Node, child: dom.Node)
+  const current_parent? = child:parent_node()
+  if current_parent ~= nil then
+    defer current_parent:close()
+    do parent:remove_child(child) catch end
+  end
+end
+
 -- Titan-mounted application shell (`<style>`, `.mr-stage`, `.mr-app`, `.mr-status`).
 local record Shell
-  const host_root: browser.BrowserHandle
-  const style_el: browser.BrowserHandle
-  const stage_el: browser.BrowserHandle
-  const app_root: browser.BrowserHandle
-  const status_text: browser.BrowserHandle
-  const handles: {browser.BrowserHandle}
+  const scope: browser.HandleScope
+  const app_root: dom.HTMLElement
+  const status_text: dom.Text
 end
 
-local function Shell.mount(dom: Dom): Shell
+local function Shell.mount(document: dom.Document): Shell
+  const scope = browser.HandleScope(10)
   local ok = false
-  const handles: {browser.BrowserHandle} = {}
-  local host_root_ref: browser.BrowserHandle? = nil
-  local style_attached: browser.BrowserHandle? = nil
-  local stage_attached: browser.BrowserHandle? = nil
-  defer if not ok then
-    const hr? = host_root_ref
-    if hr ~= nil then
-      const stg? = stage_attached
-      if stg ~= nil then dom.remove:call(Value.is_handle(hr), Value.is_handle(stg)) catch end
-      const sty? = style_attached
-      if sty ~= nil then dom.remove:call(Value.is_handle(hr), Value.is_handle(sty)) catch end
-    end
-    for i = #handles, 1, -1 do handles[i]:close() end
-  end
-  const track = function (h: browser.BrowserHandle): browser.BrowserHandle
-    handles[#handles + 1] = h
-    return h
-  end
-  const nil_v = Value.is_nil()
+  defer if not ok then scope:close() end
 
-  const host_root = track(expect_handle(dom.root:call()))
-  host_root_ref = host_root
+  const stage_host = dom.root()
+  scope:track_handle(stage_host:raw_handle())
 
-  const style_el = track(expect_handle(dom.element:call(Value.is_string("style"))))
-  const style_text = track(expect_handle(dom.text:call(Value.is_string(styles.CSS))))
-  dom.insert:call(Value.is_handle(style_el), Value.is_handle(style_text), nil_v)
+  const style_el = document:create_element("style")
+  scope:track_handle(style_el:raw_handle())
+  const style_text = document:create_text_node(styles.CSS)
+  scope:track_handle(style_text:raw_handle())
+  style_el:insert_before(style_text:as_node(), nil)
 
-  const stage_el = track(expect_handle(dom.element:call(Value.is_string("div"))))
-  dom.set_attr:call(Value.is_handle(stage_el), Value.is_string("class"), Value.is_string("mr-stage"))
+  const stage_el = document:create_element("div")
+  scope:track_handle(stage_el:raw_handle())
+  stage_el:set_attribute("class", "mr-stage")
 
-  const app_root = track(expect_handle(dom.element:call(Value.is_string("div"))))
-  dom.set_attr:call(Value.is_handle(app_root), Value.is_string("class"), Value.is_string("mr-app"))
+  const app_root = document:create_element("div")
+  scope:track_handle(app_root:raw_handle())
+  app_root:set_attribute("class", "mr-app")
 
-  const status_el = track(expect_handle(dom.element:call(Value.is_string("div"))))
-  dom.set_attr:call(Value.is_handle(status_el), Value.is_string("class"), Value.is_string("mr-status"))
-  dom.set_attr:call(Value.is_handle(status_el), Value.is_string("role"), Value.is_string("status"))
-  dom.set_attr:call(Value.is_handle(status_el), Value.is_string("aria-live"), Value.is_string("polite"))
-  const status_text = track(expect_handle(dom.text:call(Value.is_string(""))))
-  dom.insert:call(Value.is_handle(status_el), Value.is_handle(status_text), nil_v)
+  const status_el = document:create_element("div")
+  scope:track_handle(status_el:raw_handle())
+  status_el:set_attribute("class", "mr-status")
+  status_el:set_attribute("role", "status")
+  status_el:set_attribute("aria-live", "polite")
+  const status_text = document:create_text_node("")
+  scope:track_handle(status_text:raw_handle())
+  status_el:insert_before(status_text:as_node(), nil)
 
-  dom.insert:call(Value.is_handle(stage_el), Value.is_handle(app_root), nil_v)
-  dom.insert:call(Value.is_handle(stage_el), Value.is_handle(status_el), nil_v)
-  dom.insert:call(Value.is_handle(host_root), Value.is_handle(style_el), nil_v)
-  style_attached = style_el
-  dom.insert:call(Value.is_handle(host_root), Value.is_handle(stage_el), nil_v)
-  stage_attached = stage_el
+  stage_el:insert_before(app_root:as_node(), nil)
+  stage_el:insert_before(status_el:as_node(), nil)
 
+  -- Register DOM detachment cleanups before attaching so partial failure always detaches.
+  scope:track_cleanup(function ()
+    safe_remove_child(stage_host:as_node(), style_el:as_node())
+  end)
+  stage_host:insert_before(style_el:as_node(), nil)
+
+  scope:track_cleanup(function ()
+    do stage_el:replace_children() catch end
+    safe_remove_child(stage_host:as_node(), stage_el:as_node())
+  end)
+  stage_host:insert_before(stage_el:as_node(), nil)
+
+  const shell = Shell(scope, app_root, status_text)
   ok = true
-  return Shell(host_root, style_el, stage_el, app_root, status_text, handles)
+  return shell
 end
 
-local function Shell:close(dom: Dom)
-  do dom.clear:call(Value.is_handle(self.stage_el)) catch end
-  do dom.remove:call(Value.is_handle(self.host_root), Value.is_handle(self.stage_el)) catch end
-  do dom.remove:call(Value.is_handle(self.host_root), Value.is_handle(self.style_el)) catch end
-  for i = #self.handles, 1, -1 do
-    self.handles[i]:close()
-  end
+local function Shell:close()
+  self.scope:close()
 end
 
 -- Mounted DOM tree mirrored alongside the active `VNode` tree.
@@ -202,7 +137,9 @@ local record ActiveListener
 end
 
 local record Mounted
-  const dom: browser.BrowserHandle
+  const node: dom.Node
+  const elem: dom.HTMLElement?
+  const text_node: dom.Text?
   vnode: VNode
   const listeners: {string: ActiveListener}
   const children: {Mounted}
@@ -228,8 +165,7 @@ local record PendingEffect
 end
 
 -- Session-scoped hook, event, and reconciliation state.
-local active_dom: Dom? = nil
-local active_status_text: browser.BrowserHandle? = nil
+local active_status_text: dom.Text? = nil
 local last_status_message: string? = nil
 local hook_cursor = 1
 local hook_values: {value} = {}
@@ -259,7 +195,6 @@ local function schedule_render()
 end
 
 local function reset_session()
-  active_dom = nil
   active_status_text = nil
   last_status_message = nil
   hook_cursor = 1
@@ -450,11 +385,10 @@ end
 
 --- Update the preview footer status line (typically called from `useEffect`).
 function set_status(message: string)
-  const dom? = active_dom
   const status_text? = active_status_text
-  if dom ~= nil and status_text ~= nil and last_status_message ~= message then
+  if status_text ~= nil and last_status_message ~= message then
     last_status_message = message
-    dom.set_text:call(Value.is_handle(status_text), Value.is_string(message))
+    status_text:set_node_value(message)
   end
 end
 
@@ -472,66 +406,94 @@ local function prop_map(props: {Prop}): {string: string}
   return map
 end
 
-local function apply_prop(dom: Dom, mounted: Mounted, name: string, val: string): integer
-  const node_v = Value.is_handle(mounted.dom)
+local function set_disabled_prop(elem: dom.HTMLElement, flag: boolean)
+  const inp? = dom.HTMLInputElement.from_html_element(elem)
+  if inp ~= nil then
+    inp:set_disabled(flag)
+    return
+  end
+  const btn? = dom.HTMLButtonElement.from_html_element(elem)
+  if btn ~= nil then
+    btn:set_disabled(flag)
+  end
+end
+
+local function apply_prop(mounted: Mounted, name: string, val: string): integer
+  const elem? = mounted.elem
+  if elem == nil then return 0 end
   if name == "value" then
     if mounted.dom_value == val then return 0 end
     mounted.dom_value = val
-    dom.set_prop_str:call(node_v, Value.is_string("value"), Value.is_string(val))
+    const inp? = dom.HTMLInputElement.from_html_element(elem)
+    if inp ~= nil then inp:set_value(val) end
     return 1
   elseif name == "checked" then
     const flag = val == "true"
     if mounted.dom_checked == flag then return 0 end
     mounted.dom_checked = flag
-    dom.set_prop_bool:call(node_v, Value.is_string("checked"), Value.is_boolean(flag))
+    const inp? = dom.HTMLInputElement.from_html_element(elem)
+    if inp ~= nil then inp:set_checked(flag) end
     return 1
   elseif name == "disabled" then
-    dom.set_prop_bool:call(node_v, Value.is_string("disabled"), Value.is_boolean(val == "true"))
+    set_disabled_prop(elem, val == "true")
     return 1
   else
     if name == "type" then mounted.is_checkbox = (val == "checkbox") end
-    dom.set_attr:call(node_v, Value.is_string(name), Value.is_string(val))
+    elem:set_attribute(name, val)
     return 1
   end
 end
 
-local function clear_prop(dom: Dom, mounted: Mounted, name: string)
-  const node_v = Value.is_handle(mounted.dom)
+local function clear_prop(mounted: Mounted, name: string)
+  const elem? = mounted.elem
+  if elem == nil then return end
   if name == "value" then
     mounted.dom_value = ""
-    dom.set_prop_str:call(node_v, Value.is_string("value"), Value.is_string(""))
+    const inp? = dom.HTMLInputElement.from_html_element(elem)
+    if inp ~= nil then inp:set_value("") end
   elseif name == "checked" then
     mounted.dom_checked = false
-    dom.set_prop_bool:call(node_v, Value.is_string("checked"), Value.is_boolean(false))
+    const inp? = dom.HTMLInputElement.from_html_element(elem)
+    if inp ~= nil then inp:set_checked(false) end
   elseif name == "disabled" then
-    dom.set_prop_bool:call(node_v, Value.is_string("disabled"), Value.is_boolean(false))
+    set_disabled_prop(elem, false)
   else
     if name == "type" then mounted.is_checkbox = false end
-    dom.remove_attr:call(node_v, Value.is_string(name))
+    elem:remove_attribute(name)
   end
 end
 
 local function attach_listener(
-  dom: Dom,
   mounted: Mounted,
   event_name: string,
   handler: EventHandler
-): ActiveListener
+)
   local entry: ActiveListener? = nil
-  const prevent = event_name == "submit"
-  const request = dom.event:listen(function (...: Value): Value
+  const spec = browser.DomEventSpec {
+    type = event_name,
+    coalesce = "none",
+    passive = nil,
+    capture = nil,
+    prevent_default = event_name == "submit" and true or nil,
+    prevent_codes = nil,
+    stop_propagation = nil,
+    ignore_selector = nil,
+    ignore_skips_emit = nil,
+    match_selector = nil,
+    extract_attr = nil,
+  }
+  const request = browser.listen_dom_events(mounted.node:raw_handle(), { spec }, function (...: Value): Value
     const current? = entry
     if current ~= nil and current.alive then
       const ev_type = string_or_empty(...[1])
-      const key = string_or_empty(...[2])
-      const raw_value = string_or_empty(...[3])
-      const raw_checked = bool_or_false(...[4])
-
       local payload: string
       if ev_type == "input" then
+        const raw_value = string_or_empty(...[4])
         mounted.dom_value = raw_value
         payload = raw_value
       elseif ev_type == "change" then
+        const raw_value = string_or_empty(...[4])
+        const raw_checked = bool_or_false(...[5])
         mounted.dom_checked = raw_checked
         mounted.dom_value = raw_value
         if mounted.is_checkbox then
@@ -540,7 +502,7 @@ local function attach_listener(
           payload = raw_value
         end
       elseif ev_type == "keydown" then
-        payload = key
+        payload = string_or_empty(...[5])
       else
         payload = ""
       end
@@ -552,11 +514,13 @@ local function attach_listener(
   end, function (...: Value): Value
     browser.failure_text(...[1], ...[2])
     return Value.is_nil()
-  end, Value.is_handle(mounted.dom), Value.is_string(event_name), Value.is_boolean(prevent))
-
+  end, nil)
+  local adopted = false
+  defer if not adopted then request:close() end
   const active = ActiveListener(request, handler, true)
   entry = active
-  return active
+  mounted.listeners[event_name] = active
+  adopted = true
 end
 
 local function unmount(mounted: Mounted)
@@ -567,24 +531,37 @@ local function unmount(mounted: Mounted)
   for i = 1, #mounted.children do
     unmount(mounted.children[i])
   end
-  mounted.dom:close()
+  const elem? = mounted.elem
+  if elem ~= nil then
+    elem:close()
+  else
+    const txt? = mounted.text_node
+    if txt ~= nil then txt:close() end
+  end
 end
 
-local function mount(dom: Dom, vnode: VNode): (Mounted, integer)
+local function mount(document: dom.Document, vnode: VNode): (Mounted, integer)
   case vnode
   when text(content) then
-    const node = expect_handle(dom.text:call(Value.is_string(content)))
-    return Mounted(node, vnode, {}, {}, false, nil, nil), 1
+    const txt = document:create_text_node(content)
+    local ok = false
+    defer if not ok then txt:close() end
+    const mounted = Mounted(txt:as_node(), nil, txt, vnode, {}, {}, false, nil, nil)
+    ok = true
+    return mounted, 1
   when element { tag, props, listeners, children } then
-    const node = expect_handle(dom.element:call(Value.is_string(tag)))
-    const mounted = Mounted(node, vnode, {}, {}, false, nil, nil)
+    const elem = document:create_element(tag)
+    local adopted = false
+    defer if not adopted then elem:close() end
+    const mounted = Mounted(elem:as_node(), elem, nil, vnode, {}, {}, false, nil, nil)
+    adopted = true
     local ok = false
     defer if not ok then
       unmount(mounted)
     end
     local ops = 1
     for i = 1, #props do
-      ops = ops + apply_prop(dom, mounted, props[i].name, props[i].value)
+      ops = ops + apply_prop(mounted, props[i].name, props[i].value)
     end
     for i = 1, #listeners do
       const item = listeners[i]
@@ -593,12 +570,15 @@ local function mount(dom: Dom, vnode: VNode): (Mounted, integer)
         prev_listener.alive = false
         prev_listener.request:close()
       end
-      mounted.listeners[item.event] = attach_listener(dom, mounted, item.event, item.handler)
+      attach_listener(mounted, item.event, item.handler)
     end
     for i = 1, #children do
-      const child, child_ops = mount(dom, children[i])
+      const child, child_ops = mount(document, children[i])
+      local child_adopted = false
+      defer if not child_adopted then unmount(child) end
       mounted.children[i] = child
-      dom.insert:call(Value.is_handle(node), Value.is_handle(child.dom), Value.is_nil())
+      child_adopted = true
+      elem:insert_before(child.node, nil)
       ops = ops + child_ops + 1
     end
     ok = true
@@ -607,7 +587,6 @@ local function mount(dom: Dom, vnode: VNode): (Mounted, integer)
 end
 
 local function diff_props(
-  dom: Dom,
   mounted: Mounted,
   prev_props: {Prop},
   next_props: {Prop}
@@ -620,7 +599,7 @@ local function diff_props(
     const name = prev_props[i].name
     const next_val? = new_map[name]
     if next_val == nil then
-      clear_prop(dom, mounted, name)
+      clear_prop(mounted, name)
       ops = ops + 1
     end
   end
@@ -629,14 +608,13 @@ local function diff_props(
     const val = next_props[i].value
     const prev_val? = old_map[name]
     if prev_val ~= val or name == "value" or name == "checked" then
-      ops = ops + apply_prop(dom, mounted, name, val)
+      ops = ops + apply_prop(mounted, name, val)
     end
   end
   return ops
 end
 
 local function diff_listeners(
-  dom: Dom,
   mounted: Mounted,
   next_listeners: {Listener}
 )
@@ -664,60 +642,64 @@ local function diff_listeners(
     const item = next_listeners[i]
     const existing? = mounted.listeners[item.event]
     if existing == nil then
-      mounted.listeners[item.event] = attach_listener(dom, mounted, item.event, item.handler)
+      attach_listener(mounted, item.event, item.handler)
     end
   end
 end
 
-local function mount_and_append(dom: Dom, parent: Mounted, vnode: VNode): integer
-  const child, child_ops = mount(dom, vnode)
+local function mount_and_append(document: dom.Document, parent: Mounted, vnode: VNode): integer
+  const child, child_ops = mount(document, vnode)
+  local inserted = false
   local ok = false
   defer if not ok then
+    if inserted then
+      safe_remove_child(parent.node, child.node)
+    end
     unmount(child)
   end
-  dom.insert:call(Value.is_handle(parent.dom), Value.is_handle(child.dom), Value.is_nil())
+  parent.node:insert_before(child.node, nil)
+  inserted = true
   parent.children[#parent.children + 1] = child
   ok = true
   return child_ops + 1
 end
 
 local function replace_node(
-  dom: Dom,
-  parent: browser.BrowserHandle,
+  document: dom.Document,
+  parent: dom.Node,
   prev: Mounted,
   next_vnode: VNode
 ): (Mounted, integer)
-  const fresh, ops = mount(dom, next_vnode)
+  const fresh, ops = mount(document, next_vnode)
   local inserted = false
   local committed = false
   defer if not committed then
     if inserted then
-      dom.remove:call(Value.is_handle(parent), Value.is_handle(fresh.dom))
-    catch
+      safe_remove_child(parent, fresh.node)
     end
     unmount(fresh)
   end
-  dom.insert:call(Value.is_handle(parent), Value.is_handle(fresh.dom), Value.is_handle(prev.dom))
+  parent:insert_before(fresh.node, prev.node)
   inserted = true
-  dom.remove:call(Value.is_handle(parent), Value.is_handle(prev.dom))
+  safe_remove_child(parent, prev.node)
   unmount(prev)
   committed = true
   return fresh, ops + 2
 end
 
 local function patch(
-  dom: Dom,
-  parent: browser.BrowserHandle,
+  document: dom.Document,
+  parent: dom.Node,
   prev: Mounted?,
   next_vnode: VNode
 ): (Mounted, integer)
   if prev == nil then
-    const fresh, ops = mount(dom, next_vnode)
+    const fresh, ops = mount(document, next_vnode)
     local ok = false
     defer if not ok then
       unmount(fresh)
     end
-    dom.insert:call(Value.is_handle(parent), Value.is_handle(fresh.dom), Value.is_nil())
+    parent:insert_before(fresh.node, nil)
     ok = true
     return fresh, ops + 1
   end
@@ -728,36 +710,36 @@ local function patch(
     when text(new_text) then
       local ops = 0
       if old_text ~= new_text then
-        dom.set_text:call(Value.is_handle(prev.dom), Value.is_string(new_text))
+        prev.node:set_node_value(new_text)
         ops = 1
       end
       prev.vnode = next_vnode
       return prev, ops
     else
-      return replace_node(dom, parent, prev, next_vnode)
+      return replace_node(document, parent, prev, next_vnode)
     end
   when element { old_tag = tag, old_props = props } then
     case next_vnode
     when element { new_tag = tag, new_props = props, new_listeners = listeners, new_children = children } then
       if old_tag == new_tag then
-        local ops = diff_props(dom, prev, old_props, new_props)
-        diff_listeners(dom, prev, new_listeners)
+        local ops = diff_props(prev, old_props, new_props)
+        diff_listeners(prev, new_listeners)
 
         local shared = #prev.children
         if #new_children < shared then shared = #new_children end
 
         for i = 1, shared do
-          const child, child_ops = patch(dom, prev.dom, prev.children[i], new_children[i])
+          const child, child_ops = patch(document, prev.node, prev.children[i], new_children[i])
           prev.children[i] = child
           ops = ops + child_ops
         end
         for i = shared + 1, #new_children do
-          ops = ops + mount_and_append(dom, prev, new_children[i])
+          ops = ops + mount_and_append(document, prev, new_children[i])
         end
         while #prev.children > #new_children do
           const idx = #prev.children
           const stale = prev.children[idx]
-          dom.remove:call(Value.is_handle(prev.dom), Value.is_handle(stale.dom))
+          safe_remove_child(prev.node, stale.node)
           prev.children[idx] = nil
           unmount(stale)
           ops = ops + 1
@@ -767,7 +749,7 @@ local function patch(
         return prev, ops
       end
     end
-    return replace_node(dom, parent, prev, next_vnode)
+    return replace_node(document, parent, prev, next_vnode)
   end
 end
 
@@ -798,19 +780,18 @@ local function cleanup_all_effects()
   end
 end
 
---- Mount `app` inside Titan's styled shell on `dom_root()` and drive events until stopped.
+--- Mount `app` inside Titan's styled shell on `dom.root()` and drive events until stopped.
 function render(app: function (): (VNode))
   reset_session()
-  const dom = Dom.open()
-  active_dom = dom
+  const document = dom.doc()
   defer do
-    dom:close()
+    document:close()
     reset_session()
   end
 
-  const shell = Shell.mount(dom)
+  const shell = Shell.mount(document)
   active_status_text = shell.status_text
-  defer shell:close(dom)
+  defer shell:close()
 
   local mounted: Mounted? = nil
   defer do
@@ -822,11 +803,12 @@ function render(app: function (): (VNode))
     end
   end
 
+  const app_node = shell.app_root:as_node()
   const commit = function ()
     hook_cursor = 1
     render_count = render_count + 1
     const tree = app()
-    const next_mounted, ops = patch(dom, shell.app_root, mounted, tree)
+    const next_mounted, ops = patch(document, app_node, mounted, tree)
     mounted = next_mounted
     last_patch_ops = ops
     flush_effects()

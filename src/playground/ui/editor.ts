@@ -42,9 +42,8 @@ import { cassiniEditorTheme, cassiniHighlighting } from "./highlight";
 import { renderHighlighted } from "./highlight-code";
 import { titanLanguage } from "./titan-language";
 
-export function isTitanPath(path: string): boolean {
-  return path.endsWith(".titan");
-}
+import { isDtsPath, isTitanPath } from "../engine";
+export { isDtsPath, isTitanPath };
 
 export interface EditorHooks {
   onChange(path: string, text: string): void;
@@ -259,7 +258,13 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
   }
 
   function extensions(path: string, readOnly: boolean): Extension[] {
-    const language = isTitanPath(path) ? [titanLanguage] : /\.m?js$/.test(path) ? [javascript()] : [];
+    const language = isTitanPath(path)
+      ? [titanLanguage]
+      : isDtsPath(path) || /\.ts$/.test(path)
+        ? [javascript({ typescript: true })]
+        : /\.m?js$/.test(path)
+          ? [javascript()]
+          : [];
     return [
       shortcuts,
       lineNumbers(),

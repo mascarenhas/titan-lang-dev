@@ -9,7 +9,7 @@ import type { Files, Op, Operations, Progress, Reply, Request, Snapshot } from '
 import { AssetManager, validateManifestStructure } from './assets.ts';
 import { clearBuildStore, openBuildStore } from './build-cache.ts';
 import { compileBatchInWorkers } from './cc-pool.ts';
-import { Builder, DiagnosticsError, openCompiler, Toolchain, titanSources, type Compiler } from './toolchain.ts';
+import { Builder, compilerSources, DiagnosticsError, openCompiler, Toolchain, type Compiler } from './toolchain.ts';
 
 // The dedicated Worker scope; the site type-checks against the DOM library only.
 declare const self: {
@@ -27,7 +27,7 @@ let tier1: Promise<Tier1> | null = null;
 let toolchain: Promise<Toolchain> | null = null;
 let snapshot: Snapshot = { revision: 0, files: {} };
 
-const PROJECT_OPS: ReadonlySet<Op> = new Set<Op>(['check', 'hover', 'complete', 'emit_c', 'build']);
+const PROJECT_OPS: ReadonlySet<Op> = new Set<Op>(['check', 'hover', 'complete', 'emit_c', 'generate_dts', 'build']);
 
 class StaleError extends Error {}
 
@@ -71,7 +71,7 @@ async function init({ manifest, base }: Operations['init'][0]): Promise<null> {
 
 async function perform(request: Request): Promise<unknown> {
   if (PROJECT_OPS.has(request.op) && request.revision !== snapshot.revision) throw new StaleError();
-  const files: Files = titanSources(snapshot.files);
+  const files: Files = compilerSources(snapshot.files);
   switch (request.op) {
     case 'init':
       return init(request.args);
@@ -91,6 +91,8 @@ async function perform(request: Request): Promise<unknown> {
       return (await loadTier1()).compiler.complete(files, request.args);
     case 'emit_c':
       return (await loadTier1()).builder.emit(files);
+    case 'generate_dts':
+      return (await loadTier1()).compiler.generate_dts(files);
     case 'build': {
       const { builder } = await loadTier1();
       const cached = await builder.cachedBuild(files);
@@ -149,7 +151,7 @@ self.onmessage = (event: MessageEvent<Request>) => {
     respond(request, arrived.then(async () => {
       const { builder } = await loadTier1();
       const hit = request.revision === snapshot.revision
-        ? await builder.cachedBuild(titanSources(snapshot.files))
+        ? await builder.cachedBuild(compilerSources(snapshot.files))
         : null;
       if (!hit) await loadToolchain();
     }).then(() => serialized(() => perform(request))));

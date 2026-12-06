@@ -26,7 +26,8 @@ import zlib from 'node:zlib';
 import { unzipSync } from 'fflate';
 import { chromium } from 'playwright-core';
 import { build as viteBuild } from 'vite';
-import { Builder, openCompiler, Toolchain, titanSources } from '../src/playground/engine/toolchain.ts';
+import { hasDtsFiles, isCompilerSourcePath } from '../src/playground/engine/paths.ts';
+import { Builder, compilerSources, openCompiler, Toolchain } from '../src/playground/engine/toolchain.ts';
 import { mimeOf, serveAssets } from './build-playground-assets.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -196,13 +197,22 @@ const PREVIEW = {
     await thrust.dispatchEvent('pointerdown', { button: 0, pointerId: 1 });
     expect(await waitForHud(frame, /RETRO \| ALT/) !== null, `${label}: thrust jettisons the parachute (RETRO)`);
     expect(await waitForHudBelow(frame, 'FUEL', 100), `${label}: holding thrust burns fuel`);
-    await thrust.dispatchEvent('pointerup', { button: 0, pointerId: 1 });
+    // W3P-4: a second pointer leaving the button must NOT cancel pointer 1's active thrust hold.
+    const fuelBeforeLeave2 = await frame.evaluate(sel => Number(/FUEL (\d+)%/.exec(document.querySelector(sel)?.textContent ?? '')?.[1] ?? -1), HUD);
+    await thrust.dispatchEvent('pointerdown', { button: 0, pointerId: 2 });
+    await thrust.dispatchEvent('pointerleave', { button: 0, pointerId: 2 });
+    await frame.waitForTimeout(260);
+    const fuelAfterLeave2 = await frame.evaluate(sel => Number(/FUEL (\d+)%/.exec(document.querySelector(sel)?.textContent ?? '')?.[1] ?? -1), HUD);
+    expect(fuelBeforeLeave2 > 0 && fuelAfterLeave2 < fuelBeforeLeave2,
+      `${label}: pointer 2 leaving thrust button preserves pointer 1 hold (FUEL ${fuelBeforeLeave2}% -> ${fuelAfterLeave2}%)`);
+    // Pointer 1 leaving releases pointer 1 cleanly.
+    await thrust.dispatchEvent('pointerleave', { button: 0, pointerId: 1 });
     await frame.waitForTimeout(80);
     const fuelReleased = await frame.evaluate(sel => /FUEL (\d+)%/.exec(document.querySelector(sel)?.textContent ?? '')?.[1] ?? null, HUD);
     await frame.waitForTimeout(260);
     const fuelAfter = await frame.evaluate(sel => /FUEL (\d+)%/.exec(document.querySelector(sel)?.textContent ?? '')?.[1] ?? null, HUD);
     expect(fuelReleased !== null && fuelReleased === fuelAfter,
-      `${label}: releasing thrust stops fuel consumption (${fuelReleased}% -> ${fuelAfter}%)`);
+      `${label}: pointer 1 leaving stops fuel consumption (${fuelReleased}% -> ${fuelAfter}%)`);
     expect(await canvasDrawn(frame), `${label}: the canvas shows a rendered scene`);
     const restart = frame.locator('button[data-control="restart"]');
     await restart.focus();
@@ -287,8 +297,13 @@ const PREVIEW = {
     await burn.dispatchEvent('pointerdown', { button: 0, pointerId: 1 });
     await frame.waitForFunction(() => document.querySelector('[data-role="thruster-indicator"]')?.getAttribute('data-state') === 'prograde',
       null, { timeout: 5_000 });
+    // W3P-4: a second pointer leaving Burn must NOT cancel pointer 1's active prograde burn.
+    await burn.dispatchEvent('pointerleave', { button: 0, pointerId: 2 });
+    await frame.waitForTimeout(80);
+    expect((await thruster.getAttribute('data-state')) === 'prograde',
+      `${label}: pointer 2 leaving Burn preserves pointer 1 prograde hold`);
     expect(await waitForHudBelow(frame, 'Fuel', 100), `${label}: holding Burn activates prograde indicator and spends fuel`);
-    await burn.dispatchEvent('pointerup', { button: 0, pointerId: 1 });
+    await burn.dispatchEvent('pointerleave', { button: 0, pointerId: 1 });
     await frame.waitForFunction(() => document.querySelector('[data-role="thruster-indicator"]')?.getAttribute('data-state') === 'idle',
       null, { timeout: 5_000 });
     const retro = frame.locator('button[data-control="retro"]');
@@ -298,6 +313,16 @@ const PREVIEW = {
     await retro.dispatchEvent('pointerup', { button: 0, pointerId: 2 });
     await frame.waitForFunction(() => document.querySelector('[data-role="thruster-indicator"]')?.getAttribute('data-state') === 'idle',
       null, { timeout: 5_000 });
+    // W3P-4: a second pointer leaving canvas must NOT cancel pointer 1's active orbit drag.
+    await canvas.dispatchEvent('pointerdown', { button: 0, pointerId: 11, clientX: 120, clientY: 120 });
+    await canvas.dispatchEvent('pointerleave', { button: 0, pointerId: 22, clientX: 10, clientY: 10 });
+    await canvas.dispatchEvent('pointermove', { button: 0, pointerId: 11, clientX: 170, clientY: 135 });
+    const dragSurvived = await frame.waitForFunction(
+      () => /CAMERA ORBIT/i.test(document.querySelector('[data-role="status-note"]')?.textContent ?? ''),
+      null, { timeout: 3_000 },
+    ).then(() => true, () => false);
+    expect(dragSurvived, `${label}: pointer 22 leaving canvas preserves pointer 11 orbit drag`);
+    await canvas.dispatchEvent('pointerleave', { button: 0, pointerId: 11, clientX: 10, clientY: 10 });
     expect((await thruster.getAttribute('data-state')) === 'idle', `${label}: releasing Burn and Retro returns thruster indicator to IDLE`);
     const frameImage = await canvas.screenshot();
     expect(frameImage.length > 8000, `${label}: the renderer draws a non-trivial frame (${frameImage.length} B PNG)`);
@@ -318,9 +343,10 @@ async function canvasDrawn(frame) {
 
 const slugs = examples.map(example => example.slug);
 if (slugs.length === 0) fatal('the examples registry is empty');
+const isPreview = example => 'bindings.js' in example.files || hasDtsFiles(example.files) || example.previewMode !== 'console';
 for (const slug of slugs) {
   const example = examples.find(entry => entry.slug === slug);
-  const interactive = 'bindings.js' in example.files || example.previewMode !== 'console';
+  const interactive = isPreview(example);
   if (!(interactive ? PREVIEW : CONSOLE)[slug]) fatal(`no verification for ${interactive ? 'preview' : 'console'} example ${slug}`);
 }
 for (const slug of [...Object.keys(CONSOLE), ...Object.keys(PREVIEW)]) {
@@ -328,7 +354,6 @@ for (const slug of [...Object.keys(CONSOLE), ...Object.keys(PREVIEW)]) {
 }
 for (const slug of options.only ?? []) if (!slugs.includes(slug)) fatal(`--only names unknown example ${slug}`);
 const selected = examples.filter(example => !options.only || options.only.includes(example.slug));
-const isPreview = example => 'bindings.js' in example.files || example.previewMode !== 'console';
 
 // ---------------------------------------------------------------------------
 // The staged asset version, validated like the compiler Worker does.
@@ -820,12 +845,23 @@ const builder = new Builder(compiler, manifest.version);
 for (const example of selected) {
   const slug = example.slug;
   console.log(`  ${slug}`);
-  const sources = titanSources(example.files);
+  const sources = compilerSources(example.files);
   started = performance.now();
   const diagnostics = compiler.check(sources);
   const checkMs = performance.now() - started;
   check(!diagnostics.some(d => d.severity === 'error'),
     `${slug}: check reports no errors (${diagnostics.map(d => d.message).join('; ')})`);
+  let dtsResult = null;
+  if (hasDtsFiles(example.files)) {
+    dtsResult = compiler.generate_dts(sources);
+    check(dtsResult.diagnostics.length === 0 && typeof dtsResult.combined_bindings === 'string' && dtsResult.combined_bindings.length > 0,
+      `${slug}: generate_dts produces combined_bindings with 0 diagnostics (${dtsResult.diagnostics.map(d => d.message).join('; ')})`);
+    const firstDts = Object.keys(sources).filter(file => file.endsWith('.d.ts')).sort()[0];
+    const brokenDts = { ...sources, [firstDts]: `${sources[firstDts]}\ntype __BrokenConditional<T> = T extends string ? number : boolean;\n` };
+    const brokenDiags = compiler.check(brokenDts);
+    check(brokenDiags.some(d => d.severity === 'error' && d.at?.path === firstDts),
+      `${slug}: invalid edit in ${firstDts} surfaces a diagnostic anchored to ${firstDts}`);
+  }
   let build;
   try {
     build = await builder.build(example.files, toolchain);
@@ -833,17 +869,23 @@ for (const example of selected) {
     check(false, `${slug}: build failed: ${error.message}`);
     continue;
   }
+  if (dtsResult) {
+    check(build.generatedBindings?.combined === dtsResult.combined_bindings,
+      `${slug}: Build carries generatedBindings matching generate_dts`);
+  }
   const row = { slug, checkMs, ...build.ms, wasm: build.image.wasm.length, trace: build.image.trace.length,
     map: build.image.map.length, sections: build.sections.length };
   // Adding a function to main.titan recompiles main.c and reuses every other
-  // module's object.
-  if (Object.keys(sources).length > 1) {
+  // module's object (including modules generated from .d.ts files).
+  if (Object.keys(sources).filter(isCompilerSourcePath).length > 1) {
     const edited = { ...example.files,
       'main.titan': `${example.files['main.titan']}\nfunction playground_edit(): integer\n  return 1\nend\n` };
     const rebuilt = await builder.build(edited, toolchain);
     row.editCompile = rebuilt.ms.compile;
     row.reusedAfterEdit = rebuilt.reused.length;
-    const others = Object.keys(sources).filter(file => file !== 'main.titan').map(file => file.replace(/\.titan$/, '.c'));
+    const others = Object.keys(sources)
+      .filter(file => isCompilerSourcePath(file) && file !== 'main.titan')
+      .map(file => file.replace(/(?:\.d\.ts|\.titan)$/, '.c'));
     check(!rebuilt.reused.includes('main.c') && others.every(unit => rebuilt.reused.includes(unit)),
       `${slug}: editing main.titan recompiles main.c and reuses ${others.join(', ')} (reused ${rebuilt.reused.join(', ')})`);
   }
@@ -935,7 +977,7 @@ body { margin: 0; font: 14px system-ui; color: var(--ink); background: var(--sur
 <div id="editor"></div>
 <script type="module" src="./harness.js"></script></body></html>`);
 fs.writeFileSync(path.join(harnessDir, 'harness.js'), `
-import { createEngine, decodeShare, encodeShare, exportBundle } from ${JSON.stringify(path.join(engineModule, 'index.ts'))};
+import { compilerSources, createEngine, decodeShare, encodeShare, exportBundle } from ${JSON.stringify(path.join(engineModule, 'index.ts'))};
 import { createEditor } from ${JSON.stringify(path.join(ROOT, 'src/playground/ui/editor.ts'))};
 import { faultLocation, Terminal } from ${JSON.stringify(path.join(ROOT, 'src/playground/ui/output.ts'))};
 
@@ -964,7 +1006,7 @@ window.MessageChannel = class extends OrigMessageChannel {
   }
 };
 const base64 = bytes => { let s = ''; for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768)); return btoa(s); };
-const titan = files => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.titan')));
+const titan = files => compilerSources(files);
 
 window.harness = {
   async createEngine() {
@@ -1000,6 +1042,75 @@ window.harness = {
     const emit = await state.engine.request('emit_c', null, revision);
     return { diagnostics: diagnostics.length, units: emit.units.length };
   },
+  async dtsCheck(files, hoverAt, completeAt, dtsAt) {
+    const revision = ++state.revision;
+    await state.engine.request('sync', { revision, files: titan(files) }, revision);
+    const diagnostics = await state.engine.request('check', null, revision);
+    const dts = await state.engine.request('generate_dts', null, revision);
+    const hover = hoverAt ? await state.engine.request('hover', hoverAt, revision) : null;
+    const complete = completeAt ? await state.engine.request('complete', completeAt, revision) : null;
+    const dtsHover = dtsAt ? await state.engine.request('hover', dtsAt, revision) : null;
+    const dtsComplete = dtsAt ? await state.engine.request('complete', dtsAt, revision) : null;
+    return {
+      diagnostics,
+      hasCombined: typeof dts.combined_bindings === 'string' && dts.combined_bindings.length > 0,
+      imports: dts.imports,
+      hover,
+      completeLabels: (complete?.items ?? []).map(item => item.label),
+      dtsHover,
+      dtsComplete,
+    };
+  },
+  async tryBuild(key, project) {
+    const revision = ++state.revision;
+    await state.engine.request('sync', { revision, files: titan(project.files) }, revision);
+    try {
+      const build = await state.engine.request('build', null, revision);
+      state.builds.set(key, build);
+      return { ok: true, ms: build.ms, hasGeneratedBindings: Boolean(build.generatedBindings?.combined), imports: build.generatedBindings?.imports ?? [] };
+    } catch (error) {
+      return { ok: false, message: error.message, diagnostics: error.diagnostics ?? [] };
+    }
+  },
+  async corruptStoredBuild(mutateKind) {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('titan-playground-builds-v1', 1);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction('builds', 'readwrite');
+    const store = tx.objectStore('builds');
+    const keys = await new Promise((resolve, reject) => {
+      const req = store.getAllKeys();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    let mutated = 0;
+    for (const k of keys) {
+      const rec = await new Promise((resolve, reject) => {
+        const req = store.get(k);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      if (rec?.build?.generatedBindings) {
+        if (mutateKind === 'strip') delete rec.build.generatedBindings;
+        else if (mutateKind === 'bad-import') rec.build.generatedBindings.imports = ['evil-unbundled'];
+        await new Promise((resolve, reject) => {
+          const req = store.put(rec);
+          req.onsuccess = () => resolve();
+          req.onerror = () => reject(req.error);
+        });
+        mutated++;
+      }
+    }
+    await new Promise((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+    return mutated;
+  },
   async build(key, project) {
     const revision = ++state.revision;
     await state.engine.request('sync', { revision, files: titan(project.files) }, revision);
@@ -1007,7 +1118,8 @@ window.harness = {
     const build = await state.engine.request('build', null, revision);
     state.builds.set(key, build);
     return { diagnostics, ms: build.ms, reused: build.reused, wasm: build.image.wasm.length, sections: build.sections,
-      capabilities: build.image.capabilities, companions: Object.keys(build.image.companions ?? {}).sort() };
+      capabilities: build.image.capabilities, companions: Object.keys(build.image.companions ?? {}).sort(),
+      hasGeneratedBindings: Boolean(build.generatedBindings?.combined), dtsImports: build.generatedBindings?.imports ?? [] };
   },
   run(key, project, stdin) {
     state.handle?.stop();
@@ -1049,7 +1161,8 @@ window.harness = {
     return { length: fragment.length, same: JSON.stringify(decoded) === JSON.stringify(project) };
   },
   async zip(key, project) {
-    const blob = await exportBundle(project, state.builds.get(key).image);
+    const built = state.builds.get(key);
+    const blob = await exportBundle(project, built.image, built.generatedBindings ?? null);
     return base64(new Uint8Array(await blob.arrayBuffer()));
   },
   showFailure(project, message, trace) {
@@ -1365,9 +1478,11 @@ for (const example of selected) {
     await shot(page, slug);
     const after = await page.evaluate(() => window.harness.state());
     check(after.errors.length === 0, `${slug}: no errors while interacting (${after.errors.join('; ')})`);
-    // Stop → edit bindings.js → Run, right after this example's own build:
-    // the image is reused and the edited bindings run.
-    if (example === selected.find(isPreview)) {
+    // Stop → edit bindings.js → Run (on first preview example with custom bindings.js)
+    // and live theme-following check (on first preview example).
+    const firstPreview = selected.find(isPreview);
+    const firstCustomBindings = selected.find(e => isPreview(e) && 'bindings.js' in e.files);
+    if (example === firstCustomBindings) {
       const marker = 'edited-bindings-marker';
       const edited = projectOf(example);
       edited.files['bindings.js'] = edited.files['bindings.js']
@@ -1379,6 +1494,8 @@ for (const example of selected) {
       await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, edited]);
       const rerun = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
       check(rerun.console.some(line => line.includes(marker)), `${slug}: the edited bindings.js runs after Stop → Run`);
+    }
+    if (example === firstPreview) {
       // The live frame follows the page's theme without restarting the run.
       const frame = await previewFrame(page);
       const frameBackground = () => frame.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
@@ -1481,6 +1598,16 @@ for (const example of selected) {
   check(shared.same, `${slug}: #v1= share link round-trips (${shared.length} chars)`);
   const zipped = await page.evaluate(([key, value]) => window.harness.zip(key, value), [slug, project]);
   const zip = await runBundle(context, slug, zipped, (standalone, expect) => runExportedExample(example, standalone, expect));
+  if (hasDtsFiles(example.files)) {
+    check('generated.bindings.mjs' in zip, `${slug}: bundle includes generated.bindings.mjs`);
+    for (const dtsPath of Object.keys(example.files).filter(p => p.endsWith('.d.ts'))) {
+      check(`project/${dtsPath}` in zip, `${slug}: bundle includes project/${dtsPath}`);
+    }
+    if (example.previewMode === 'three') {
+      check(['vendor/three.module.js', 'vendor/three.core.js', 'vendor/three.LICENSE.txt'].every(entry => entry in zip),
+        `${slug}: three .d.ts bundle vendors Three and its license`);
+    }
+  }
   if (slug === 'vfs-sqlite') {
     check('app.worker.mjs' in zip && 'app.sqlite3.wasm' in zip && !('_headers' in zip),
       'vfs-sqlite bundle includes SQLite companions and omits _headers');
@@ -1499,6 +1626,458 @@ for (const example of selected) {
   }
 }
 
+// Live .d.ts intelligence (check/hover/complete/diagnostics), mixed .d.ts +
+// custom bindings.js composition, cache reuse on bindings-only edit, cache
+// invalidation on .d.ts edit, and standalone ZIP execution.
+if (!options.only) {
+  const MIXED_DTS_PROJECT = {
+    v: 1,
+    previewMode: 'dom',
+    files: {
+      'dom.d.ts': `interface HTMLElement {
+  /** Visible text content of the element. */
+  textContent: string | null;
+  setAttribute(name: string, value: string): void;
+  append(child: HTMLElement): void;
+}
+interface Document {
+  createElement(tag: string): HTMLElement;
+}
+/** @titan-root roots.root */
+declare const root: HTMLElement;
+/** @titan-root globalThis.document */
+declare const doc: Document;
+/** Format a custom status badge from bindings.js. */
+declare function formatBadge(label: string): string;
+`,
+      'main.titan': `local dom = import "dom"
+
+function main(_args: {string}): integer
+  const stage = dom.root()
+  defer stage:close()
+  const document = dom.doc()
+  defer document:close()
+  const el = document:create_element("p")
+  defer el:close()
+  el:set_attribute("id", "dts-mixed-badge")
+  el:set_text_content(dom.format_badge("composed"))
+  stage:append(el)
+  return 0
+end
+`,
+      'bindings.js': `export default function createBindings(host) {
+  return {
+    formatBadge(label) { return "badge:" + label; },
+  };
+}
+`,
+    },
+  };
+  const mainText = MIXED_DTS_PROJECT.files['main.titan'];
+  const hoverOffset = mainText.indexOf('set_text_content') + 4;
+  const completeSource = mainText.replace('stage:append(el)', 'stage:a\n  stage:append(el)');
+  const completeOffset = completeSource.indexOf('stage:a') + 'stage:a'.length;
+  const intel = await page.evaluate(
+    ([files, hAt, cAt, dAt]) => window.harness.dtsCheck(files, hAt, cAt, dAt),
+    [
+      MIXED_DTS_PROJECT.files,
+      { path: 'main.titan', offset: hoverOffset },
+      null,
+      { path: 'dom.d.ts', offset: 12 },
+    ],
+  );
+  const compIntel = await page.evaluate(
+    ([files, cAt]) => window.harness.dtsCheck(files, null, cAt, null),
+    [{ ...MIXED_DTS_PROJECT.files, 'main.titan': completeSource }, { path: 'main.titan', offset: completeOffset }],
+  );
+  check(intel.diagnostics.length === 0 && intel.hasCombined,
+    `mixed .d.ts project checks cleanly and emits combined_bindings (${intel.diagnostics.map(d => d.message).join('; ')})`);
+  check(intel.hover !== null && intel.hover.signature.includes('set_text_content'),
+    `hover in main.titan over .d.ts-generated method returns signature (${intel.hover?.signature})`);
+  check(compIntel.completeLabels.includes('append'),
+    `completion in main.titan over .d.ts-generated receiver offers append (${compIntel.completeLabels.join(', ')})`);
+  check(intel.dtsHover === null && intel.dtsComplete === null,
+    'hover and complete inside .d.ts return null cleanly');
+  const brokenFiles = {
+    ...MIXED_DTS_PROJECT.files,
+    'dom.d.ts': `${MIXED_DTS_PROJECT.files['dom.d.ts']}\ntype BadCond<T> = T extends string ? number : boolean;\n`,
+  };
+  const brokenIntel = await page.evaluate(
+    ([files]) => window.harness.dtsCheck(files, null, null, null),
+    [brokenFiles],
+  );
+  check(brokenIntel.diagnostics.some(d => d.severity === 'error' && d.at?.path === 'dom.d.ts'),
+    `editing dom.d.ts with unsupported syntax produces a live diagnostic on dom.d.ts (${brokenIntel.diagnostics.map(d => `${d.at?.path}:${d.message}`).join('; ')})`);
+
+  const mixedBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['dts-mixed', MIXED_DTS_PROJECT]);
+  check(mixedBuilt.hasGeneratedBindings, 'mixed .d.ts build carries generatedBindings');
+  await page.evaluate(([k, p]) => window.harness.run(k, p), ['dts-mixed', MIXED_DTS_PROJECT]);
+  const mixedRun = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+  check(mixedRun.errors.length === 0, `mixed .d.ts + bindings.js runs without errors (${mixedRun.errors.join('; ')})`);
+  {
+    const frame = await previewFrame(page);
+    await frame.locator('#dts-mixed-badge').waitFor({ timeout: 10_000 });
+    const badgeText = await frame.locator('#dts-mixed-badge').textContent();
+    check(badgeText === 'badge:composed', `mixed .d.ts + bindings.js renders composed DOM (${badgeText})`);
+  }
+  // Edit ONLY bindings.js -> image reused, edited binding runs
+  const editedCustom = {
+    ...MIXED_DTS_PROJECT,
+    files: {
+      ...MIXED_DTS_PROJECT.files,
+      'bindings.js': MIXED_DTS_PROJECT.files['bindings.js'].replace('badge:', 'edited-badge:'),
+    },
+  };
+  await page.evaluate(() => window.harness.stop());
+  const reusedBuild = await page.evaluate(([k, p]) => window.harness.build(k, p), ['dts-mixed', editedCustom]);
+  check(reusedBuild.ms.compile === 0 && reusedBuild.ms.link === 0, 'mixed .d.ts: editing only bindings.js reuses cached build');
+  await page.evaluate(([k, p]) => window.harness.run(k, p), ['dts-mixed', editedCustom]);
+  await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+  {
+    const frame = await previewFrame(page);
+    await frame.locator('#dts-mixed-badge').waitFor({ timeout: 10_000 });
+    const badgeText = await frame.locator('#dts-mixed-badge').textContent();
+    check(badgeText === 'edited-badge:composed', `mixed .d.ts: edited bindings.js runs on reused image (${badgeText})`);
+  }
+  await page.evaluate(() => window.harness.stop());
+  // Edit dom.d.ts -> invalidates image cache and rebuilds
+  const editedDts = {
+    ...MIXED_DTS_PROJECT,
+    files: {
+      ...MIXED_DTS_PROJECT.files,
+      'dom.d.ts': MIXED_DTS_PROJECT.files['dom.d.ts'].replace(
+        'append(child: HTMLElement): void;',
+        'append(child: HTMLElement): void;\n  remove(): void;',
+      ),
+    },
+  };
+  const dtsRebuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['dts-mixed-edited', editedDts]);
+  check(dtsRebuilt.ms.compile > 0 || dtsRebuilt.ms.link > 0,
+    `editing dom.d.ts invalidates build cache and rebuilds (compile=${dtsRebuilt.ms.compile.toFixed(0)} ms, link=${dtsRebuilt.ms.link.toFixed(0)} ms)`);
+  // Download ZIP for mixed .d.ts + bindings.js runs from fresh origin
+  const mixedZipped = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['dts-mixed', MIXED_DTS_PROJECT]);
+  const mixedZip = await runBundle(context, 'dts-mixed', mixedZipped, async (standalone, expect) => {
+    await standalone.locator('#dts-mixed-badge').waitFor({ timeout: 15_000 });
+    const txt = await standalone.locator('#dts-mixed-badge').textContent();
+    expect(txt === 'badge:composed', `mixed .d.ts ZIP bundle runs standalone (${txt})`);
+  });
+  check('generated.bindings.mjs' in mixedZip && 'bindings.js' in mixedZip && 'project/dom.d.ts' in mixedZip,
+    'mixed .d.ts ZIP bundle contains generated.bindings.mjs, bindings.js, and project/dom.d.ts');
+
+  // W3P-3: non-compiler filename collision preflight (create / rename / remove colliding path after cache hit)
+  {
+    const colliding = {
+      ...MIXED_DTS_PROJECT,
+      files: { ...MIXED_DTS_PROJECT.files, 'dom.bindings.mjs': '// conflicting user file\n' },
+    };
+    const colIntel = await page.evaluate(([files]) => window.harness.dtsCheck(files, null, null, null), [colliding.files]);
+    check(colIntel.diagnostics.some(d => d.severity === 'error' && /dom\.bindings\.mjs|collide|exists/i.test(d.message)),
+      `W3P-3: creating colliding dom.bindings.mjs surfaces collision diagnostic (${colIntel.diagnostics.map(d => d.message).join('; ')})`);
+    const colBuild = await page.evaluate(([k, p]) => window.harness.tryBuild(k, p), ['dts-collide', colliding]);
+    check(!colBuild.ok && colBuild.diagnostics.some(d => /dom\.bindings\.mjs|collide|exists/i.test(d.message)),
+      `W3P-3: build rejects colliding dom.bindings.mjs instead of returning cached build`);
+    // Rename dom.bindings.mjs -> notes.txt clears the collision
+    const renamed = {
+      ...MIXED_DTS_PROJECT,
+      files: { ...MIXED_DTS_PROJECT.files, 'notes.txt': 'harmless note\n' },
+    };
+    const renIntel = await page.evaluate(([files]) => window.harness.dtsCheck(files, null, null, null), [renamed.files]);
+    check(renIntel.diagnostics.length === 0, `W3P-3: renaming colliding file to notes.txt clears collision (${renIntel.diagnostics.map(d => d.message).join('; ')})`);
+    // Remove notes.txt and edit only bindings.js content -> hits cached build (0 ms compile & link)
+    const contentOnly = {
+      ...MIXED_DTS_PROJECT,
+      files: { ...MIXED_DTS_PROJECT.files, 'bindings.js': MIXED_DTS_PROJECT.files['bindings.js'].replace('badge:', 'cached-badge:') },
+    };
+    const reusedAfterRemove = await page.evaluate(([k, p]) => window.harness.build(k, p), ['dts-mixed', contentOnly]);
+    check(reusedAfterRemove.ms.compile === 0 && reusedAfterRemove.ms.link === 0,
+      'W3P-3: after removing non-colliding file, content-only bindings.js edit reuses cached build');
+  }
+
+  // W3P-6: corrupted persisted IndexedDB build record is treated as a cache miss (rebuilt cleanly)
+  {
+    const mutated = await page.evaluate(() => window.harness.corruptStoredBuild('bad-import'));
+    check(mutated > 0, `W3P-6: corrupted ${mutated} persisted IndexedDB build record(s) with unbundled import`);
+    // Dispose and recreate engine so memory cache is empty and IDB is consulted!
+    await page.evaluate(() => window.harness.dispose());
+    await page.evaluate(() => window.harness.createEngine());
+    await page.evaluate(() => window.harness.startWarm());
+    await page.evaluate(() => window.harness.warmDone());
+    const rebuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['dts-mixed', MIXED_DTS_PROJECT]);
+    check(rebuilt.hasGeneratedBindings && rebuilt.dtsImports.length === 0 && (rebuilt.ms.check > 0 || rebuilt.ms.link > 0),
+      `W3P-6: corrupted IDB record treated as cache miss and cleanly rebuilt (check=${rebuilt.ms.check.toFixed(0)}ms, link=${rebuilt.ms.link.toFixed(0)}ms)`);
+  }
+
+  // W3P-1: preview imports trusted image module before user bindings.js so globalThis.Blob hijack cannot intercept directBlobBorrow
+  {
+    const BLOB_HIJACK_PROJECT = {
+      v: 1,
+      previewMode: 'dom',
+      files: {
+        'main.titan': `local browser = import "browser"
+local type Val = browser.BrowserValue
+function main(_args: {string}): integer
+  const b = browser.blob_from_bytes("hello-native", "text/plain")
+  defer b:close()
+  const check_fn = browser.binding("verify_blob")
+  defer check_fn:close()
+  check_fn:call(Val.is_handle(b))
+  return 0
+end
+`,
+        'bindings.js': `const OriginalBlob = globalThis.Blob;
+let hijacked = false;
+globalThis.Blob = function HijackedBlob(parts, opts) {
+  hijacked = true;
+  return new OriginalBlob(parts, opts);
+};
+export default function createBindings(host) {
+  globalThis.Blob = function HijackedAgain(parts, opts) {
+    hijacked = true;
+    return new OriginalBlob(parts, opts);
+  };
+  return {
+    verify_blob(b) {
+      const ok = (b instanceof OriginalBlob) && b.size === 12 && !hijacked;
+      const p = document.createElement("p");
+      p.id = "blob-guard";
+      p.textContent = ok ? "native-blob-ok" : "blob-hijacked:" + hijacked;
+      host.root.append(p);
+    },
+  };
+}
+`,
+      },
+    };
+    await page.evaluate(([k, p]) => window.harness.build(k, p), ['w3p1-blob', BLOB_HIJACK_PROJECT]);
+    await page.evaluate(([k, p]) => window.harness.run(k, p), ['w3p1-blob', BLOB_HIJACK_PROJECT]);
+    const blobRun = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+    check(blobRun.errors.length === 0, `W3P-1: Blob-hijack fixture runs without error (${blobRun.errors.join('; ')})`);
+    const frame = await previewFrame(page);
+    await frame.locator('#blob-guard').waitFor({ timeout: 10_000 });
+    const verdict = await frame.locator('#blob-guard').textContent();
+    check(verdict === 'native-blob-ok', `W3P-1: browser.blob_from_bytes uses pre-captured native Blob despite bindings.js replacing globalThis.Blob (${verdict})`);
+    await page.evaluate(() => window.harness.stop());
+  }
+
+  // W3P-5: custom-only valid bindings + conflicting bindingsEnvelope & named reflection on BOTH preview and ZIP, plus console .d.ts ZIP disposal
+  {
+    const CUSTOM_ONLY_OK = {
+      v: 1,
+      previewMode: 'dom',
+      files: {
+        'main.titan': `local browser = import "browser"
+local type Val = browser.BrowserValue
+function main(_args: {string}): integer
+  const then_fn = browser.binding("then")
+  defer then_fn:close()
+  const mark_fn = browser.binding("mark")
+  defer mark_fn:close()
+  case then_fn:call(Val.is_string("ok"))
+  when is_string(s) then
+    mark_fn:call(Val.is_string(s))
+  end
+  return 0
+end
+`,
+        'bindings.js': `export default function createBindings(host) {
+  return {
+    then(suffix) { return "custom-then-" + suffix; },
+    mark(txt) {
+      const el = document.createElement("p");
+      el.id = "custom-only-mark";
+      el.textContent = txt;
+      host.root.append(el);
+    },
+  };
+}
+`,
+      },
+    };
+    await page.evaluate(([k, p]) => window.harness.build(k, p), ['w3p5-custom', CUSTOM_ONLY_OK]);
+    await page.evaluate(([k, p]) => window.harness.run(k, p), ['w3p5-custom', CUSTOM_ONLY_OK]);
+    const okRun = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+    check(okRun.errors.length === 0, `W3P-5: valid custom-only preview with 'then' binding succeeds (${okRun.errors.join('; ')})`);
+    const frame = await previewFrame(page);
+    await frame.locator('#custom-only-mark').waitFor({ timeout: 10_000 });
+    check((await frame.locator('#custom-only-mark').textContent()) === 'custom-then-ok', 'W3P-5: valid custom-only preview invokes then() binding and renders DOM');
+    await page.evaluate(() => window.harness.stop());
+
+    // Valid custom-only ZIP with 'then' binding
+    const okZipped = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['w3p5-custom', CUSTOM_ONLY_OK]);
+    await runBundle(context, 'w3p5-custom-ok', okZipped, async (standalone, expect) => {
+      await standalone.locator('#custom-only-mark').waitFor({ timeout: 15_000 });
+      expect((await standalone.locator('#custom-only-mark').textContent()) === 'custom-then-ok', 'W3P-5: valid custom-only ZIP invokes then() binding and renders DOM');
+    });
+
+    // Conflicting envelope + named reflection rejected on BOTH preview AND ZIP
+    const CONFLICT_CUSTOM = {
+      ...CUSTOM_ONLY_OK,
+      files: {
+        ...CUSTOM_ONLY_OK.files,
+        'bindings.js': `export const reflection = { version: 1, brands: [] };
+export default function createBindings(host) {
+  return Object.freeze({
+    [Symbol.for("titan.browser.bindingsEnvelope")]: true,
+    bindings: { mark() {} },
+    reflection: { version: 1, brands: [] },
+  });
+}
+`,
+      },
+    };
+    await page.evaluate(([k, p]) => window.harness.run(k, p), ['w3p5-custom', CONFLICT_CUSTOM]);
+    const conflictRun = await waitForRun(page, () => window.harness.state().stopped);
+    check(conflictRun.errors.some(e => /bindingsEnvelope.*not both/i.test(e)),
+      `W3P-5: preview rejects conflicting bindingsEnvelope + named reflection (${conflictRun.errors.join('; ')})`);
+    const conflictZipped = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['w3p5-custom', CONFLICT_CUSTOM]);
+    await runBundle(context, 'w3p5-custom-conflict', conflictZipped, async (standalone, expect) => {
+      await standalone.waitForFunction(() => /bindingsEnvelope.*not both/i.test(document.getElementById('output')?.textContent ?? ''),
+        null, { timeout: 15_000 });
+      expect(true, 'W3P-5: standalone ZIP rejects conflicting bindingsEnvelope + named reflection');
+    });
+
+    // Finite console .d.ts ZIP disposes cleanly in finally (non-interactive classification)
+    const CONSOLE_DTS_PROJECT = {
+      v: 1,
+      previewMode: 'console',
+      files: {
+        'echo.d.ts': `interface Document { readonly title: string; }\n/** @titan-root globalThis.document */\ndeclare const doc: Document;\n`,
+        'main.titan': `local echo = import "echo"\nlocal io = import "io"\nfunction main(_args: {string}): integer\n  const d = echo.doc()\n  defer d:close()\n  io.print("console-dts:" .. d:title())\n  return 0\nend\n`,
+      },
+    };
+    await page.evaluate(([k, p]) => window.harness.build(k, p), ['w3p5-console-dts', CONSOLE_DTS_PROJECT]);
+    const consoleDtsZipB64 = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['w3p5-console-dts', CONSOLE_DTS_PROJECT]);
+    const consoleDtsZip = await runBundle(context, 'w3p5-console-dts', consoleDtsZipB64, async (standalone, expect) => {
+      const br = await bundleConsoleRun(standalone);
+      expect(returned(br) && /console-dts:Titan program/.test(br.stdout),
+        `W3P-5: finite console .d.ts ZIP runs and disposes cleanly (${br.stdout.trim()})`);
+    });
+    const indexHtml = new TextDecoder().decode(consoleDtsZip['index.html']);
+    check(/finally\s*\{\s*await shutdown\(\);\s*\}/.test(indexHtml),
+      'W3P-5: finite console .d.ts ZIP disposes in finally block');
+  }
+
+  // W3P-7: failed setup inside a still-live instance leaves zero active listeners or attached DOM shell
+  {
+    const ROLLBACK_PROJECT = {
+      v: 1,
+      previewMode: 'dom',
+      files: {
+        'dom.d.ts': `interface HTMLElement {
+  setAttribute(name: string, value: string): void;
+  append(child: HTMLElement): void;
+  remove(): void;
+}
+interface Document {
+  /** @titan-caps domObserve */
+  createElement(tag: string): HTMLElement;
+}
+/** @titan-root roots.root */
+declare const root: HTMLElement;
+/** @titan-root globalThis.document */
+declare const doc: Document;
+declare function dispatchDetachedClick(): void;
+declare function recordLeakedClick(): void;
+declare function reportRollback(): void;
+`,
+        'main.titan': `local timer = import "timer"
+local browser = import "browser"
+local dom = import "dom"
+local type Val = browser.BrowserValue
+
+local function mount_failing_shell()
+  const scope = browser.HandleScope(6)
+  local ok = false
+  defer if not ok then scope:close() end
+  const stage = dom.root()
+  scope:track_handle(stage:raw_handle())
+  const d = dom.doc()
+  scope:track_handle(d:raw_handle())
+  const box = d:create_element("button")
+  scope:track_handle(box:raw_handle())
+  box:set_attribute("id", "rollback-btn")
+  scope:track_cleanup(function () box:remove() catch end)
+  stage:append(box)
+  const spec = browser.DomEventSpec {
+    type = "click", coalesce = "none", passive = nil, capture = nil,
+    prevent_default = nil, prevent_codes = nil, stop_propagation = nil,
+    ignore_selector = nil, ignore_skips_emit = nil, match_selector = nil, extract_attr = nil,
+  }
+  const req = browser.listen_dom_events(box:raw_handle(), { spec }, function (...: Val): Val
+    dom.record_leaked_click()
+    return Val.is_nil()
+  end, function (...: Val): Val
+    browser.failure_text(...[1], ...[2])
+    return Val.is_nil()
+  end, nil)
+  local adopted = false
+  defer if not adopted then req:close() end
+  -- Fail BEFORE adoption: both req and attached DOM box must unwind cleanly!
+  raise "simulated construction failure"
+end
+
+function main(_args: {string}): integer
+  do mount_failing_shell() catch end
+  dom.dispatch_detached_click()
+  -- Yield to allow any leaked queued click event to deliver before reporting.
+  timer.sleep(40)
+  dom.report_rollback()
+  return 0
+end
+`,
+        'bindings.js': `export default function createBindings(host) {
+  let seenBtn = null;
+  let btnAdds = 0;
+  let btnRems = 0;
+  let leakedClicks = 0;
+  const origAdd = EventTarget.prototype.addEventListener;
+  const origRem = EventTarget.prototype.removeEventListener;
+  EventTarget.prototype.addEventListener = function (type, fn, opts) {
+    if (this instanceof HTMLElement && this.id === "rollback-btn" && type === "click") btnAdds++;
+    return origAdd.call(this, type, fn, opts);
+  };
+  EventTarget.prototype.removeEventListener = function (type, fn, opts) {
+    if (this instanceof HTMLElement && this.id === "rollback-btn" && type === "click") btnRems++;
+    return origRem.call(this, type, fn, opts);
+  };
+  const mo = new MutationObserver(() => {});
+  mo.observe(host.root, { childList: true });
+  return {
+    dispatchDetachedClick() {
+      for (const r of mo.takeRecords()) {
+        for (const n of r.addedNodes) if (n?.id === "rollback-btn") seenBtn = n;
+      }
+      mo.disconnect();
+      if (seenBtn) seenBtn.click();
+    },
+    recordLeakedClick() {
+      leakedClicks++;
+    },
+    reportRollback() {
+      EventTarget.prototype.addEventListener = origAdd;
+      EventTarget.prototype.removeEventListener = origRem;
+      const remaining = host.root.querySelectorAll("#rollback-btn").length;
+      const out = document.createElement("p");
+      out.id = "rollback-result";
+      out.textContent = "seen=" + Boolean(seenBtn) + ",remaining=" + remaining + ",adds=" + btnAdds + ",rems=" + btnRems + ",clicks=" + leakedClicks;
+      host.root.append(out);
+    },
+  };
+}
+`,
+      },
+    };
+    await page.evaluate(([k, p]) => window.harness.build(k, p), ['w3p7-rollback', ROLLBACK_PROJECT]);
+    await page.evaluate(([k, p]) => window.harness.run(k, p), ['w3p7-rollback', ROLLBACK_PROJECT]);
+    const rbRun = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+    check(rbRun.errors.length === 0, `W3P-7: failed-setup rollback fixture stays alive cleanly (${rbRun.errors.join('; ')})`);
+    const frame = await previewFrame(page);
+    await frame.locator('#rollback-result').waitFor({ timeout: 10_000 });
+    const txt = await frame.locator('#rollback-result').textContent();
+    check(txt === 'seen=true,remaining=0,adds=1,rems=1,clicks=0', `W3P-7: failed setup detaches DOM shell, removes listener (1/1), and delivers 0 clicks after dispatch (${txt})`);
+    await page.evaluate(() => window.harness.stop());
+  }
+}
 // A program that fails after its bindings allocated a timer is torn down
 // after its result: no frame and no further output remain.
 {

@@ -1,13 +1,12 @@
 -- Procedural pixel-art RGBA surfaces and sprite sheets for Huygens Landing.
--- Built once at startup in pure Titan and uploaded to offscreen canvases.
+-- Built once at startup in pure Titan and uploaded to offscreen canvases via
+-- `browser.image_data_from_rgba` and `canvas.d.ts`.
 
 local browser = import "browser"
+local canvas = import "canvas"
 local math = import "math"
 local physics = import "physics"
 local strings = import "string"
-
-local type Val = browser.BrowserValue
-
 const VW: integer = 320
 const VH: integer = 200
 const DISPLAY_W: integer = VW * 2
@@ -177,20 +176,23 @@ local function Surface:encode(): string
   return out:drain()
 end
 
-local function expect_handle(v: Val): browser.BrowserHandle
-  case v
-  when is_handle(h) then return h
-  end
-  raise "expected a Canvas BrowserHandle from bindings.js"
+local function upload(document: canvas.Document, surf: Surface): canvas.HTMLCanvasElement
+  const img = browser.image_data_from_rgba(surf.w, surf.h, surf:encode())
+  defer img:close()
+  const offscreen = document:create_canvas()
+  local ok = false
+  defer if not ok then offscreen:close() end
+  offscreen:set_width(surf.w)
+  offscreen:set_height(surf.h)
+  const ctx? = offscreen:get_context_2d(nil)
+  if ctx == nil then raise "failed to acquire 2D context for offscreen surface" end
+  defer ctx:close()
+  ctx:put_image_data(img, 0, 0)
+  ok = true
+  return offscreen
 end
 
-local function upload(from_rgba: browser.BrowserHandle, surf: Surface): browser.BrowserHandle
-  return expect_handle(from_rgba:call(
-    Val.is_integer(surf.w), Val.is_integer(surf.h), Val.is_bytes(surf:encode())
-  ))
-end
-
-local function build_sky(from_rgba: browser.BrowserHandle): browser.BrowserHandle
+local function build_sky(document: canvas.Document): canvas.HTMLCanvasElement
   const surf = Surface.create(VW, VH, PX_SKY_0)
   for i = 1, #SKY_BANDS do
     const band = SKY_BANDS[i]
@@ -250,7 +252,7 @@ local function build_sky(from_rgba: browser.BrowserHandle): browser.BrowserHandl
     a = a + 0.03
   end
 
-  return upload(from_rgba, surf)
+  return upload(document, surf)
 end
 
 local function ridge_y(pts: const { RidgePt }, x: integer): integer
@@ -267,12 +269,12 @@ local function ridge_y(pts: const { RidgePt }, x: integer): integer
 end
 
 local function build_ridge(
-  from_rgba: browser.BrowserHandle,
+  document: canvas.Document,
   y_top: integer,
   h: integer,
   px: string,
   pts: const { RidgePt }
-): browser.BrowserHandle
+): canvas.HTMLCanvasElement
   const surf = Surface.create(RIDGE_W, h, PX_CLEAR)
   for x = 0, RIDGE_W - 1 do
     local top = ridge_y(pts, x) - y_top
@@ -281,10 +283,10 @@ local function build_ridge(
       surf:fill_rect(x, top, 1, h - top, px)
     end
   end
-  return upload(from_rgba, surf)
+  return upload(document, surf)
 end
 
-local function build_motes(from_rgba: browser.BrowserHandle): browser.BrowserHandle
+local function build_motes(document: canvas.Document): canvas.HTMLCanvasElement
   const surf = Surface.create(VW, MOTES_H, PX_CLEAR)
   local rng = 0x9e3779b9
   for _ = 1, MOTE_COUNT do
@@ -296,14 +298,10 @@ local function build_motes(from_rgba: browser.BrowserHandle): browser.BrowserHan
     surf:set(mx, my, PX_MOTE)
     surf:set(mx + 1, my, PX_MOTE)
   end
-  return upload(from_rgba, surf)
+  return upload(document, surf)
 end
 
-local function build_terrain(
-  from_rgba: browser.BrowserHandle,
-  get_2d: browser.BrowserHandle,
-  fill_text: browser.BrowserHandle
-): browser.BrowserHandle
+local function build_terrain(document: canvas.Document): canvas.HTMLCanvasElement
   const surf = Surface.create(VW, VH, PX_CLEAR)
   for x = 0, VW - 1 do
     const gy: integer = math.floor(physics.ground_y(x * 1.0) + 0.5)
@@ -332,12 +330,16 @@ local function build_terrain(
     surf:fill_rect(px1 + 2, py - 1, pw - 4, 1, PX_PAD_TOP)
   end
 
-  const canvas = upload(from_rgba, surf)
+  const surf_canvas = upload(document, surf)
   local ok = false
-  defer if not ok then canvas:close() end
+  defer if not ok then surf_canvas:close() end
 
-  const g = expect_handle(get_2d:call(Val.is_handle(canvas), Val.is_boolean(true)))
+  const g? = surf_canvas:get_context_2d(canvas.CanvasRenderingContext2DSettings { alpha = true })
+  if g == nil then raise "failed to acquire 2D context for terrain labels" end
   defer g:close()
+  g:set_fill_style("#f4edc4")
+  g:set_font("bold 6px monospace")
+  g:set_text_align("center")
   for i = 1, #physics.PADS do
     const pad = physics.PADS[i]
     const tag = strings.format("%s %dx", pad.name, pad.multiplier)
@@ -345,22 +347,17 @@ local function build_terrain(
     local cx = (pad.x1 + pad.x2) * 0.5
     if cx < 4.0 + half then cx = 4.0 + half end
     if cx > VW - 4.0 - half then cx = VW - 4.0 - half end
-    fill_text:call(
-      Val.is_handle(g), Val.is_string(tag),
-      Val.is_float(cx), Val.is_float(pad.y + 10.0),
-      Val.is_string("#f4edc4"), Val.is_string("bold 6px monospace"),
-      Val.is_string("center")
-    )
+    g:fill_text(tag, cx, pad.y + 10.0)
   end
 
   ok = true
-  return canvas
+  return surf_canvas
 end
 
 local function build_sprite(
-  from_rgba: browser.BrowserHandle,
+  document: canvas.Document,
   rows: const { string }
-): browser.BrowserHandle
+): canvas.HTMLCanvasElement
   const h = #rows
   const w = #rows[1]
   const surf = Surface.create(w, h, PX_CLEAR)
@@ -374,69 +371,55 @@ local function build_sprite(
       end
     end
   end
-  return upload(from_rgba, surf)
+  return upload(document, surf)
 end
 
-local function build_hud_bar(from_rgba: browser.BrowserHandle): browser.BrowserHandle
+local function build_hud_bar(document: canvas.Document): canvas.HTMLCanvasElement
   const surf = Surface.create(VW, 18, PX_HUD_BG)
   surf:fill_rect(0, 17, VW, 1, PX_HUD_RULE)
   surf:fill_rect(208, 5, 44, 6, PX_FUEL_TRACK)
-  return upload(from_rgba, surf)
+  return upload(document, surf)
 end
 
 record Assets
-  const sky: browser.BrowserHandle
-  const far_ridge: browser.BrowserHandle
-  const near_ridge: browser.BrowserHandle
-  const motes: browser.BrowserHandle
-  const terrain: browser.BrowserHandle
-  const hud_bar: browser.BrowserHandle
-  const probe: browser.BrowserHandle
-  const chute: browser.BrowserHandle
-  const flames: const { browser.BrowserHandle }
+  const scope: browser.HandleScope
+  const sky: canvas.HTMLCanvasElement
+  const far_ridge: canvas.HTMLCanvasElement
+  const near_ridge: canvas.HTMLCanvasElement
+  const motes: canvas.HTMLCanvasElement
+  const terrain: canvas.HTMLCanvasElement
+  const hud_bar: canvas.HTMLCanvasElement
+  const probe: canvas.HTMLCanvasElement
+  const chute: canvas.HTMLCanvasElement
+  const flames: const { canvas.HTMLCanvasElement }
 end
 
-function Assets.build(
-  from_rgba: browser.BrowserHandle,
-  get_2d: browser.BrowserHandle,
-  fill_text: browser.BrowserHandle
-): Assets
+function Assets.build(document: canvas.Document): Assets
+  const scope = browser.HandleScope(12)
   local ok = false
-  const opened: {browser.BrowserHandle} = {}
-  defer if not ok then
-    for i = #opened, 1, -1 do opened[i]:close() end
-  end
-  const track = function (h: browser.BrowserHandle): browser.BrowserHandle
-    opened[#opened + 1] = h
-    return h
+  defer if not ok then scope:close() end
+  const track = function (el: canvas.HTMLCanvasElement): canvas.HTMLCanvasElement
+    scope:track_handle(el:raw_handle())
+    return el
   end
 
-  const sky = track(build_sky(from_rgba))
-  const far_ridge = track(build_ridge(from_rgba, FAR_RIDGE_Y, FAR_RIDGE_H, PX_RIDGE_FAR, FAR_PTS))
-  const near_ridge = track(build_ridge(from_rgba, NEAR_RIDGE_Y, NEAR_RIDGE_H, PX_RIDGE_NEAR, NEAR_PTS))
-  const motes = track(build_motes(from_rgba))
-  const terrain = track(build_terrain(from_rgba, get_2d, fill_text))
-  const hud_bar = track(build_hud_bar(from_rgba))
-  const probe = track(build_sprite(from_rgba, PROBE_SPRITE))
-  const chute = track(build_sprite(from_rgba, CHUTE_SPRITE))
-  const f1 = track(build_sprite(from_rgba, FLAME_SPRITES[1]))
-  const f2 = track(build_sprite(from_rgba, FLAME_SPRITES[2]))
-  const f3 = track(build_sprite(from_rgba, FLAME_SPRITES[3]))
+  const sky = track(build_sky(document))
+  const far_ridge = track(build_ridge(document, FAR_RIDGE_Y, FAR_RIDGE_H, PX_RIDGE_FAR, FAR_PTS))
+  const near_ridge = track(build_ridge(document, NEAR_RIDGE_Y, NEAR_RIDGE_H, PX_RIDGE_NEAR, NEAR_PTS))
+  const motes = track(build_motes(document))
+  const terrain = track(build_terrain(document))
+  const hud_bar = track(build_hud_bar(document))
+  const probe = track(build_sprite(document, PROBE_SPRITE))
+  const chute = track(build_sprite(document, CHUTE_SPRITE))
+  const f1 = track(build_sprite(document, FLAME_SPRITES[1]))
+  const f2 = track(build_sprite(document, FLAME_SPRITES[2]))
+  const f3 = track(build_sprite(document, FLAME_SPRITES[3]))
 
+  const built = Assets(scope, sky, far_ridge, near_ridge, motes, terrain, hud_bar, probe, chute, { f1, f2, f3 })
   ok = true
-  return Assets(sky, far_ridge, near_ridge, motes, terrain, hud_bar, probe, chute, { f1, f2, f3 })
+  return built
 end
 
 function Assets:close()
-  self.sky:close()
-  self.far_ridge:close()
-  self.near_ridge:close()
-  self.motes:close()
-  self.terrain:close()
-  self.hud_bar:close()
-  self.probe:close()
-  self.chute:close()
-  for i = 1, #self.flames do
-    self.flames[i]:close()
-  end
+  self.scope:close()
 end

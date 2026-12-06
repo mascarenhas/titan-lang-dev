@@ -162,7 +162,7 @@ export function createFiles(root: HTMLElement, hooks: FilesHooks): FilesControll
         "aria-selected": String(view.active === path),
         class: view.errors.has(path) ? "has-error" : undefined,
       },
-      el("span", { class: "pg-tree-icon", "aria-hidden": "true" }, path.endsWith(".titan") ? "◇" : "◆"),
+      el("span", { class: "pg-tree-icon", "aria-hidden": "true" }, path.endsWith(".titan") ? "◇" : path.endsWith(".d.ts") ? "◈" : "◆"),
       el("span", { class: "pg-tree-name" }, path),
       el("span", { class: "pg-tree-meta" }, copy.files.lines(view.lines(path))),
       ...actions,

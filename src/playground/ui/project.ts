@@ -1,6 +1,6 @@
 // The editable project: files, preview mode, revision, per-example local
 // persistence of user edits, dirty tracking, and Reset support.
-import { projectProblem } from "../engine";
+import { compilerSources, hasDtsFiles, isDtsPath, projectProblem } from "../engine";
 import type { ExampleDefinition, Files, PreviewMode, Project } from "../types";
 
 export const ENTRY = "main.titan";
@@ -282,26 +282,24 @@ export class ProjectStore {
     if (this.changed) this.save();
   }
 
-  /** Project files in display order: the entry first, then folders, then bindings. */
+  /** Project files in display order: entry first, then .titan modules, then .d.ts declarations, then bindings.js. */
   paths(): string[] {
-    const rank = (path: string) => (path === ENTRY ? 0 : path === BINDINGS ? 2 : 1);
+    const rank = (path: string) => (path === ENTRY ? 0 : path === BINDINGS ? 3 : isDtsPath(path) ? 2 : 1);
     return Object.keys(this.files).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
   }
 
   /** Whether a run executes in the opaque preview frame rather than the console worker. */
   usesFrame(): boolean {
-    return this.previewMode !== "console" || BINDINGS in this.files;
+    return this.previewMode !== "console" || BINDINGS in this.files || hasDtsFiles(this.files);
   }
 
   project(): Project {
     return { v: 1, files: { ...this.files }, previewMode: this.previewMode };
   }
 
-  /** The `.titan` sources the compiler needs. */
-  titanFiles(): Files {
-    const titan: Files = {};
-    for (const [path, text] of Object.entries(this.files)) if (path.endsWith(".titan")) titan[path] = text;
-    return titan;
+  /** The `.titan` and `.d.ts` sources the compiler needs. */
+  compilerFiles(): Files {
+    return compilerSources(this.files);
   }
 
   edit(path: string, text: string): void {

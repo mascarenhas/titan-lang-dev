@@ -407,7 +407,7 @@ export function startPlayground(app: HTMLElement): void {
   async function ensureSynced(): Promise<number> {
     const revision = project.revision;
     if (engine && syncedRevision < revision) {
-      await engine.request("sync", { revision, files: project.titanFiles() }, revision);
+      await engine.request("sync", { revision, files: project.compilerFiles() }, revision);
       syncedRevision = Math.max(syncedRevision, revision);
     }
     return revision;
@@ -1077,7 +1077,7 @@ export function startPlayground(app: HTMLElement): void {
           renderInspectStale();
         }
       }
-      const blob = await exportBundle(built.project, built.build.image);
+      const blob = await exportBundle(built.project, built.build.image, built.build.generatedBindings);
       const url = URL.createObjectURL(blob);
       el("a", { href: url, download: "titan-playground.zip" }).click();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);

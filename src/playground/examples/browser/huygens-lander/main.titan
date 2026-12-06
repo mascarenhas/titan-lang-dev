@@ -1,9 +1,10 @@
 -- Huygens Landing on Titan — Main event loop, input handling, and mission driver.
--- All gameplay, rendering, and input policy live in Titan across four modules;
--- `bindings.js` provides only 29 raw Canvas 2D, DOM, and event primitives.
+-- Uses `canvas.d.ts`, `browser.listen_raf`, `browser.listen_dom_events`,
+-- and `browser.HandleScope` — zero handwritten `bindings.js`.
 
 local async = import "async"
 local browser = import "browser"
+local canvas = import "canvas"
 local math = import "math"
 local physics = import "physics"
 local render = import "render"
@@ -102,6 +103,7 @@ local function string_arg(v: Val): string
   case v
   when is_string(s) then return s
   when is_handle(h) then h:close()
+  else
   end
   return ""
 end
@@ -110,14 +112,17 @@ local function bool_arg(v: Val): boolean
   case v
   when is_boolean(b) then return b
   when is_handle(h) then h:close()
+  else
   end
   return false
 end
 
 local function int_arg(v: Val): integer
+  const n? = v:as_safe_int()
+  if n ~= nil then return n end
   case v
-  when is_integer(n) then return n
   when is_handle(h) then h:close()
+  else
   end
   return 0
 end
@@ -127,8 +132,28 @@ local function ignore_failure(...: Val): Val
   return Val.is_nil()
 end
 
-local function open_frames(source: browser.BrowserHandle):
-    async.CoalescingSubscription<|float, string|>
+local function simple_spec(
+  ev_type: string,
+  prevent_default: boolean?,
+  prevent_codes: string?,
+  ignore_selector: string?
+): browser.DomEventSpec
+  return browser.DomEventSpec {
+    type = ev_type,
+    coalesce = "none",
+    passive = nil,
+    capture = nil,
+    prevent_default = prevent_default,
+    prevent_codes = prevent_codes,
+    stop_propagation = nil,
+    ignore_selector = ignore_selector,
+    ignore_skips_emit = ignore_selector ~= nil and true or nil,
+    match_selector = nil,
+    extract_attr = nil,
+  }
+end
+
+local function open_frames(): async.CoalescingSubscription<|float, string|>
   local req: browser.BrowserRequest? = nil
   return async.CoalescingSubscription<|float, string|>(
     function (publish, fail, _): async.SubscriptionActions<|float|>
@@ -136,13 +161,12 @@ local function open_frames(source: browser.BrowserHandle):
         function () const open? = req; if open ~= nil then open:cancel() end end,
         function (_) const open? = req; if open ~= nil then req = nil; open:close() end end
       )
-      req = source:listen(function (...: Val): Val
-        case ...[1] when is_float(now_ms) then publish(now_ms) end
-        return Val.is_nil()
-      end, function (...: Val): Val
-        fail(browser.failure_text(...[1], ...[2]) or "animation frame failed")
-        return Val.is_nil()
-      end)
+      req = browser.listen_raf(function (now_ms: float, _: integer)
+        publish(now_ms)
+      end, function (message: string, thrown: browser.BrowserHandle, _: boolean)
+        thrown:close()
+        fail(#message > 0 and message or "animation frame failed")
+      end, nil)
       return actions
     end
   )
@@ -152,37 +176,45 @@ local function is_finished(phase: physics.Phase): boolean
   case phase
   when landed(_, _) then return true
   when crashed(_, _) then return true
+  else
   end
   return false
 end
 
 local function bind_hold_control(
   renderer: render.Renderer,
-  reqs: {browser.BrowserRequest},
-  btn: browser.BrowserHandle,
+  scope: browser.HandleScope,
+  btn: canvas.HTMLElement,
   on_down: function (integer): (),
   on_up: function (integer): (),
-  on_click: function (integer): ()
+  on_click: function (boolean): ()
 )
-  reqs[#reqs + 1] = renderer.on_pointer:listen(function (...: Val): Val
-    const ev_type = string_arg(...[1])
-    const button = int_arg(...[2])
-    const pointer_id = int_arg(...[5])
-    if ev_type == "pointerdown" then
-      if button == 0 then
-        on_down(pointer_id)
-        renderer:focus_canvas()
+  const specs: {browser.DomEventSpec} = {
+    simple_spec("pointerdown", true, nil, nil),
+    simple_spec("pointerup", nil, nil, nil),
+    simple_spec("pointerleave", nil, nil, nil),
+    simple_spec("pointercancel", nil, nil, nil),
+    simple_spec("click", nil, nil, nil),
+  }
+  scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_dom_events(btn:raw_handle(), specs, function (...: Val): Val
+      const ev_type = string_arg(...[1])
+      if ev_type == "pointerdown" then
+        const button = int_arg(...[6])
+        const pointer_id = int_arg(...[8])
+        if button == 0 then
+          on_down(pointer_id)
+          renderer:focus_canvas()
+        end
+      elseif ev_type == "pointerup" or ev_type == "pointercancel" or ev_type == "pointerleave" then
+        on_up(int_arg(...[8]))
+      elseif ev_type == "click" then
+        const is_keyboard = #string_arg(...[9]) == 0
+        on_click(is_keyboard)
       end
-    elseif ev_type == "pointerup" or ev_type == "pointerleave" or ev_type == "pointercancel" then
-      on_up(pointer_id)
-    end
-    return Val.is_nil()
-  end, ignore_failure, Val.is_handle(btn), Val.is_boolean(false), Val.is_boolean(true))
-
-  reqs[#reqs + 1] = renderer.on_click:listen(function (...: Val): Val
-    on_click(int_arg(...[1]))
-    return Val.is_nil()
-  end, ignore_failure, Val.is_handle(btn))
+      return Val.is_nil()
+    end, ignore_failure, nil)
+  end)
 end
 
 function main(_args: {string}): integer
@@ -190,7 +222,7 @@ function main(_args: {string}): integer
   defer renderer:close()
 
   const input = InputState(not renderer.reduced_motion)
-  const reqs: {browser.BrowserRequest} = {}
+  const req_scope = browser.HandleScope(12)
   local play_req: browser.BrowserRequest? = nil
   defer do
     const pr? = play_req
@@ -198,104 +230,113 @@ function main(_args: {string}): integer
       play_req = nil
       pr:close()
     end
-    for i = #reqs, 1, -1 do
-      reqs[i]:close()
-    end
+    req_scope:close()
   end
 
-  reqs[#reqs + 1] = renderer.on_window_key:listen(function (...: Val): Val
-    const ev_type = string_arg(...[1])
-    const code = string_arg(...[2])
-    const repeat_key = bool_arg(...[4])
-    const ignored = bool_arg(...[7])
-
-    if ev_type == "keyup" then
-      if code == "ArrowLeft" then input.key_arrow_left = false
-      elseif code == "KeyA" then input.key_a = false
-      elseif code == "ArrowRight" then input.key_arrow_right = false
-      elseif code == "KeyD" then input.key_d = false
-      elseif code == "ArrowUp" then input.key_arrow_up = false
-      elseif code == "KeyW" then input.key_w = false
-      elseif code == "Space" then input.key_space = false end
-    elseif ev_type == "keydown" then
-      if code == "Space" or code == "Enter" then
-        input.ptr_left.latch = 0
-        input.ptr_right.latch = 0
-        input.ptr_thrust.latch = 0
+  const win_specs: {browser.DomEventSpec} = {
+    simple_spec("keydown", nil, PREVENT_KEYS, IGNORE_SELECTOR),
+    simple_spec("keyup", nil, nil, nil),
+    simple_spec("blur", nil, nil, nil),
+  }
+  req_scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_dom_events(renderer.win:raw_handle(), win_specs, function (...: Val): Val
+      const ev_type = string_arg(...[1])
+      if ev_type == "blur" then
+        input:clear_held()
+        input.focus_lost = true
+        return Val.is_nil()
       end
-      if ignored then return Val.is_nil() end
-      if code == "ArrowLeft" then input.key_arrow_left = true; input.playing = true
-      elseif code == "KeyA" then input.key_a = true; input.playing = true
-      elseif code == "ArrowRight" then input.key_arrow_right = true; input.playing = true
-      elseif code == "KeyD" then input.key_d = true; input.playing = true
-      elseif code == "ArrowUp" then input.key_arrow_up = true; input.playing = true
-      elseif code == "KeyW" then input.key_w = true; input.playing = true
-      elseif code == "Space" then input.key_space = true; input.playing = true
-      elseif code == "KeyR" and not repeat_key then
-        input.reset_requested = true; input.playing = true
+      const code = string_arg(...[4])
+      const repeat_key = bool_arg(...[6])
+
+      if ev_type == "keyup" then
+        if code == "ArrowLeft" then input.key_arrow_left = false
+        elseif code == "KeyA" then input.key_a = false
+        elseif code == "ArrowRight" then input.key_arrow_right = false
+        elseif code == "KeyD" then input.key_d = false
+        elseif code == "ArrowUp" then input.key_arrow_up = false
+        elseif code == "KeyW" then input.key_w = false
+        elseif code == "Space" then input.key_space = false end
+      elseif ev_type == "keydown" then
+        if code == "ArrowLeft" then input.key_arrow_left = true; input.playing = true
+        elseif code == "KeyA" then input.key_a = true; input.playing = true
+        elseif code == "ArrowRight" then input.key_arrow_right = true; input.playing = true
+        elseif code == "KeyD" then input.key_d = true; input.playing = true
+        elseif code == "ArrowUp" then input.key_arrow_up = true; input.playing = true
+        elseif code == "KeyW" then input.key_w = true; input.playing = true
+        elseif code == "Space" then input.key_space = true; input.playing = true
+        elseif code == "KeyR" and not repeat_key then
+          input.reset_requested = true; input.playing = true
+        end
       end
-    end
-    return Val.is_nil()
-  end, ignore_failure, Val.is_string(PREVENT_KEYS), Val.is_string(IGNORE_SELECTOR))
+      return Val.is_nil()
+    end, ignore_failure, nil)
+  end)
 
-  reqs[#reqs + 1] = renderer.on_focus_loss:listen(function (...: Val): Val
-    input:clear_held()
-    input.focus_lost = true
-    return Val.is_nil()
-  end, ignore_failure)
+  req_scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_dom_events(renderer.doc:raw_handle(), { simple_spec("visibilitychange", nil, nil, nil) }, function (...: Val): Val
+      if bool_arg(...[4]) then
+        input:clear_held()
+        input.focus_lost = true
+      end
+      return Val.is_nil()
+    end, ignore_failure, nil)
+  end)
 
-  reqs[#reqs + 1] = renderer.on_pointer:listen(function (...: Val): Val
-    if string_arg(...[1]) == "pointerdown" then
-      input.playing = true
-      renderer:focus_canvas()
-    end
-    return Val.is_nil()
-  end, ignore_failure, Val.is_handle(renderer.canvas), Val.is_boolean(false), Val.is_boolean(false))
-
-  bind_hold_control(renderer, reqs, renderer.btn_left,
-    function (pid: integer) input.ptr_left:press(pid); input.playing = true end,
-    function (pid: integer) input.ptr_left:release(pid) end,
-    function (detail: integer)
-      input.playing = true
-      if detail == 0 and input.ptr_left.latch == 0 then input.pulse_left = TAP_PULSE_S end
-      input.ptr_left.latch = 0
-    end)
-
-  bind_hold_control(renderer, reqs, renderer.btn_thrust,
-    function (pid: integer) input.ptr_thrust:press(pid); input.playing = true end,
-    function (pid: integer) input.ptr_thrust:release(pid) end,
-    function (detail: integer)
-      input.playing = true
-      if detail == 0 and input.ptr_thrust.latch == 0 then input.pulse_thrust = TAP_PULSE_S end
-      input.ptr_thrust.latch = 0
-    end)
-
-  bind_hold_control(renderer, reqs, renderer.btn_right,
-    function (pid: integer) input.ptr_right:press(pid); input.playing = true end,
-    function (pid: integer) input.ptr_right:release(pid) end,
-    function (detail: integer)
-      input.playing = true
-      if detail == 0 and input.ptr_right.latch == 0 then input.pulse_right = TAP_PULSE_S end
-      input.ptr_right.latch = 0
-    end)
-
-  reqs[#reqs + 1] = renderer.on_click:listen(function (...: Val): Val
-    input.playing = true
-    input.reset_requested = true
-    renderer:focus_canvas()
-    return Val.is_nil()
-  end, ignore_failure, Val.is_handle(renderer.btn_restart))
-
-  const play_btn? = renderer.btn_play
-  if play_btn ~= nil then
-    play_req = renderer.on_click:listen(function (...: Val): Val
+  req_scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_dom_events(renderer.stage_canvas:raw_handle(), { simple_spec("pointerdown", nil, nil, nil) }, function (...: Val): Val
       input.playing = true
       renderer:focus_canvas()
       return Val.is_nil()
-    end, ignore_failure, Val.is_handle(play_btn))
+    end, ignore_failure, nil)
+  end)
+
+  bind_hold_control(renderer, req_scope, renderer.btn_left,
+    function (pid: integer) input.ptr_left:press(pid); input.playing = true end,
+    function (pid: integer) input.ptr_left:release(pid) end,
+    function (is_keyboard: boolean)
+      input.playing = true
+      if is_keyboard and input.ptr_left.latch == 0 then input.pulse_left = TAP_PULSE_S end
+      input.ptr_left.latch = 0
+    end)
+
+  bind_hold_control(renderer, req_scope, renderer.btn_thrust,
+    function (pid: integer) input.ptr_thrust:press(pid); input.playing = true end,
+    function (pid: integer) input.ptr_thrust:release(pid) end,
+    function (is_keyboard: boolean)
+      input.playing = true
+      if is_keyboard and input.ptr_thrust.latch == 0 then input.pulse_thrust = TAP_PULSE_S end
+      input.ptr_thrust.latch = 0
+    end)
+
+  bind_hold_control(renderer, req_scope, renderer.btn_right,
+    function (pid: integer) input.ptr_right:press(pid); input.playing = true end,
+    function (pid: integer) input.ptr_right:release(pid) end,
+    function (is_keyboard: boolean)
+      input.playing = true
+      if is_keyboard and input.ptr_right.latch == 0 then input.pulse_right = TAP_PULSE_S end
+      input.ptr_right.latch = 0
+    end)
+
+  req_scope:acquire_request(function (): browser.BrowserRequest
+    return browser.listen_dom_events(renderer.btn_restart:raw_handle(), { simple_spec("click", nil, nil, nil) }, function (...: Val): Val
+      input.playing = true
+      input.reset_requested = true
+      renderer:focus_canvas()
+      return Val.is_nil()
+    end, ignore_failure, nil)
+  end)
+
+  const play_btn? = renderer.btn_play
+  if play_btn ~= nil then
+    play_req = browser.listen_dom_events(play_btn:raw_handle(), { simple_spec("click", nil, nil, nil) }, function (...: Val): Val
+      input.playing = true
+      renderer:focus_canvas()
+      return Val.is_nil()
+    end, ignore_failure, nil)
   end
 
-  const frames = open_frames(renderer.on_raf)
+  const frames = open_frames()
   defer frames:close()
 
   local drop = 1
@@ -370,6 +411,7 @@ function main(_args: {string}): integer
             case probe.phase
             when landed(_, score) then
               if score > best then best = score end
+            else
             end
             renderer:spawn_fx(event, probe.x, probe.y, probe.vx, probe.vy)
           end
