@@ -1,6 +1,5 @@
 // Project file-name rules, enforced on create, rename, share decode and zip.
-
-import type { Files } from '../types.ts';
+import type { Files, GeneratedBindings } from '../types.ts';
 
 export const MAX_PROJECT_FILES = 128;
 export const MAX_PROJECT_BYTES = 2 * 1024 * 1024;
@@ -8,6 +7,43 @@ const MAX_PATH_LENGTH = 255;
 // A Set, not a Record: a Record lookup of "__proto__" would read the prototype.
 const MAGIC_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
+
+export function isTitanPath(path: string): boolean {
+  return path.endsWith('.titan');
+}
+
+export function isDtsPath(path: string): boolean {
+  return path.endsWith('.d.ts');
+}
+
+export function isCompilerSourcePath(path: string): boolean {
+  return path.endsWith('.titan') || path.endsWith('.d.ts');
+}
+
+export function hasDtsFiles(files: Files): boolean {
+  return Object.keys(files).some(isDtsPath);
+}
+
+/** Bare ES module specifiers bundled locally by the playground. */
+const BUNDLED_DTS_IMPORTS: Record<string, true> = { three: true };
+
+export function unsupportedDtsImports(imports: readonly string[]): string[] {
+  return imports.filter(spec => !Object.hasOwn(BUNDLED_DTS_IMPORTS, spec));
+}
+
+/** Validates a `Build.generatedBindings` payload against `.d.ts` presence and bundled-specifier policy. */
+export function isValidGeneratedBindings(
+  value: unknown,
+  requiresDts: boolean,
+): value is GeneratedBindings | null | undefined {
+  if (value === undefined || value === null) return !requiresDts;
+  if (!requiresDts) return false;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const gen = value as Record<string, unknown>;
+  if (typeof gen.combined !== 'string' || gen.combined.length === 0) return false;
+  if (!Array.isArray(gen.imports)) return false;
+  return gen.imports.every(item => typeof item === 'string' && Object.hasOwn(BUNDLED_DTS_IMPORTS, item));
+}
 /**
  * Why `path` cannot name a project file next to `existing` paths, or null
  * when it can. Paths are relative POSIX paths outside the reserved `titan/`

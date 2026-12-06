@@ -12,21 +12,21 @@ import jsonRoundtripMain from "./runtime/json-roundtrip/main.titan?raw";
 import miniReactMain from "./browser/mini-react/main.titan?raw";
 import miniReactRuntime from "./browser/mini-react/react.titan?raw";
 import miniReactStyles from "./browser/mini-react/styles.titan?raw";
-import miniReactBindings from "./browser/mini-react/bindings.js?raw";
+import miniReactDomDts from "./browser/mini-react/dom.d.ts?raw";
 
 import huygensLanderMain from "./browser/huygens-lander/main.titan?raw";
 import huygensLanderPhysics from "./browser/huygens-lander/physics.titan?raw";
 import huygensLanderAssets from "./browser/huygens-lander/assets.titan?raw";
 import huygensLanderRender from "./browser/huygens-lander/render.titan?raw";
-import huygensLanderBindings from "./browser/huygens-lander/bindings.js?raw";
+import huygensLanderCanvasDts from "./browser/huygens-lander/canvas.d.ts?raw";
 
 import gravityAssistMain from "./browser/gravity-assist/main.titan?raw";
 import gravityAssistOrbit from "./browser/gravity-assist/orbit.titan?raw";
 import gravityAssistTextures from "./browser/gravity-assist/textures.titan?raw";
 import gravityAssistScene from "./browser/gravity-assist/scene.titan?raw";
 import gravityAssistHud from "./browser/gravity-assist/hud.titan?raw";
-import gravityAssistBindings from "./browser/gravity-assist/bindings.js?raw";
-
+import gravityAssistDomDts from "./browser/gravity-assist/dom.d.ts?raw";
+import gravityAssistThreeDts from "./browser/gravity-assist/three.d.ts?raw";
 import fetchJsonMain from "./browser/fetch-json/main.titan?raw";
 
 import vfsSqliteMain from "./browser/vfs-sqlite/main.titan?raw";
@@ -114,21 +114,21 @@ export const examples: readonly ExampleDefinition[] = [
     slug: "mini-react",
     title: "Mini-React",
     category: "Browser",
-    summary: "Virtual DOM diffing, useState and useEffect hooks, themed styles, and named-argument syntax in lieu of JSX.",
+    summary: "Virtual DOM diffing, useState and useEffect hooks, themed styles, and typed dom.d.ts bindings with zero custom JavaScript.",
     bookLink: "/book/functions/#named-calls",
     previewMode: "dom",
     files: {
       "main.titan": miniReactMain,
       "react.titan": miniReactRuntime,
       "styles.titan": miniReactStyles,
-      "bindings.js": miniReactBindings,
+      "dom.d.ts": miniReactDomDts,
     },
   },
   {
     slug: "huygens-lander",
     title: "Huygens Landing on Titan",
     category: "Browser",
-    summary: "Pixel-art 2D descent over Titan’s tholin haze, methane lakes, and water-ice pads — multi-module rendering and thin canvas bindings.",
+    summary: "Pixel-art 2D descent over Titan’s tholin haze, methane lakes, and water-ice pads — typed canvas.d.ts bindings and direct RGBA surface uploads.",
     bookLink: "/book/standard-library-browser/",
     previewMode: "canvas2d",
     files: {
@@ -136,14 +136,14 @@ export const examples: readonly ExampleDefinition[] = [
       "physics.titan": huygensLanderPhysics,
       "assets.titan": huygensLanderAssets,
       "render.titan": huygensLanderRender,
-      "bindings.js": huygensLanderBindings,
+      "canvas.d.ts": huygensLanderCanvasDts,
     },
   },
   {
     slug: "gravity-assist",
     title: "3D Gravity Assist Simulator",
     category: "Browser",
-    summary: "Restricted three-body Saturn + Titan 3D slingshot in Three.js — Velocity Verlet physics, thruster burns, and Δv scoring.",
+    summary: "Restricted three-body Saturn + Titan 3D slingshot in Three.js — Velocity Verlet physics driven directly through three.d.ts and dom.d.ts.",
     bookLink: "/book/standard-library-browser/",
     previewMode: "three",
     files: {
@@ -152,7 +152,8 @@ export const examples: readonly ExampleDefinition[] = [
       "textures.titan": gravityAssistTextures,
       "scene.titan": gravityAssistScene,
       "hud.titan": gravityAssistHud,
-      "bindings.js": gravityAssistBindings,
+      "dom.d.ts": gravityAssistDomDts,
+      "three.d.ts": gravityAssistThreeDts,
     },
   },
   {

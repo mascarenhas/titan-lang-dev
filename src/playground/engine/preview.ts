@@ -5,9 +5,9 @@
 // error is delivered; a run whose `main` returns stays live until Stop.
 
 import type { Image, PreviewMode, RunEvent } from '../types.ts';
+import bindingsContractSource from './bindings-contract.js?raw';
 import describeSource from './describe.js?raw';
 import frameSource from './preview-frame.js?raw';
-
 /** The verified vendored Three graph: `three.module.js` and its `three.core.js`. */
 export interface ThreeSources {
   module: string;
@@ -18,7 +18,9 @@ export interface PreviewOptions {
   mount: HTMLElement;
   image: Image;
   bindings: string | null;
-  /** Supplied whenever the project has `bindings.js`, so bare `three` always resolves. */
+  /** Combined self-contained `.bindings.mjs` emitted from project `.d.ts` files, if any. */
+  generatedBindings: string | null;
+  /** Supplied whenever custom `bindings.js` exists or `.d.ts` imports `"three"`, so bare `three` resolves. */
   three: ThreeSources | null;
   mode: PreviewMode;
   env: Record<string, string>;
@@ -34,7 +36,7 @@ const INHERITED_STYLE = ['color', 'background-color', 'font-family', 'color-sche
 // The bootstrap is a classic script, so it can install the frame's import map
 // (with frame-local blob URLs for Three) before the first module loads.
 const FRAME_DOCUMENT = (() => {
-  const bootstrap = `(() => {\n${describeSource.replace(/^export function describe/m, 'function describe')}\n${frameSource}\n})();`;
+  const bootstrap = `(() => {\n${describeSource.replace(/^export function describe/m, 'function describe')}\n${bindingsContractSource.replace(/^export function resolveHostBindings/m, 'function resolveHostBindings')}\n${frameSource}\n})();`;
   if (bootstrap.includes('</script')) throw new Error('preview bootstrap cannot contain </script');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -122,7 +124,15 @@ export function startPreview(options: PreviewOptions): { stop(): void } {
     if (port) {
       const timer = setTimeout(remove, CLOSE_GRACE_MS);
       port.onmessage = message => {
-        if (message.data?.type === 'closed') {
+        const data: unknown = message.data;
+        if (!data || typeof data !== 'object' || !('run' in data) || data.run !== run) return;
+        const type = (data as Record<string, unknown>).type;
+        if (type === 'closed') {
+          clearTimeout(timer);
+          remove();
+        } else if (type === 'error') {
+          const runEvent = frameEvent(data as Record<string, unknown>);
+          if (runEvent) options.onEvent(runEvent);
           clearTimeout(timer);
           remove();
         }
@@ -151,8 +161,8 @@ export function startPreview(options: PreviewOptions): { stop(): void } {
     // An opaque frame's origin can only be targeted as '*'; the port is private.
     iframe.contentWindow?.postMessage({ type: 'titan-playground:port', run }, '*', [channel.port2]);
     port.postMessage({
-      type: 'start', mode: options.mode, bindings: options.bindings, three: options.three, env: options.env,
-      style: inheritedStyle(options.mount),
+      type: 'start', mode: options.mode, bindings: options.bindings, generatedBindings: options.generatedBindings,
+      three: options.three, env: options.env, style: inheritedStyle(options.mount),
       mjs: options.image.mjs, wasm: options.image.wasm, trace: options.image.trace, stdin: options.stdin,
     });
   };

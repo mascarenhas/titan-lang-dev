@@ -5,8 +5,9 @@
 // name, and the project's source snapshot under `project/`.
 
 import { zipSync, type Zippable } from 'fflate';
-import type { Image, Project } from '../types.ts';
-import { projectProblem } from './paths.ts';
+import type { GeneratedBindings, Image, Project } from '../types.ts';
+import bindingsContractSource from './bindings-contract.js?raw';
+import { hasDtsFiles, isValidGeneratedBindings, projectProblem } from './paths.ts';
 import virtualProcessSource from './virtual-process.js?raw';
 import virtualProcessPolicySource from './virtual-process-policy.js?raw';
 export interface BundleSources {
@@ -23,8 +24,14 @@ const ZIP_TIME = new Date('2026-01-01T00:00:00Z');
 const PREVIEW_MODES = ['console', 'canvas2d', 'dom', 'three'];
 const THREAD_HEADERS = '/*\n  Cross-Origin-Opener-Policy: same-origin\n  Cross-Origin-Embedder-Policy: require-corp\n';
 
-function hostPage(project: Project, hasBindings: boolean, hasProcess: boolean): string {
-  const importMap = hasBindings ?
+function hostPage(
+  project: Project,
+  hasCustomBindings: boolean,
+  hasGeneratedBindings: boolean,
+  needsThree: boolean,
+  hasProcess: boolean,
+): string {
+  const importMap = needsThree ?
     '\n<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>' : '';
   const processImport = hasProcess ? '\nimport { createProcessRegistry } from "./virtual-process-policy.js";' : '';
   const processSetup = hasProcess ? `\nconst processes = createProcessRegistry({
@@ -32,6 +39,16 @@ function hostPage(project: Project, hasBindings: boolean, hasProcess: boolean): 
   createWorker: () => new Worker(new URL("./app.mjs#titan-os-process", import.meta.url), { type: "module" }),
 });` : '';
   const processOption = hasProcess ? '\n  processes,' : '';
+  const isInteractive = project.previewMode !== 'console' || hasCustomBindings;
+  const needsBindingsHelper = hasCustomBindings || hasGeneratedBindings;
+  const helperScript = needsBindingsHelper
+    ? `\n${bindingsContractSource.replace(/^export function resolveHostBindings/m, 'function resolveHostBindings').trim()}\n`
+    : '';
+  const genLoad = hasGeneratedBindings ? 'await import("./generated.bindings.mjs")' : 'null';
+  const customLoad = hasCustomBindings ? 'await import("./bindings.js")' : 'null';
+  const bindingsSetup = needsBindingsHelper
+    ? `const { bindings, reflection } = resolveHostBindings(${genLoad}, ${customLoad}, host);`
+    : `const bindings = {};\nconst reflection = undefined;`;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -63,38 +80,61 @@ canvas.height = 400;
 if (mode === "canvas2d" || mode === "three") stage.append(canvas);
 stage.addEventListener("pointerdown", () => stage.focus({ preventScroll: true }));
 const controller = new AbortController();
-const bindings = ${hasBindings ?
-    '(await import("./bindings.js")).default({ root: stage, canvas, signal: controller.signal })' : '{}'};${processSetup}
-const instance = create({
-  bindings,${processOption}
-  requireTrace: true,
-  env: { PLAYGROUND_ORIGIN: location.origin },
-  stdout: show("stdout"),
-  stderr: show("stderr"),
-});
-// The program reports its own errors on stderr; the page adds how it ended.
+const host = { root: stage, canvas, signal: controller.signal };${helperScript}${processSetup}
+let instance = null;
+let closed = false;
+const shutdown = () => {
+  if (closed) return;
+  closed = true;
+  controller.abort();
+  return instance ? instance.dispose() : undefined;
+};
+${isInteractive ? 'window.addEventListener("pagehide", () => { void shutdown(); });' : ''}
 try {
+  ${bindingsSetup}
+  instance = create({
+    bindings,
+    ...(reflection !== undefined ? { reflection } : {}),
+    directBlobBorrow: true,${processOption}
+    requireTrace: true,
+    env: { PLAYGROUND_ORIGIN: location.origin },
+    stdout: show("stdout"),
+    stderr: show("stderr"),
+  });
   const result = await instance.run([]);
   output.textContent += \`(\${result.kind}, status \${result.status})\\n\`;
+${isInteractive ? '  if (result.kind !== "returned") await shutdown();' : ''}
 } catch (error) {
   output.textContent += \`\${error}\\n\`;
-}
-${hasBindings ? '// Interactive programs keep running; reload the page to restart.' : 'await instance.dispose();'}
+  ${isInteractive ? 'await shutdown();' : ''}
+}${isInteractive ? '' : ' finally {\n  await shutdown();\n}'}
 </script>
 </body>
 </html>
 `;
 }
 
-export async function buildBundle(project: Project, image: Image, sources: BundleSources): Promise<Blob> {
+export async function buildBundle(
+  project: Project,
+  image: Image,
+  sources: BundleSources,
+  generatedBindings: GeneratedBindings | null = null,
+): Promise<Blob> {
   const problem = projectProblem(project.files) ??
     (PREVIEW_MODES.includes(project.previewMode) ? null : 'The project names an unknown preview mode.');
   if (problem) throw new Error(problem);
   const utf8 = new TextEncoder();
   const bindings = project.files['bindings.js'];
+  const hasCustomBindings = bindings !== undefined;
+  const requiresDts = hasDtsFiles(project.files);
+  if (!isValidGeneratedBindings(generatedBindings, requiresDts)) {
+    throw new Error('The build generatedBindings payload does not match the project .d.ts files.');
+  }
+  const hasGeneratedBindings = Boolean(generatedBindings?.combined);
+  const needsThree = hasCustomBindings || (generatedBindings?.imports.includes('three') ?? false);
   const hasProcess = image.capabilities?.process === true;
   const files: Zippable = {
-    'index.html': utf8.encode(hostPage(project, bindings !== undefined, hasProcess)),
+    'index.html': utf8.encode(hostPage(project, hasCustomBindings, hasGeneratedBindings, needsThree, hasProcess)),
     'app.mjs': utf8.encode(image.mjs),
     // Already compressed or high-entropy payloads are stored.
     'app.wasm': [image.wasm, { level: 0 }],
@@ -113,8 +153,13 @@ export async function buildBundle(project: Project, image: Image, sources: Bundl
   if (image.capabilities?.threads === true) {
     files['_headers'] = utf8.encode(THREAD_HEADERS);
   }
+  if (hasGeneratedBindings && generatedBindings) {
+    files['generated.bindings.mjs'] = utf8.encode(generatedBindings.combined);
+  }
   if (bindings !== undefined) {
     files['bindings.js'] = utf8.encode(bindings);
+  }
+  if (needsThree) {
     const three = await sources.three();
     files.vendor = { 'three.module.js': three.module, 'three.core.js': three.core, 'three.LICENSE.txt': three.license };
   }

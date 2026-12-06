@@ -5,6 +5,7 @@
 // private windows) or quota is tight, the compiler Worker keeps working with
 // its in-memory caches alone.
 import type { Build, Section } from '../types.ts';
+import { isValidGeneratedBindings } from './paths.ts';
 
 const DB_NAME = 'titan-playground-builds-v1';
 const DB_VERSION = 1;
@@ -97,6 +98,9 @@ function isValidStoredBuild(value: unknown, version: string): value is StoredBui
   if (!image.companions || typeof image.companions !== 'object') return false;
   for (const bytes of Object.values(image.companions as Record<string, unknown>)) {
     if (!(bytes instanceof Uint8Array)) return false;
+  }
+  if (build.generatedBindings !== undefined && build.generatedBindings !== null) {
+    if (!isValidGeneratedBindings(build.generatedBindings, true)) return false;
   }
   return true;
 }

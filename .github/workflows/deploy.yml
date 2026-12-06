@@ -287,7 +287,7 @@ jobs:
           unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 LUA_INIT LUA_INIT_5_5 \
             ROCKS_TREE TITAN_ROOT TITANC TITAN_PATH TITAN_PATH_0_6 TITAN_TARGET
           make lua luarocks PREFIX="$prefix"
-          "$prefix/bin/luarocks" make --force
+          "$prefix/bin/luarocks" make --force titan-[0-9]*.rockspec
           make lua-browser PREFIX="$prefix"
           make browser-sdk PREFIX="$prefix"
           make playground-sdk PREFIX="$prefix" PLAYGROUND_OUT="$out"

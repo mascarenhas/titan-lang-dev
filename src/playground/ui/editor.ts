@@ -42,22 +42,21 @@ import { cassiniEditorTheme, cassiniHighlighting } from "./highlight";
 import { renderHighlighted } from "./highlight-code";
 import { titanLanguage } from "./titan-language";
 
-export function isTitanPath(path: string): boolean {
-  return path.endsWith(".titan");
-}
+import { isDtsPath, isTitanPath } from "../engine";
+export { isDtsPath, isTitanPath };
 
 export interface EditorHooks {
   onChange(path: string, text: string): void;
   onCursor(path: string, line: number, column: number): void;
   hover(path: string, offset: number): Promise<Hover | null>;
   complete(path: string, offset: number): Promise<Completion | null>;
+  openLocation?(path: string, line: number): void;
   run(): void;
   share(): void;
   toggleDrawer(): void;
   cardKicker(severity: Diagnostic["severity"]): string;
   cardSource: string;
 }
-
 // ---------------------------------------------------------------------------
 // Line marks: the runtime fault line (▲ + lens), C ↔ Titan links, flashes and
 // diagnostic cards. Marks hold document offsets and follow edits; a runtime
@@ -199,6 +198,7 @@ const COMPLETION_TYPES: Record<string, string> = {
 export interface EditorController {
   readonly view: EditorView;
   open(path: string, text: string, readOnly?: boolean): void;
+  updateReadOnly(path: string, text: string): void;
   forget(path: string): void;
   current(): string | null;
   setDiagnostics(byPath: ReadonlyMap<string, readonly Diagnostic[]>): void;
@@ -232,7 +232,7 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
       hoverTooltip(async (_view, pos) => {
         const hover = await hooks.hover(path, pos);
         if (!hover || hover.at.path !== path) return null;
-        return { pos: hover.at.from, end: hover.at.to, create: () => ({ dom: hoverCard(hover) }) };
+        return { pos: hover.at.from, end: hover.at.to, create: () => ({ dom: hoverCard(hover, hooks.openLocation) }) };
       }),
       autocompletion({
         override: [
@@ -247,7 +247,13 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
                   label: item.label,
                   type: COMPLETION_TYPES[item.kind] ?? item.kind,
                   detail: item.detail,
-                  info: item.summary,
+                  info: item.summary
+                    ? () => {
+                        const box = el("div", { class: "pg-comp-info" });
+                        box.append(...renderInlineMarkdown(item.summary!));
+                        return box;
+                      }
+                    : undefined,
                 }),
               ),
               validFor: /^[A-Za-z_][A-Za-z0-9_]*$/,
@@ -259,7 +265,13 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
   }
 
   function extensions(path: string, readOnly: boolean): Extension[] {
-    const language = isTitanPath(path) ? [titanLanguage] : /\.m?js$/.test(path) ? [javascript()] : [];
+    const language = isTitanPath(path)
+      ? [titanLanguage]
+      : isDtsPath(path) || /\.ts$/.test(path)
+        ? [javascript({ typescript: true })]
+        : /\.m?js$/.test(path)
+          ? [javascript()]
+          : [];
     return [
       shortcuts,
       lineNumbers(),
@@ -372,6 +384,22 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
       const line = state.doc.lineAt(head);
       hooks.onCursor(path, line.number, head - line.from + 1);
     },
+    updateReadOnly(path, text) {
+      if (currentPath === path) {
+        if (view.state.doc.toString() === text) return;
+        const scrollTop = view.scrollDOM.scrollTop;
+        const scrollLeft = view.scrollDOM.scrollLeft;
+        const next = EditorState.create({ doc: text, extensions: extensions(path, true) });
+        view.setState(next);
+        view.scrollDOM.scrollTop = scrollTop;
+        view.scrollDOM.scrollLeft = scrollLeft;
+        return;
+      }
+      const parked = states.get(path);
+      if (parked && parked.doc.toString() !== text) {
+        states.set(path, EditorState.create({ doc: text, extensions: extensions(path, true) }));
+      }
+    },
     forget(path) {
       states.delete(path);
       scrolls.delete(path);
@@ -418,14 +446,79 @@ function tokenEnd(state: EditorState, from: number): number {
   return from + (match ? match[0].length : 0);
 }
 
-function hoverCard(hover: Hover): HTMLElement {
+/** Splits inline backtick code spans into safe text nodes and `<code>` elements (no innerHTML). */
+function renderInlineMarkdown(text: string): (string | Node)[] {
+  const nodes: (string | Node)[] = [];
+  const re = /`([^`]+)`/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > last) nodes.push(text.slice(last, match.index));
+    nodes.push(el("code", { class: "pg-hover-code" }, match[1]));
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
+}
+
+function renderParagraphs(text: string, className: string): HTMLElement[] {
+  return text
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) => el("p", { class: className }, ...renderInlineMarkdown(line)));
+}
+
+function hoverCard(hover: Hover, openLocation?: (path: string, line: number) => void): HTMLElement {
   const signature = el("pre", { class: "pg-hover-signature" });
   renderHighlighted(signature, hover.signature);
-  return el(
-    "div",
-    { class: "pg-hover" },
-    signature,
-    hover.summary ? el("p", { class: "pg-hover-summary" }, hover.summary) : null,
-    hover.declaration ? el("p", { class: "pg-hover-declaration" }, el("code", {}, hover.declaration.path)) : null,
-  );
+  const children: (Node | null)[] = [signature];
+
+  if (hover.summary) {
+    children.push(...renderParagraphs(hover.summary, "pg-hover-summary"));
+  }
+  if (hover.description) {
+    children.push(...renderParagraphs(hover.description, "pg-hover-desc"));
+  }
+  if (hover.tags && hover.tags.length > 0) {
+    const tagList = el("ul", { class: "pg-hover-tags" });
+    for (const tag of hover.tags) {
+      const li = el(
+        "li",
+        {},
+        el("span", { class: "pg-hover-tag-name" }, `@${tag.name}`),
+        " ",
+        ...renderInlineMarkdown(tag.value),
+      );
+      tagList.append(li);
+    }
+    children.push(tagList);
+  }
+  if (hover.sections && hover.sections.length > 0) {
+    for (const section of hover.sections) {
+      if (section.lines.length === 0) continue;
+      const block = el("div", { class: "pg-hover-section" }, el("div", { class: "pg-hover-section-head" }, section.heading));
+      const pre = el("pre", { class: "pg-hover-section-code" });
+      renderHighlighted(pre, section.lines.join("\n"));
+      block.append(pre);
+      children.push(block);
+    }
+  }
+  if (hover.origin) {
+    const origin = hover.origin;
+    const label = `${origin.path}:${origin.line}`;
+    if (openLocation) {
+      const btn = el("button", { type: "button", class: "pg-hover-origin-btn" }, label);
+      btn.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        openLocation(origin.path, origin.line);
+      });
+      children.push(el("p", { class: "pg-hover-declaration" }, "Source: ", btn));
+    } else {
+      children.push(el("p", { class: "pg-hover-declaration" }, "Source: ", el("code", {}, label)));
+    }
+  } else if (hover.declaration) {
+    children.push(el("p", { class: "pg-hover-declaration" }, el("code", {}, hover.declaration.path)));
+  }
+  return el("div", { class: "pg-hover" }, ...children);
 }

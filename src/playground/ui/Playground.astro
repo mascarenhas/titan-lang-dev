@@ -123,6 +123,15 @@ const tabs = ["output", "preview", "problems", "inspect"] as const;
         <button type="button" class="pg-icon-btn pg-icon-btn--small" data-pg="new-file" title={copy.toolbar.newFile} aria-label={copy.toolbar.newFile}>+</button>
       </div>
       <ul class="pg-tree" role="tree" aria-label={copy.files.project} data-pg="project-tree"></ul>
+      <div class="pg-generated-group" data-pg="generated-group" hidden>
+        <div class="pg-drawer-head">
+          <span class="pg-kicker">{copy.files.generated}</span>
+        </div>
+        <button type="button" class="pg-tree-toggle" data-pg="generated-toggle" aria-expanded="false" aria-controls="pg-generated-tree">
+          <span class="pg-tree-icon" aria-hidden="true">▸</span>generated/<span class="pg-tree-meta" data-pg="generated-count">{copy.files.readOnly}</span>
+        </button>
+        <ul class="pg-tree pg-tree--library pg-tree--generated" id="pg-generated-tree" role="tree" aria-label={copy.files.generated} data-pg="generated-tree" hidden></ul>
+      </div>
       <div class="pg-drawer-head">
         <span class="pg-kicker">{copy.files.stdlib}</span>
       </div>

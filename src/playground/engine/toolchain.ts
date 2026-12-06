@@ -8,8 +8,12 @@
 // companion loading, and `build_trace` writes the trace table and embeds the
 // loader. No DOM, no network: assets arrive through `AssetSource`.
 
-import type { Build, Completion, Cursor, Diagnostic, Emit, Files, Hover, Image, ImageCapabilities, Stage } from '../types.ts';
+import type {
+  Build, Completion, Cursor, Diagnostic, Emit, Files, GeneratedBindings, GeneratedDts, Hover, Image,
+  ImageCapabilities, Stage,
+} from '../types.ts';
 import type { BuildStore } from './build-cache.ts';
+import { hasDtsFiles, isCompilerSourcePath, isValidGeneratedBindings, unsupportedDtsImports } from './paths.ts';
 import { tarTree, type Tree } from './tar.ts';
 import { wasmSections } from './wasm-sections.ts';
 
@@ -47,6 +51,7 @@ export interface Compiler {
   hover(files: Files, at: Cursor): Hover | null;
   complete(files: Files, at: Cursor): Completion | null;
   emit_c(files: Files, identity: string): Emit;
+  generate_dts(files: Files): GeneratedDts;
   prepare_trace(linked: Uint8Array): PreparedTrace;
   build_trace(input: BuildTraceInput): Image;
   dispose(): void;
@@ -87,10 +92,15 @@ export async function openCompiler(assets: AssetSource): Promise<Compiler> {
   return (open as OpenCompiler)({ wasm, catalog, analysisTarget, absentModules });
 }
 
-/** Only `.titan` sources reach the compiler. */
-export function titanSources(files: Files): Files {
+/**
+ * Project inventory passed to `titanc.wasm`: full source text for `.titan` and
+ * `.d.ts` files, and an empty-string sentinel for every other project filename
+ * so `.d.ts` output collision preflight sees user-owned paths (e.g. `dom.bindings.mjs`)
+ * without letting content-only `bindings.js` edits invalidate C compilation.
+ */
+export function compilerSources(files: Files): Files {
   const sources: Files = {};
-  for (const [path, text] of Object.entries(files)) if (path.endsWith('.titan')) sources[path] = text;
+  for (const [path, text] of Object.entries(files)) sources[path] = isCompilerSourcePath(path) ? text : '';
   return sources;
 }
 
@@ -112,15 +122,17 @@ async function recipeDigest(fields: string[]): Promise<string> {
 }
 
 // Bump when this file changes how sources become an image or an object.
-const IMAGE_RECIPE = 'titan-playground-image/2';
+const IMAGE_RECIPE = 'titan-playground-image/4';
 const OBJECT_RECIPE = 'titan-playground-object/1';
 
 /**
  * The image identity: the asset version (SDK, tools, packed flags), this
- * pipeline's recipe version, and every `.titan` path with its exact text.
+ * pipeline's recipe version, every `.titan` / `.d.ts` path with its exact text,
+ * and every non-compiler filename (as an empty sentinel) for `.d.ts` collision
+ * preflight without invalidating on `bindings.js` content-only edits.
  */
 export function imageIdentity(version: string, files: Files): Promise<string> {
-  const sources = titanSources(files);
+  const sources = compilerSources(files);
   const paths = Object.keys(sources).sort();
   return recipeDigest([IMAGE_RECIPE, version, ...paths.flatMap(path => [path, sources[path]])]);
 }
@@ -528,7 +540,7 @@ export class Builder {
   }
 
   async emit(files: Files): Promise<Emit> {
-    return this.compiler.emit_c(titanSources(files), await imageIdentity(this.version, files));
+    return this.compiler.emit_c(compilerSources(files), await imageIdentity(this.version, files));
   }
 
   clearObjects(): void {
@@ -538,12 +550,18 @@ export class Builder {
 
   /** Returns a previously built image matching `files` (in-memory or persisted), or `null`. */
   async cachedBuild(files: Files): Promise<Build | null> {
-    const identity = await imageIdentity(this.version, files);
+    const sources = compilerSources(files);
+    const requiresDts = hasDtsFiles(sources);
+    const identity = await imageIdentity(this.version, sources);
     if (this.last?.identity === identity) {
-      return { ...this.last.build, reused: this.last.units, ms: { check: 0, compile: 0, link: 0 } };
+      if (isValidGeneratedBindings(this.last.build.generatedBindings, requiresDts)) {
+        return { ...this.last.build, reused: this.last.units, ms: { check: 0, compile: 0, link: 0 } };
+      }
+      this.last = null;
     }
     const persisted = await this.store?.getBuild(identity);
     if (!persisted) return null;
+    if (!isValidGeneratedBindings(persisted.build.generatedBindings, requiresDts)) return null;
     this.last = { identity, units: persisted.units, build: persisted.build };
     return { ...persisted.build, reused: persisted.units, ms: { check: 0, compile: 0, link: 0 } };
   }
@@ -559,11 +577,30 @@ export class Builder {
     };
     const cached = await this.cachedBuild(files);
     if (cached) return cached;
-    const identity = await imageIdentity(this.version, files);
-    const [emit, check] = await timed('check', async () => {
-      const emitted = this.compiler.emit_c(titanSources(files), identity);
+    const sources = compilerSources(files);
+    const identity = await imageIdentity(this.version, sources);
+    const [[emit, generatedBindings], check] = await timed('check', async () => {
+      let generated: GeneratedBindings | null = null;
+      if (hasDtsFiles(sources)) {
+        const dts = this.compiler.generate_dts(sources);
+        if (dts.diagnostics.some(d => d.severity === 'error')) throw new DiagnosticsError(dts.diagnostics);
+        const unsupported = unsupportedDtsImports(dts.imports);
+        if (unsupported.length > 0) {
+          throw new ToolchainError(
+            `unsupported bare ES module import(s) in .d.ts: ${unsupported.join(', ')} (playground bundles only "three")`,
+          );
+        }
+        if (typeof dts.combined_bindings !== 'string' || dts.combined_bindings.length === 0) {
+          throw new ToolchainError('compiler produced no combined_bindings module for project .d.ts files');
+        }
+        generated = {
+          combined: dts.combined_bindings,
+          imports: dts.imports,
+        };
+      }
+      const emitted = this.compiler.emit_c(sources, identity);
       if (emitted.diagnostics.some(d => d.severity === 'error')) throw new DiagnosticsError(emitted.diagnostics);
-      return emitted;
+      return [emitted, generated] as const;
     });
     const reused: string[] = [];
     const [[entry, units], compile] = await timed('compile', async () => {
@@ -614,7 +651,13 @@ export class Builder {
         ...runtimes,
       });
     });
-    const build = { image, sections: wasmSections(image.wasm), reused, ms: { check, compile, link } };
+    const build: Build = {
+      image,
+      sections: wasmSections(image.wasm),
+      reused,
+      ms: { check, compile, link },
+      ...(generatedBindings !== null ? { generatedBindings } : {}),
+    };
     this.last = { identity, units: emit.units, build };
     await this.store?.putBuild(identity, { units: emit.units, build });
     return build;

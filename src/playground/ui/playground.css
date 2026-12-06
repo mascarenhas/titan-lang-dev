@@ -497,7 +497,27 @@ body:has(.pg-app) > .site-header {
 }
 
 .pg-app .pg-btn-run[aria-busy="true"] {
+  border-color: var(--pg-run);
+  background: var(--fill-accent-subtle);
+  color: var(--ink-display);
   cursor: progress;
+}
+
+.pg-run-spinner {
+  display: inline-block;
+  flex: none;
+  width: 0.72rem;
+  height: 0.72rem;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: pg-spin 0.7s linear infinite;
+}
+
+@keyframes pg-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .pg-app .pg-btn-stop {
@@ -669,6 +689,13 @@ body:has(.pg-app) > .site-header {
   padding-left: 1.6rem;
 }
 
+.pg-tree-empty {
+  padding: 0.2rem 0.5rem 0.2rem 1.6rem;
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  color: var(--ink-muted);
+  cursor: default;
+}
 .pg-tree .pg-tree-edit {
   flex-direction: column;
   align-items: stretch;
@@ -855,8 +882,12 @@ body:has(.pg-app) > .site-header {
 }
 
 .pg-hover {
-  max-width: 28rem;
+  max-width: min(36rem, calc(100vw - 2rem));
+  max-height: min(26rem, 58vh);
+  overflow-x: hidden;
+  overflow-y: auto;
   font-size: 0.78rem;
+  overflow-wrap: anywhere;
 }
 
 .pg-hover-signature {
@@ -865,15 +896,81 @@ body:has(.pg-app) > .site-header {
   border-bottom: 1px solid var(--rule-subtle);
   font-family: var(--font-mono);
   font-size: 0.78rem;
+  line-height: 1.45;
   white-space: pre-wrap;
+  word-break: break-word;
   color: var(--syntax-fg);
 }
 
 .pg-hover p {
   margin: 0;
-  padding: 0.45rem 0.75rem 0.55rem;
+  padding: 0.4rem 0.75rem;
   line-height: 1.5;
   color: var(--ink-secondary);
+}
+
+.pg-hover p + p {
+  padding-top: 0.1rem;
+}
+
+.pg-hover-code,
+.pg-comp-info .pg-hover-code {
+  padding: 0.05rem 0.3rem;
+  border-radius: var(--radius-sm);
+  background: var(--fill-accent-subtle);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink-strong);
+}
+
+.pg-hover-tags {
+  list-style: none;
+  margin: 0;
+  padding: 0.25rem 0.75rem 0.45rem;
+  border-top: 1px solid var(--rule-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.pg-hover-tag-name {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--accent-gold);
+}
+
+.pg-hover-section {
+  border-top: 1px solid var(--rule-subtle);
+  padding: 0.4rem 0.75rem 0.5rem;
+}
+
+.pg-hover-section-head {
+  margin-bottom: 0.25rem;
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.pg-hover-section-code {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--syntax-fg);
+}
+
+.pg-hover-declaration {
+  border-top: 1px solid var(--rule-subtle);
+  font-size: 0.72rem;
+  color: var(--ink-muted);
 }
 
 .pg-hover-declaration code {
@@ -881,6 +978,26 @@ body:has(.pg-app) > .site-header {
   color: var(--ink-muted);
 }
 
+.pg-hover-origin-btn {
+  border: 0;
+  padding: 0;
+  background: none;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--accent-gold);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.pg-hover-origin-btn:hover {
+  color: var(--ink-display);
+}
+
+.pg-comp-info {
+  font-size: 0.76rem;
+  line-height: 1.45;
+}
 /* --------------------------------------------------------------------------
    Output pane
    -------------------------------------------------------------------------- */
