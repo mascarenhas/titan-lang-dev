@@ -7,6 +7,15 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.6.4
+
+*Tag: [`v0.6.4`](https://github.com/mascarenhas/titan/releases/tag/v0.6.4) · Commit `96f83c0`*
+
+- **`titan.browser` runtime primitives and offline `.d.ts` binding generator (`titan#468`, `titan#472`, `titan-skills#66`):** Expanded `titan.browser` with safe integers (`BrowserValue.safe_int`), outbound `BrowserOptions` bags, capability-attenuated reflection manifests, bulk byte transfers and zero-copy leaf sinks, Promise async wrappers, synchronous JS callbacks, coalescing DOM/rAF/ResizeObserver event adapters, and RAII `HandleScope`. Added `titan-dts-gen` (zero-dependency LPegLabel `.d.ts` parser and emitter with `@titan-rename`, automatic `snake_case`, generated and custom `bindings.js` composition, `--bindings` / `--import-map` runner support, and structured `.d.ts` source provenance docs), plus the companion `titan-dts-bindings` agent skill.
+- **Compile, link, and trace speedups (`titan#469`, `titan#471`):** Compacted generated C99 across Lua-interop helpers, closed-program local wrapper sealing, cold `value`-call outlining, module string-literal pooling, fresh-white nominal allocation, and statement-scoped temp slot reuse, and accelerated DWARF `.debug_line`, source-map, and trace-table encoding in native C (`titan_browsertrace.h`), cutting cold browser playground builds by ~2× and shrinking linked `.wasm` images by 16–22% with zero runtime regression. Also fixed signed comparisons against unary `#string` lengths (`tsslen`).
+- **`titan-browser` LuaRocks package (`titan#470`):** Published `titan-browser` on LuaRocks so the `wasi-sdk` 34 / Binaryen 133 browser Lua runtime and 24-module SDK install directly via `luarocks install titan-browser`.
+- **Browser Playground `.d.ts` editing, speedups, and persistence (`titan-lang-dev#5`, `titan-lang-dev#8`):** Added editable `.d.ts` files with Tier-1 in-browser binding generation, a read-only `Generated bindings` drawer, incremental `titanc.wasm` analysis caching, VS Code-parity hover cards with clickable `.d.ts` provenance links, priority/superseding worker queues, per-example source and compiled IndexedDB persistence with `Reset`, geometric buffer growth for YoWASP Clang, and parallel TU compilation—eliminating all 398 lines of handwritten `bindings.js` across *Mini-React*, *Huygens Landing on Titan*, and *3D Gravity Assist Simulator*.
+
 ## v0.6.3
 
 *Tag: [`v0.6.3`](https://github.com/mascarenhas/titan/releases/tag/v0.6.3) · Commit `f21f426`*
