@@ -41,11 +41,32 @@ export interface Diagnostic {
   at?: Span;
 }
 
+export interface HoverSection {
+  heading: string;
+  lines: string[];
+}
+
+export interface HoverTag {
+  name: string;
+  value: string;
+}
+
+export interface HoverOrigin {
+  path: string;
+  line: number;
+  col: number;
+  endCol?: number;
+}
+
 export interface Hover {
   at: Span;
   signature: string;
   summary?: string;
-  declaration?: Span;
+  description?: string;
+  sections?: HoverSection[];
+  tags?: HoverTag[];
+  origin?: HoverOrigin;
+  declaration?: Span & { line?: number };
 }
 
 export interface Candidate {

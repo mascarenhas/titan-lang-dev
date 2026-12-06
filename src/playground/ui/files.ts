@@ -14,6 +14,7 @@ export interface FilesHooks {
   addBindings(): void;
   closeLibrary(path: string): void;
   loadLibrary(): Promise<Files>;
+  loadGenerated(): Promise<Files>;
   openDrawer(): void;
 }
 
@@ -21,11 +22,14 @@ export interface FilesView {
   paths: readonly string[];
   active: string | null;
   library: readonly string[];
+  hasDts: boolean;
+  generated: Files;
+  generatedLines: Readonly<Record<string, number>>;
+  generatedVersion: number;
   errors: ReadonlySet<string>;
   dirty: ReadonlySet<string>;
   lines(path: string): number;
 }
-
 export interface FilesController {
   render(view: FilesView): void;
   startCreate(): void;
@@ -35,13 +39,30 @@ export function createFiles(root: HTMLElement, hooks: FilesHooks): FilesControll
   const stripTabs = part(root, "file-tabs");
   const mobileTabs = part(root, "mobile-file-tabs");
   const projectTree = part(root, "project-tree");
+  const generatedGroup = part(root, "generated-group");
+  const generatedToggle = part<HTMLButtonElement>(root, "generated-toggle");
+  const generatedCount = part(root, "generated-count");
+  const generatedTree = part(root, "generated-tree");
   const libraryToggle = part<HTMLButtonElement>(root, "stdlib-toggle");
   const libraryTree = part(root, "stdlib-tree");
   let last: FilesView | null = null;
   let editing: { mode: "create" } | { mode: "rename"; path: string } | null = null;
   let library: Files | null = null;
+  let lastGenVersion = -1;
+  let lastGenActive: string | null | undefined = undefined;
+  let lastLibActive: string | null | undefined = undefined;
 
   part(root, "new-file").addEventListener("click", () => startCreate());
+
+  generatedToggle.addEventListener("click", async () => {
+    const open = generatedToggle.getAttribute("aria-expanded") !== "true";
+    generatedToggle.setAttribute("aria-expanded", String(open));
+    generatedTree.hidden = !open;
+    if (open) {
+      await hooks.loadGenerated();
+      renderGenerated(true);
+    }
+  });
 
   libraryToggle.addEventListener("click", async () => {
     const open = libraryToggle.getAttribute("aria-expanded") !== "true";
@@ -49,19 +70,57 @@ export function createFiles(root: HTMLElement, hooks: FilesHooks): FilesControll
     libraryTree.hidden = !open;
     if (open && !library) {
       library = await hooks.loadLibrary();
-      renderLibrary();
     }
+    if (open) renderLibrary(true);
   });
+  function renderGenerated(force = false) {
+    const hasDts = last?.hasDts ?? false;
+    generatedGroup.hidden = !hasDts;
+    if (!hasDts) return;
+    const generated = last?.generated ?? {};
+    const keys = Object.keys(generated).sort();
+    generatedCount.textContent = keys.length > 0 ? `${keys.length} · ${copy.files.readOnly}` : copy.files.readOnly;
+    // Skip DOM reconstruction when the Generated tree is collapsed (`PG-5`).
+    if (generatedTree.hidden) return;
+    const activeGen = last?.active && Object.hasOwn(generated, last.active) ? last.active : null;
+    const version = last?.generatedVersion ?? 0;
+    if (!force && lastGenVersion === version && lastGenActive === activeGen) return;
+    lastGenVersion = version;
+    lastGenActive = activeGen;
+    if (keys.length === 0) {
+      generatedTree.replaceChildren(el("li", { class: "pg-tree-empty" }, copy.files.generatedEmpty));
+      return;
+    }
+    const lineCounts = last?.generatedLines ?? {};
+    generatedTree.replaceChildren(
+      ...keys.map((path) => {
+        const lines = lineCounts[path] ?? 0;
+        const row = el(
+          "li",
+          { role: "treeitem", tabindex: "0", "aria-selected": String(activeGen === path), title: path },
+          el("span", { class: "pg-tree-icon", "aria-hidden": "true" }, path.endsWith(".titan") ? "◇" : "◆"),
+          el("span", { class: "pg-tree-name" }, path),
+          el("span", { class: "pg-tree-meta" }, copy.files.lines(lines)),
+        );
+        row.addEventListener("click", () => hooks.open(path));
+        row.addEventListener("keydown", (event) => event.key === "Enter" && hooks.open(path));
+        return row;
+      }),
+    );
+  }
 
-  function renderLibrary() {
-    if (!library) return;
+  function renderLibrary(force = false) {
+    if (!library || libraryTree.hidden) return;
+    const activeLib = last?.active && Object.hasOwn(library, last.active) ? last.active : null;
+    if (!force && lastLibActive === activeLib) return;
+    lastLibActive = activeLib;
     libraryTree.replaceChildren(
       ...Object.keys(library)
         .sort()
         .map((path) => {
           const row = el(
             "li",
-            { role: "treeitem", tabindex: "0", "aria-selected": String(last?.active === path) },
+            { role: "treeitem", tabindex: "0", "aria-selected": String(activeLib === path) },
             el("span", { class: "pg-tree-icon", "aria-hidden": "true" }, "◇"),
             path.replace(/^titan\//, ""),
           );
@@ -71,7 +130,6 @@ export function createFiles(root: HTMLElement, hooks: FilesHooks): FilesControll
         }),
     );
   }
-
   function tab(path: string, view: FilesView, readOnly: boolean): HTMLElement {
     const classes = ["pg-file-tab"];
     if (view.errors.has(path)) classes.push("has-error");
@@ -194,6 +252,7 @@ export function createFiles(root: HTMLElement, hooks: FilesHooks): FilesControll
     const rows = view.paths.map((path) => projectRow(path, view));
     if (editing?.mode === "create") rows.push(inputRow("", (path) => hooks.create(path)));
     projectTree.replaceChildren(...rows);
+    renderGenerated();
     renderLibrary();
   }
 

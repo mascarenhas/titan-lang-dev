@@ -1,12 +1,12 @@
 {
   "playground": {
-    "version": "0.6.4-rc1"
+    "version": "0.6.4-rc2"
   },
   "titan": {
     "repo": "mascarenhas/titan",
     "ref": "v0.6.3",
-    "sha": "c7e04d880459b8d56a31792a1e1aff7b10a13d82",
-    "docsSha": "c7e04d880459b8d56a31792a1e1aff7b10a13d82",
+    "sha": "419f5beb66bd51747411fa63aef0882fe45e7274",
+    "docsSha": "419f5beb66bd51747411fa63aef0882fe45e7274",
     "version": "0.6.3",
     "paths": [
       "doc/language",

@@ -158,7 +158,8 @@ export class ProjectStore {
 
   private readonly baseFiles: Files | null;
   private readonly basePreviewMode: PreviewMode | null;
-
+  private saveTimer = 0;
+  private savePending = false;
   private constructor(
     files: Files,
     previewMode: PreviewMode,
@@ -279,9 +280,8 @@ export class ProjectStore {
   setActiveFile(path: string): void {
     if (!Object.hasOwn(this.files, path) || this.activeFile === path) return;
     this.activeFile = path;
-    if (this.changed) this.save();
+    if (this.changed) this.scheduleSave();
   }
-
   /** Project files in display order: entry first, then .titan modules, then .d.ts declarations, then bindings.js. */
   paths(): string[] {
     const rank = (path: string) => (path === ENTRY ? 0 : path === BINDINGS ? 3 : isDtsPath(path) ? 2 : 1);
@@ -306,20 +306,19 @@ export class ProjectStore {
     if (this.files[path] === text) return;
     this.files[path] = text;
     if (!this.baseFiles) this.dirty.add(path);
-    this.touch();
+    this.touch(true);
   }
 
   add(path: string, text: string): void {
     this.files[path] = text;
     if (!this.baseFiles) this.dirty.add(path);
-    this.touch();
+    this.touch(false);
   }
-
   remove(path: string): void {
     delete this.files[path];
     if (this.activeFile === path) this.activeFile = ENTRY;
     if (!this.baseFiles) this.dirty.delete(path);
-    this.touch();
+    this.touch(false);
   }
 
   rename(from: string, to: string): void {
@@ -330,9 +329,8 @@ export class ProjectStore {
       this.dirty.delete(from);
       this.dirty.add(to);
     }
-    this.touch();
+    this.touch(false);
   }
-
   private recomputeDiff(): void {
     if (!this.baseFiles || !this.basePreviewMode) return;
     this.dirty.clear();
@@ -344,7 +342,7 @@ export class ProjectStore {
     this.changed = filesDifferFromBase(this.files, this.previewMode, this.baseFiles, this.basePreviewMode);
   }
 
-  private touch(): void {
+  private touch(debounce: boolean): void {
     this.revision = nextRevision();
     if (this.baseFiles && this.basePreviewMode) {
       this.recomputeDiff();
@@ -352,10 +350,46 @@ export class ProjectStore {
       if (this.origin.kind === "share") this.origin = { kind: "saved" };
       this.changed = true;
     }
-    this.save();
+    if (debounce) this.scheduleSave();
+    else this.save();
   }
 
+  private scheduleSave(): void {
+    this.savePending = true;
+    if (typeof window === "undefined") {
+      this.save();
+      return;
+    }
+    window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = 0;
+      if (this.savePending) this.save();
+    }, 250);
+  }
+
+  /** Cancels any pending debounced save without writing to localStorage (used before Reset). */
+  cancelSave(): void {
+    if (this.saveTimer && typeof window !== "undefined") {
+      window.clearTimeout(this.saveTimer);
+      this.saveTimer = 0;
+    }
+    this.savePending = false;
+  }
+
+  /** Synchronously flushes any debounced draft write (call before switching projects or unloading). */
+  flush(): void {
+    if (this.saveTimer && typeof window !== "undefined") {
+      window.clearTimeout(this.saveTimer);
+      this.saveTimer = 0;
+    }
+    if (this.savePending) this.save();
+  }
   save(): void {
+    this.savePending = false;
+    if (this.saveTimer && typeof window !== "undefined") {
+      window.clearTimeout(this.saveTimer);
+      this.saveTimer = 0;
+    }
     const slot = this.slotKey();
     writeLastSlot(slot);
     const book = readDraftBook();

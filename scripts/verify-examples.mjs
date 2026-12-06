@@ -1061,6 +1061,67 @@ window.harness = {
       dtsComplete,
     };
   },
+  async queuePreemption(files, hoverAt) {
+    const revision = ++state.revision;
+    await state.engine.request('sync', { revision, files: titan(files) }, revision);
+    // Occupy the synchronous Wasm lane with emit_c so the entire burst of
+    // hovers, checks, and ready build sits queued in the worker simultaneously (PG-6).
+    const order = [];
+    const blockerPromise = state.engine.request('emit_c', null, revision).then(
+      () => { order.push('blocker'); return { ok: true }; },
+      e => ({ ok: false, code: e.code }),
+    );
+    await new Promise(r => setTimeout(r, 15));
+    const hoverPromises = Array.from({ length: 8 }, () =>
+      state.engine.request('hover', hoverAt, revision).then(
+        v => { if (v !== null) order.push('hover'); return { ok: true, value: v }; },
+        e => ({ ok: false, code: e.code }),
+      ),
+    );
+    const checkPromises = Array.from({ length: 4 }, () =>
+      state.engine.request('check', null, revision).then(
+        v => { order.push('check'); return { ok: true, value: v }; },
+        e => ({ ok: false, code: e.code }),
+      ),
+    );
+    const buildResult = await state.engine.request('build', null, revision).then(
+      v => { order.push('build'); return { ok: true, ms: v.ms }; },
+      e => ({ ok: false, code: e.code, message: e.message }),
+    );
+    const blocker = await blockerPromise;
+    const hovers = await Promise.all(hoverPromises);
+    const checks = await Promise.all(checkPromises);
+    const bIdx = order.indexOf('build');
+    const hIdx = order.indexOf('hover');
+    const cIdx = order.indexOf('check');
+    return {
+      blockerOk: blocker.ok,
+      buildOk: buildResult.ok,
+      order,
+      buildBeforeBackground: bIdx >= 0 && hIdx > bIdx && cIdx > bIdx,
+      supersededHovers: hovers.filter(h => h.ok && h.value === null).length,
+      resolvedHovers: hovers.filter(h => h.ok && h.value !== null).length,
+      staleChecks: checks.filter(c => !c.ok && c.code === 'stale').length,
+      resolvedChecks: checks.filter(c => c.ok).length,
+    };
+  },
+  async staleBuildPreflight(files1) {
+    const rev1 = ++state.revision;
+    await state.engine.request('sync', { revision: rev1, files: titan(files1) }, rev1);
+    const buildOutcome = state.engine.request('build', null, rev1).then(
+      () => ({ ok: true, code: null }),
+      e => ({ ok: false, code: e.code, message: e.message }),
+    );
+    window.__staleBuildOutcome = buildOutcome;
+    return { rev1 };
+  },
+  async staleBuildFinish(files2) {
+    const rev2 = ++state.revision;
+    await state.engine.request('sync', { revision: rev2, files: titan(files2) }, rev2);
+    const diags = await state.engine.request('check', null, rev2);
+    const buildRes = await window.__staleBuildOutcome;
+    return { rev2, diags: diags.length, buildRes };
+  },
   async tryBuild(key, project) {
     const revision = ++state.revision;
     await state.engine.request('sync', { revision, files: titan(project.files) }, revision);
@@ -1692,8 +1753,10 @@ end
   );
   check(intel.diagnostics.length === 0 && intel.hasCombined,
     `mixed .d.ts project checks cleanly and emits combined_bindings (${intel.diagnostics.map(d => d.message).join('; ')})`);
-  check(intel.hover !== null && intel.hover.signature.includes('set_text_content'),
-    `hover in main.titan over .d.ts-generated method returns signature (${intel.hover?.signature})`);
+  check(intel.hover !== null && intel.hover.signature.includes('set_text_content(val: string?): ()'),
+    `hover in main.titan over .d.ts-generated method returns named-param signature (${intel.hover?.signature})`);
+  check(intel.hover?.origin?.path === 'dom.d.ts' && typeof intel.hover?.origin?.line === 'number',
+    `hover in main.titan carries .d.ts origin provenance (${JSON.stringify(intel.hover?.origin)})`);
   check(compIntel.completeLabels.includes('append'),
     `completion in main.titan over .d.ts-generated receiver offers append (${compIntel.completeLabels.join(', ')})`);
   check(intel.dtsHover === null && intel.dtsComplete === null,
@@ -1711,6 +1774,13 @@ end
 
   const mixedBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['dts-mixed', MIXED_DTS_PROJECT]);
   check(mixedBuilt.hasGeneratedBindings, 'mixed .d.ts build carries generatedBindings');
+  // PG-6: verify ready build completes ahead of burst-queued hovers/checks while coalescing redundant background ops.
+  const queueStats = await page.evaluate(
+    ([files, hAt]) => window.harness.queuePreemption(files, hAt),
+    [MIXED_DTS_PROJECT.files, { path: 'main.titan', offset: hoverOffset }],
+  );
+  check(queueStats.buildOk && queueStats.buildBeforeBackground && queueStats.supersededHovers >= 5 && queueStats.staleChecks >= 2 && queueStats.resolvedHovers >= 1 && queueStats.resolvedChecks >= 1,
+    `worker scheduler prioritizes ready build ahead of coalesced background work (${JSON.stringify(queueStats)})`);
   await page.evaluate(([k, p]) => window.harness.run(k, p), ['dts-mixed', MIXED_DTS_PROJECT]);
   const mixedRun = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
   check(mixedRun.errors.length === 0, `mixed .d.ts + bindings.js runs without errors (${mixedRun.errors.join('; ')})`);
@@ -2291,6 +2361,36 @@ check(['vendor/three.module.js', 'vendor/three.core.js', 'vendor/three.LICENSE.t
 await page.close();
 await context.close();
 
+// PG-6: Verify an obsolete build(R) stalled on a delayed cold Tier 2 network download
+// is immediately cancelled on sync(R+1) and NEVER blocks check(R+1) before Tier 2 resolves.
+{
+  const staleCtx = await browser.newContext();
+  let tier2HitResolve;
+  const tier2Hit = new Promise(r => { tier2HitResolve = r; });
+  let releaseTier2;
+  const tier2Hold = new Promise(r => { releaseTier2 = r; });
+  await staleCtx.route(`${assetBase}**/headers.tar.gz`, async route => {
+    tier2HitResolve();
+    await tier2Hold;
+    await route.abort().catch(() => {});
+  });
+  const stalePage = await openHarness(staleCtx);
+  await stalePage.evaluate(() => window.harness.createEngine());
+  const baseFiles = { 'main.titan': 'function main(_args: {string}): integer\n  return 0\nend\n' };
+  const nextFiles = { 'main.titan': 'function main(_args: {string}): integer\n  return 1\nend\n' };
+  await stalePage.evaluate(([f1]) => window.harness.staleBuildPreflight(f1), [baseFiles]);
+  await tier2Hit;
+  // Tier 2 fetch is STILL HELD: sync(R+1) + check(R+1) must resolve AND build(R) must reject stale BEFORE releaseTier2()!
+  const staleRes = await Promise.race([
+    stalePage.evaluate(([f2]) => window.harness.staleBuildFinish(f2), [nextFiles]),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('check(R+1) blocked by stale build Tier 2 fetch')), 10_000)),
+  ]);
+  check(staleRes.diags === 0 && staleRes.buildRes.ok === false && staleRes.buildRes.code === 'stale',
+    `stale build(R) during delayed Tier 2 cancels immediately and does not block check(R+1) (${JSON.stringify(staleRes)})`);
+  releaseTier2();
+  await stalePage.close();
+  await staleCtx.close();
+}
 check(pageErrors.length === 0, `no uncaught page errors (${pageErrors.join('; ')})`);
 await browser.close();
 assetServer.close();

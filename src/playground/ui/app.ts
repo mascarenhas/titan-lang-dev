@@ -5,6 +5,8 @@ import {
   decodeShare,
   encodeShare,
   exportBundle,
+  hasDtsFiles,
+  isDtsPath,
   loadManifest,
   SHARE_WARN_BYTES,
   TIER1_PATHS,
@@ -104,11 +106,16 @@ export function startPlayground(app: HTMLElement): void {
   let pendingRun = false;
 
   let syncedRevision = 0;
+  let syncing: { revision: number; promise: Promise<void> } | null = null;
   let checkTimer = 0;
   let checkMs: number | null = null;
   let diagnostics: Diagnostic[] = [];
   let emitRevision = 0;
-
+  let generatedInputsKey: string | null = null;
+  let generatedInFlight: { key: string; promise: Promise<Files> } | null = null;
+  let generatedFiles: Files = {};
+  let generatedLines: Record<string, number> = {};
+  let generatedVersion = 0;
   let tab: Tab = "output";
   const library: string[] = [];
   let libraryFiles: Files | null = null;
@@ -117,6 +124,8 @@ export function startPlayground(app: HTMLElement): void {
   let runEpoch = 0;
   let running: { stop(): void } | null = null;
   let building = false;
+  let buildStage: Stage | null = null;
+  let lastCanReset: boolean | null = null;
   let previewLive = false;
   let previewExpanded = false;
   let runStarted = 0;
@@ -162,7 +171,11 @@ export function startPlayground(app: HTMLElement): void {
 
   const traceHooks = {
     open: (frame: Frame) => void openFrame(frame),
-    sources: () => [...Object.keys(project.files).filter(isTitanPath), ...Object.keys(libraryFiles ?? {})],
+    sources: () => [
+      ...Object.keys(project.files).filter(isTitanPath),
+      ...Object.keys(generatedFiles).filter(isTitanPath),
+      ...Object.keys(libraryFiles ?? {}),
+    ],
   };
   const terminal = new Terminal(part(app, "terminal"), traceHooks);
   const previewConsole = new Terminal(part(app, "preview-console"), traceHooks);
@@ -194,13 +207,13 @@ export function startPlayground(app: HTMLElement): void {
       if (!engine || tier1 !== "ready") return null;
       return quietly(async (revision) => engine?.request("complete", { path, offset }, revision) ?? null);
     },
+    openLocation: (path, line) => void openFrame({ path, line }),
     run: () => void run(),
     share: () => void share(),
     toggleDrawer: () => toggleDrawer(),
     cardKicker: (severity) => (severity === "error" ? copy.problems.errorKicker : copy.problems.warningKicker),
     cardSource: copy.problems.cardSource,
   });
-
   const files = createFiles(app, {
     open: (path) => openFile(path),
     create(path) {
@@ -232,6 +245,7 @@ export function startPlayground(app: HTMLElement): void {
       renderFiles();
     },
     loadLibrary: () => loadLibrary(),
+    loadGenerated: () => refreshGenerated(),
     openDrawer: () => setDrawer(true),
   });
 
@@ -245,8 +259,10 @@ export function startPlayground(app: HTMLElement): void {
   });
 
   const gallery = createGallery(part(app, "gallery"), part<HTMLButtonElement>(app, "example-btn"), examples, (example) => {
+    // Flush any pending debounced edit BEFORE reading stored drafts so reselecting the same slug keeps it (`PG-4`).
+    project.flush();
     history.replaceState(null, "", `${location.pathname}?example=${encodeURIComponent(example.slug)}`);
-    loadProject(ProjectStore.forExample(example));
+    loadProject(ProjectStore.forExample(example), { flushCurrent: false });
   });
 
   const panel = createToolchainPanel(part(app, "toolchain"), pipeline, {
@@ -284,6 +300,10 @@ export function startPlayground(app: HTMLElement): void {
       paths: project.paths(),
       active: editor.current(),
       library,
+      hasDts: hasDtsFiles(project.files),
+      generated: generatedFiles,
+      generatedLines,
+      generatedVersion,
       errors,
       dirty: project.dirty,
       lines: (path) => (project.files[path] ?? "").split("\n").length,
@@ -294,6 +314,9 @@ export function startPlayground(app: HTMLElement): void {
     if (Object.hasOwn(project.files, path)) {
       project.setActiveFile(path);
       editor.open(path, project.files[path]);
+    } else if (Object.hasOwn(generatedFiles, path)) {
+      if (!library.includes(path)) library.push(path);
+      editor.open(path, generatedFiles[path], true);
     } else if (libraryFiles && Object.hasOwn(libraryFiles, path)) {
       if (!library.includes(path)) library.push(path);
       editor.open(path, libraryFiles[path], true);
@@ -314,13 +337,93 @@ export function startPlayground(app: HTMLElement): void {
     return libraryFiles;
   }
 
+  function dtsInputSignature(projectFiles: Files): string {
+    const keys = Object.keys(projectFiles).sort();
+    const parts: string[] = [];
+    for (const key of keys) {
+      if (isDtsPath(key)) parts.push(`D:${key.length}:${key}:${projectFiles[key].length}:${projectFiles[key]}`);
+      else parts.push(`F:${key.length}:${key}`);
+    }
+    return parts.join("\0");
+  }
+
+  async function refreshGenerated(): Promise<Files> {
+    if (!engine || tier1 !== "ready") return generatedFiles;
+    const inputKey = dtsInputSignature(project.files);
+    if (!hasDtsFiles(project.files)) {
+      if (Object.keys(generatedFiles).length > 0) {
+        for (const path of Object.keys(generatedFiles)) {
+          const idx = library.indexOf(path);
+          if (idx >= 0) library.splice(idx, 1);
+          editor.forget(path);
+        }
+        generatedFiles = {};
+        generatedLines = {};
+        generatedVersion++;
+        generatedInputsKey = inputKey;
+        if (editor.current() === null) openFile(ENTRY);
+        renderFiles();
+      } else {
+        generatedInputsKey = inputKey;
+      }
+      return generatedFiles;
+    }
+    if (generatedInputsKey === inputKey) return generatedFiles;
+    if (generatedInFlight && generatedInFlight.key === inputKey) return generatedInFlight.promise;
+    const revision = project.revision;
+    const work = (async (): Promise<Files> => {
+      const result = await quietly(async (synced) => engine?.request("generate_dts", null, synced) ?? null);
+      if (!result || revision !== project.revision) return generatedFiles;
+      const next: Files = {};
+      const nextLines: Record<string, number> = {};
+      for (const [path, text] of Object.entries(result.files)) {
+        next[path] = text;
+        nextLines[path] = generatedFiles[path] === text ? generatedLines[path] : text.split("\n").length;
+      }
+      for (const [path, text] of Object.entries(result.bindings)) {
+        next[path] = text;
+        nextLines[path] = generatedFiles[path] === text ? generatedLines[path] : text.split("\n").length;
+      }
+      for (const oldPath of Object.keys(generatedFiles)) {
+        if (!Object.hasOwn(next, oldPath)) {
+          const idx = library.indexOf(oldPath);
+          if (idx >= 0) library.splice(idx, 1);
+          editor.forget(oldPath);
+        }
+      }
+      const prev = generatedFiles;
+      generatedFiles = next;
+      generatedLines = nextLines;
+      generatedVersion++;
+      generatedInputsKey = inputKey;
+      for (const [path, text] of Object.entries(next)) {
+        if (prev[path] !== text) editor.updateReadOnly(path, text);
+      }
+      if (editor.current() === null) openFile(ENTRY);
+      renderFiles();
+      return generatedFiles;
+    })().finally(() => {
+      if (generatedInFlight?.promise === work) generatedInFlight = null;
+    });
+    generatedInFlight = { key: inputKey, promise: work };
+    return work;
+  }
+
   async function openFrame(frame: Frame) {
-    if (!Object.hasOwn(project.files, frame.path)) await loadLibrary();
+    if (!Object.hasOwn(project.files, frame.path)) {
+      if (frame.path.startsWith("titan/")) {
+        await loadLibrary();
+      } else if (!Object.hasOwn(generatedFiles, frame.path) && hasDtsFiles(project.files)) {
+        await refreshGenerated();
+        if (!Object.hasOwn(generatedFiles, frame.path)) await loadLibrary();
+      } else {
+        await loadLibrary();
+      }
+    }
     openFile(frame.path);
     // Hosts that print no line numbers name only the file; open it without inventing a line.
     if (frame.line !== null) editor.reveal(frame.path, frame.line);
   }
-
   function afterEdit() {
     forgetLink();
     renderReset();
@@ -342,29 +445,46 @@ export function startPlayground(app: HTMLElement): void {
     }
   }
 
-  function renderReset() {
+  function renderReset(forceGallery = false) {
     const canReset = project.canReset();
     for (const button of resetButtons) button.hidden = !canReset;
-    gallery.setModified(ProjectStore.modifiedSlugs(examples));
+    if (forceGallery || lastCanReset !== canReset) {
+      lastCanReset = canReset;
+      const modified = ProjectStore.modifiedSlugs(examples);
+      if (project.origin.kind === "example") {
+        if (canReset) modified.add(project.origin.slug);
+        else modified.delete(project.origin.slug);
+      }
+      gallery.setModified(modified);
+    }
   }
-
   function resetExample() {
     if (project.origin.kind !== "example" || !project.changed) return;
     const example = bySlug.get(project.origin.slug);
     if (!example) return;
     if (!window.confirm(copy.toolbar.resetConfirm(example.title))) return;
-    loadProject(ProjectStore.resetExample(example));
+    // Cancel any pending debounced write BEFORE deleting the slot so the discarded draft is never resurrected (`PG-4`).
+    project.cancelSave();
+    loadProject(ProjectStore.resetExample(example), { flushCurrent: false });
     showToast(copy.toolbar.resetDone(example.title));
   }
-  function loadProject(next: ProjectStore) {
+  function loadProject(next: ProjectStore, options?: { flushCurrent?: boolean }) {
+    if (options?.flushCurrent !== false) project.flush();
+    else project.cancelSave();
     if (running) stop();
     previewLive = false;
     setPreviewExpanded(false);
     runEpoch++;
     building = false;
+    buildStage = null;
     pendingRun = false;
-    for (const path of [...Object.keys(project.files), ...library]) editor.forget(path);
+    for (const path of [...Object.keys(project.files), ...Object.keys(generatedFiles), ...library]) editor.forget(path);
     library.length = 0;
+    generatedFiles = {};
+    generatedLines = {};
+    generatedVersion++;
+    generatedInputsKey = null;
+    generatedInFlight = null;
     project = next;
     diagnostics = [];
     runtimeFault = null;
@@ -386,7 +506,7 @@ export function startPlayground(app: HTMLElement): void {
     if (!location.hash.startsWith("#v1=")) project.rememberLast();
     openFile(Object.hasOwn(project.files, project.activeFile) ? project.activeFile : ENTRY);
     for (const stage of STAGES) if (lamps[stage].state === "active") setLamp(stage, "ready", "");
-    renderReset();
+    renderReset(true);
     renderRunButtons();
     renderProblems();
     renderPreviewEmpty();
@@ -403,16 +523,26 @@ export function startPlayground(app: HTMLElement): void {
     checkTimer = window.setTimeout(() => void check(), delay);
   }
 
-  /** Sends the current snapshot if the compiler has an older one, returning its revision. */
+  /** Sends the current snapshot if the compiler has an older one, deduplicating concurrent syncs. */
   async function ensureSynced(): Promise<number> {
     const revision = project.revision;
-    if (engine && syncedRevision < revision) {
-      await engine.request("sync", { revision, files: project.compilerFiles() }, revision);
-      syncedRevision = Math.max(syncedRevision, revision);
+    if (!engine || syncedRevision >= revision) return revision;
+    if (syncing && syncing.revision === revision) {
+      await syncing.promise;
+      return revision;
     }
+    const promise = engine
+      .request("sync", { revision, files: project.compilerFiles() }, revision)
+      .then(() => {
+        syncedRevision = Math.max(syncedRevision, revision);
+      })
+      .finally(() => {
+        if (syncing?.promise === promise) syncing = null;
+      });
+    syncing = { revision, promise };
+    await promise;
     return revision;
   }
-
   /** Runs a request against the current snapshot, dropping stale or failed answers. */
   async function quietly<T>(request: (revision: number) => Promise<T | null>): Promise<T | null> {
     try {
@@ -429,12 +559,14 @@ export function startPlayground(app: HTMLElement): void {
     const revision = project.revision;
     try {
       await ensureSynced();
+      if (revision !== project.revision) return;
       setLamp("check", "active", lamps.check.note);
       const started = performance.now();
       const result = await engine.request("check", null, revision);
       if (revision !== project.revision) return;
       checkMs = Math.round(performance.now() - started);
       applyDiagnostics(result);
+      if (dtsInputSignature(project.files) !== generatedInputsKey) void refreshGenerated();
       if (tab === "inspect") void refreshEmit();
     } catch (error) {
       if (isRequestError(error) && error.code === "stale") return;
@@ -535,13 +667,17 @@ export function startPlayground(app: HTMLElement): void {
     }
     if (progress.revision !== project.revision) return;
     if (progress.state === "start") {
+      if (building) {
+        buildStage = progress.stage;
+        renderRunButtons();
+        renderPreviewEmpty();
+      }
       setLamp(progress.stage, "active", "");
-      renderStatus(copy.output.chipStage(copy.pipeline.stages[progress.stage].toLowerCase()), "run");
+      renderStatus(copy.output.chipStage(copy.pipeline.stagesActive[progress.stage].toLowerCase()), "run");
     } else {
       setLamp(progress.stage, "ready", progress.ms === undefined ? "" : `${Math.round(progress.ms)} ms`);
     }
   }
-
   function renderToolchain() {
     const percent1 = tierPercent([...assets.values()], 1);
     const percent2 = tierPercent([...assets.values()], 2);
@@ -669,11 +805,17 @@ export function startPlayground(app: HTMLElement): void {
       if (running) {
         label.push(el("span", { class: "pg-stop-square", "aria-hidden": "true" }), copy.toolbar.stop);
         if (!compact) label.push(el("kbd", {}, copy.shortcuts.stop));
+      } else if (building) {
+        const stageText = copy.pipeline.stagesActive[buildStage ?? "check"];
+        label.push(el("span", { class: "pg-run-spinner", "aria-hidden": "true" }), copy.toolbar.runBuilding(stageText));
+        disabled = true;
+      } else if (pendingRun) {
+        label.push(el("span", { class: "pg-run-spinner", "aria-hidden": "true" }), copy.toolbar.runQueued(percent));
+        disabled = true;
       } else if (tier2 === "deferred") {
         label.push(playIcon(), deferredMiB ? copy.toolbar.runDeferred(deferredMiB) : copy.toolbar.run);
       } else if (tier2 === "loading") {
         label.push(playIcon(), percent === null ? copy.toolbar.run : copy.toolbar.runWarming(percent));
-        disabled = !pendingRun;
       } else {
         label.push(playIcon(), copy.toolbar.run);
         if (!compact) label.push(el("kbd", {}, copy.shortcuts.run));
@@ -686,7 +828,6 @@ export function startPlayground(app: HTMLElement): void {
       button.setAttribute("aria-busy", String(building || pendingRun));
     }
   }
-
   /** Labels output, Problems and Inspect from an earlier revision as stale. */
   function markStale() {
     renderInspectStale();
@@ -706,12 +847,22 @@ export function startPlayground(app: HTMLElement): void {
     if (tier2 === "deferred" || tier2 === "failed") {
       // An explicit Run starts the download and runs once the toolchain is staged.
       pendingRun = true;
+      renderRunButtons();
+      renderPreviewEmpty();
       void warmTier2();
+      return;
+    }
+    if (tier2 === "loading") {
+      // Queue the run so it starts automatically as soon as Tier 2 finishes loading.
+      pendingRun = true;
+      renderRunButtons();
+      renderPreviewEmpty();
       return;
     }
     if (tier2 !== "ready") return;
 
     building = true;
+    buildStage = "check";
     const epoch = ++runEpoch;
     // Everything the run needs comes from one snapshot, whatever is edited meanwhile.
     const snapshot = project.project();
@@ -730,9 +881,11 @@ export function startPlayground(app: HTMLElement): void {
     selectTab(frame ? "preview" : "output");
     // On phones a console run peeks from the sheet; a preview needs its own segment.
     if (frame && app.dataset.compact === "true") setSegment("preview");
+    setLamp("check", "active", "");
     renderRunButtons();
+    renderPreviewEmpty();
     renderOutputIdle();
-    renderStatus(copy.output.chipStage(copy.pipeline.stages.check.toLowerCase()), "run");
+    renderStatus(copy.output.chipStage(copy.pipeline.stagesActive.check.toLowerCase()), "run");
 
     let build: Build;
     let revision = project.revision;
@@ -742,10 +895,19 @@ export function startPlayground(app: HTMLElement): void {
     } catch (error) {
       if (epoch !== runEpoch) return;
       building = false;
-      const stale = isRequestError(error) && error.code === "stale";
-      // A stage that was running when the build ended did not finish.
-      for (const stage of STAGES) if (lamps[stage].state === "active") setLamp(stage, stale ? "ready" : "error", "");
+      buildStage = null;
+      const stale = (isRequestError(error) && error.code === "stale") || revision !== project.revision;
+      // Reconcile any active stage lamp without overwriting newer-revision diagnostics (`PG-7`).
+      for (const stage of STAGES) {
+        if (lamps[stage].state === "active") {
+          const note = stage === "check" && stale
+            ? (checkMs === null ? copy.pipeline.live : `${checkMs} ms`)
+            : "";
+          setLamp(stage, stale ? "ready" : "error", note);
+        }
+      }
       renderRunButtons();
+      renderPreviewEmpty();
       if (isRequestError(error) && error.code === "diagnostics") {
         if (revision === project.revision) applyDiagnostics(error.diagnostics ?? diagnostics);
         for (const term of terms) term.exit(copy.output.chipFailed, false);
@@ -761,15 +923,21 @@ export function startPlayground(app: HTMLElement): void {
     }
     if (epoch !== runEpoch) return;
     building = false;
+    buildStage = null;
     lastBuilt = { revision, project: snapshot, build };
     const cachedBuild = build.ms.check === 0 && build.ms.compile === 0 && build.ms.link === 0;
     const cold = !toolchainWarm;
     if (!cachedBuild) toolchainWarm = true;
     inspect.showBuild(build);
     renderInspectStale();
+    if (lamps.check.state === "active") {
+      const checkNote = cachedBuild
+        ? (checkMs === null ? copy.pipeline.live : `${checkMs} ms`)
+        : `${Math.round(build.ms.check)} ms`;
+      setLamp("check", "ready", checkNote);
+    }
     setLamp("compile", "ready", `${Math.round(build.ms.compile)} ms`);
     setLamp("link", "ready", `${Math.round(build.ms.link)} ms`);
-
     runStarted = performance.now();
     lastRun = { revision, at: runStarted, headers };
     previewHost.replaceChildren();
@@ -905,7 +1073,11 @@ export function startPlayground(app: HTMLElement): void {
   function renderEditorStatus() {
     const errors = diagnostics.filter((diagnostic) => diagnostic.severity === "error").length;
     const current = editor.current();
-    const lines = current ? (project.files[current] ?? libraryFiles?.[current] ?? "").split("\n").length : 0;
+    const lines = current
+      ? Object.hasOwn(generatedLines, current)
+        ? generatedLines[current]
+        : (project.files[current] ?? libraryFiles?.[current] ?? "").split("\n").length
+      : 0;
     const check =
       tier1 !== "ready"
         ? el("span", {}, `● ${copy.pipeline.stages.check} ${lamps.check.note}`)
@@ -994,10 +1166,19 @@ export function startPlayground(app: HTMLElement): void {
 
   function renderPreviewEmpty() {
     previewEmpty.hidden = previewLive;
+    if (!previewLive) {
+      if (building) {
+        const stageText = copy.pipeline.stagesActive[buildStage ?? "check"];
+        previewEmpty.textContent = copy.preview.building(stageText);
+      } else if (pendingRun) {
+        previewEmpty.textContent = copy.preview.building("Warming");
+      } else {
+        previewEmpty.textContent = copy.preview.empty;
+      }
+    }
     previewExpand.hidden = !previewLive;
     if (!previewLive && previewExpanded) setPreviewExpanded(false);
   }
-
   function selectTab(next: Tab) {
     tab = next;
     if (next !== "preview" && previewExpanded) setPreviewExpanded(false);
@@ -1173,6 +1354,8 @@ export function startPlayground(app: HTMLElement): void {
   }).observe(app);
 
   window.addEventListener("hashchange", () => void loadShare());
+  window.addEventListener("pagehide", () => project.flush());
+  window.addEventListener("beforeunload", () => project.flush());
 
   async function loadShare(): Promise<boolean> {
     if (!location.hash.startsWith("#v1=")) return false;

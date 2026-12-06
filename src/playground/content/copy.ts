@@ -23,6 +23,8 @@ export const copy = {
     filesHint: "Files (Ctrl/⌘+B)",
     run: "Run",
     runHint: "Run (Ctrl/⌘+Enter)",
+    runBuilding: (stage: string) => `${stage}…`,
+    runQueued: (percent: number | null) => (percent === null ? "Queued…" : `Queued · ${percent}%`),
     runWarming: (percent: number) => `Run · ${percent}%`,
     runDeferred: (mib: string) => `Run · fetch ${mib} MiB`,
     stop: "Stop",
@@ -59,6 +61,11 @@ export const copy = {
       check: "Check",
       compile: "Compile",
       link: "Link",
+    },
+    stagesActive: {
+      check: "Checking",
+      compile: "Compiling",
+      link: "Linking",
     },
     live: "live",
     cached: "cached",
@@ -127,6 +134,7 @@ export const copy = {
     consoleChannels: "stdout · stderr",
     empty:
       "Open a browser example or add a .d.ts / bindings.js file, then press Run to launch an isolated preview.",
+    building: (stage: string) => `${stage} WebAssembly preview…`,
     frameTitle: (entry: string) => `Sandboxed Titan preview for ${entry}`,
     expand: "Expand",
     expandHint: "Expand preview to full page",
@@ -158,6 +166,8 @@ export const copy = {
   },
   files: {
     project: "Project",
+    generated: "Generated bindings",
+    generatedEmpty: "No generated outputs yet.",
     stdlib: "Standard library",
     readOnly: "read-only",
     privacy: "Nothing is uploaded; Share encodes files locally in the URL.",
