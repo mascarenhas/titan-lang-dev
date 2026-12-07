@@ -5,17 +5,17 @@ description: "Self-contained VS Code extension and standalone stdio Language Ser
 
 # Titan for VS Code & Language Server
 
-[`vscode-titan`](https://github.com/mascarenhas/vscode-titan) provides both the VS Code extension and the standalone stdio language server (`titan-language-server`) for the [Titan programming language](/book/). The server is written in Titan (~30,000 lines) and speaks standard `Content-Length`-framed JSON-RPC over stdio.
+[`vscode-titan`](https://github.com/mascarenhas/vscode-titan) provides both the VS Code extension and the standalone stdio language server (`titan-language-server`) for the [Titan programming language](/book/). The server is written in Titan (~35,700 lines) and speaks standard `Content-Length`-framed JSON-RPC over stdio.
 
 A target-specific VSIX is self-contained for ordinary native and browser editing: it bundles the statically linked `titan-language-server` executable (Titan runtime, embedded Lua 5.5, libuv, llhttp, SQLite, and metadata-only standard interfaces), compatible `titan-compiler` Lua modules, SDK headers, Lua sources, and the matching browser semantic pack.
 
 ## Capabilities
 
 - **Syntax highlighting** for `.titan` files, including `foreign` types and unprefixed C types inside `foreign function` declarations.
-- **Saved-file semantic intelligence:** go-to-definition, references, rename (with shorthand-preserving multi-part union rename), folding, hover, and compiler diagnostics in **Problems**.
+- **Saved-file semantic intelligence:** go-to-definition, go-to-implementation, references, rename (with shorthand-preserving multi-part union rename), folding, hover, and compiler diagnostics in **Problems**.
 - **Unsaved-buffer completion** triggered by `.` and `:` (with named callable signatures and editable call placeholders) and live hover following edits after completion.
 - **LDoc documentation** in hover and completion, with links into [The Titan Programming Language](/book/modules/#documentation-comments).
-- **Native and browser targets** (`target = "browser"`) typechecked cleanly in separate roots of one workspace.
+- **Native and browser targets** (`target = "browser"`) typechecked cleanly in separate roots of one workspace; with Titan `0.6.4`+, browser roots also watch `.d.ts` files, keep generated `.browser.titan` and `.bindings.mjs` modules synchronized, jump to `.d.ts` on **Go to Definition** and `.browser.titan` on **Go to Implementation**, and surface generated provenance on hover.
 - **Foreign C namespaces:** module-local hover and references for `foreign import` C namespaces (`ffi`).
 
 ## Quick Start: VS Code Extension

@@ -16,8 +16,8 @@
   },
   "vscodeTitan": {
     "repo": "mascarenhas/vscode-titan",
-    "ref": "v0.1.0",
-    "sha": "370a8baae46eab054caf2519d175a7c10ea9171f",
+    "ref": "main",
+    "sha": "d9545b1b1e83aa8303ad8bb5630645e85c244306",
     "paths": [
       "README.md",
       "docs",
