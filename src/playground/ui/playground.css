@@ -1473,6 +1473,21 @@ body:has(.pg-app) > .site-header {
   color: var(--ink-muted);
 }
 
+.pg-cached-badge {
+  padding: 0.05rem 0.4rem;
+  border: 1px solid var(--rule-default);
+  border-radius: 3px;
+  background: var(--fill-sage-subtle);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  color: var(--pg-ok);
+  white-space: nowrap;
+}
+
+.pg-cached-badge[hidden] {
+  display: none;
+}
+
 .pg-preview-expand {
   height: 1.7rem;
   padding: 0 0.55rem;
@@ -2337,7 +2352,8 @@ body:has(.pg-app) > .site-header {
     font-size: 0.75rem;
   }
 
-  .pg-app[data-preview-expanded="true"] .pg-frame-subtitle {
+  .pg-app[data-preview-expanded="true"] .pg-frame-subtitle,
+  .pg-app[data-preview-expanded="true"] .pg-cached-badge {
     display: none;
   }
 

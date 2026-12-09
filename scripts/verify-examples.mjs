@@ -26,10 +26,10 @@ import zlib from 'node:zlib';
 import { unzipSync } from 'fflate';
 import { chromium } from 'playwright-core';
 import { build as viteBuild } from 'vite';
-import { manifestCacheScope, validateManifestStructure } from '../src/playground/engine/assets.ts';
+import { AssetManager, manifestCacheScope, validateManifestStructure } from '../src/playground/engine/assets.ts';
 import { hasDtsFiles, isCompilerSourcePath, isPreviewMode, PREVIEW_MODES } from '../src/playground/engine/paths.ts';
-import { analysisProfile, detectLocalCuiShadow, scanTitanImports } from '../src/playground/engine/providers.ts';
-import { MAX_EPHEMERAL_FILE_BYTES, StorageRelay } from '../src/playground/engine/storage-relay.ts';
+import { analysisProfile, detectLocalCuiShadow, detectReachedCuiHud, scanTitanImports } from '../src/playground/engine/providers.ts';
+import { MAX_EPHEMERAL_FILE_BYTES, STORAGE_SQLITE_ASSET, STORAGE_WORKER_ASSET, StorageRelay } from '../src/playground/engine/storage-relay.ts';
 import {
   Builder, compilerSources, loadProviderCatalog, loadTier1Assets, openCompiler, TIER2_PATHS, Toolchain,
   verifyEmittedProviders,
@@ -610,20 +610,60 @@ async function canvasDrawn(frame) {
     return colors.size >= 8;
   });
 }
+// Independently enumerated non-CUI (13) and CUI (6) registry slugs (`P4C-8`):
+// never derive Gate N0 classification from `analysisProfile` itself.
+const EXPECTED_NON_CUI_SLUGS = [
+  'saturns-moons',
+  'options-and-maps',
+  'generics',
+  'errors-and-traces',
+  'tasks-and-timers',
+  'json-roundtrip',
+  'mini-react',
+  'huygens-lander',
+  'gravity-assist',
+  'fetch-json',
+  'vfs-sqlite',
+  'parallel-threads',
+  'virtual-processes',
+];
+const EXPECTED_CUI_SLUGS = [
+  'hello-cui',
+  'todo-cui',
+  'caffeine-instrument',
+  'async-dashboard',
+  'orbital-hud',
+  'workbench-studio',
+];
+const NON_CUI_SLUG_SET = new Set(EXPECTED_NON_CUI_SLUGS);
+const CUI_SLUG_SET = new Set(EXPECTED_CUI_SLUGS);
+
 const slugs = examples.map(example => example.slug);
 if (slugs.length === 0) fatal('the examples registry is empty');
+if (slugs.length !== EXPECTED_NON_CUI_SLUGS.length + EXPECTED_CUI_SLUGS.length) {
+  fatal(`registry slug count mismatch: expected ${EXPECTED_NON_CUI_SLUGS.length + EXPECTED_CUI_SLUGS.length}, got ${slugs.length}`);
+}
 const isPreview = example => 'bindings.js' in example.files || hasDtsFiles(example.files) || example.previewMode !== 'console';
 for (const slug of slugs) {
   const example = examples.find(entry => entry.slug === slug);
+  const inNonCui = NON_CUI_SLUG_SET.has(slug);
+  const inCui = CUI_SLUG_SET.has(slug);
+  if (inNonCui === inCui) fatal(`registry slug ${slug} must appear in exactly one of EXPECTED_NON_CUI_SLUGS / EXPECTED_CUI_SLUGS`);
+  const declaredCui = Boolean(example.providers?.includes('cui'));
+  if (declaredCui !== inCui) fatal(`registry slug ${slug} providers=${JSON.stringify(example.providers)} disagrees with independent N0 enumeration`);
+  const profile = analysisProfile(example.files);
+  if (profile !== (inCui ? 'cui' : 'base')) fatal(`registry slug ${slug} analysisProfile=${profile} disagrees with independent N0 enumeration`);
   const interactive = isPreview(example);
   if (!(interactive ? PREVIEW : CONSOLE)[slug]) fatal(`no verification for ${interactive ? 'preview' : 'console'} example ${slug}`);
+}
+for (const slug of [...EXPECTED_NON_CUI_SLUGS, ...EXPECTED_CUI_SLUGS]) {
+  if (!slugs.includes(slug)) fatal(`independent N0 enumeration names missing example ${slug}`);
 }
 for (const slug of [...Object.keys(CONSOLE), ...Object.keys(PREVIEW)]) {
   if (!slugs.includes(slug)) fatal(`verification names unknown example ${slug}`);
 }
 for (const slug of options.only ?? []) if (!slugs.includes(slug)) fatal(`--only names unknown example ${slug}`);
 const selected = examples.filter(example => !options.only || options.only.includes(example.slug));
-
 // ---------------------------------------------------------------------------
 // The staged asset version, validated like the compiler Worker does.
 
@@ -1134,14 +1174,14 @@ const builder = new Builder(
   manifest,
 );
 
-// Run all non-CUI examples first so Node Gate N0 proves 0 CUI provider lookups.
-const nonCuiSelected = selected.filter(example => analysisProfile(example.files) === 'base');
-const cuiSelected = selected.filter(example => analysisProfile(example.files) === 'cui');
+// Run all independently enumerated non-CUI examples first so Node Gate N0 proves 0 CUI provider lookups (`P4C-8`).
+const nonCuiSelected = selected.filter(example => NON_CUI_SLUG_SET.has(example.slug));
+const cuiSelected = selected.filter(example => CUI_SLUG_SET.has(example.slug));
 const orderedSelected = [...nonCuiSelected, ...cuiSelected];
 
 let checkedNodeZeroCui = false;
 for (const example of orderedSelected) {
-  if (!checkedNodeZeroCui && analysisProfile(example.files) === 'cui') {
+  if (!checkedNodeZeroCui && CUI_SLUG_SET.has(example.slug)) {
     checkedNodeZeroCui = true;
     const leaked = nodeAssetLookups.filter(name => name.startsWith('providers/cui/') || name === 'licenses/cui-NOTICES.txt');
     check(leaked.length === 0,
@@ -1298,6 +1338,39 @@ if (!options.only) {
     check(scanned.length === 2 && scanned[0].name === 'cui.controls' && !scanned[0].sourceRequired &&
       scanned[1].name === 'cui' && scanned[1].sourceRequired,
     `P2: scanTitanImports distinguishes module vs sourceRequired (${JSON.stringify(scanned)})`);
+    // P4C-7: LF-CR & CR-LF long-string initial newline stripping, reserved owned/finally keywords, and folder-main HUD ownership
+    {
+      const lfcr = scanTitanImports('local c = import [[\n\rcui]]\n');
+      const crlf = scanTitanImports('local c = import [[\r\ncui]]\n');
+      check(lfcr.length === 1 && lfcr[0].name === 'cui' && crlf.length === 1 && crlf[0].name === 'cui',
+        `P4C-7: long-string initial \\n\\r and \\r\\n both strip cleanly (${JSON.stringify({ lfcr, crlf })})`);
+      const kwBlocked = scanTitanImports('local owned = import "cui"\nlocal finally = import "cui.app"\n');
+      check(kwBlocked.length === 0,
+        `P4C-7: reserved keywords owned/finally cannot stand as import binding names (${JSON.stringify(kwBlocked)})`);
+      const flatWithUnusedNested = {
+        'main.titan': 'local cui = import "cui"\nlocal ui = import "ui"\nfunction main(_a: {string}): integer return ui.val() end\n',
+        'ui.titan': 'function val(): integer return 1 end\n',
+        'ui/tools.titan': 'local web = import "cui.web"\nfunction h(): integer return 2 end\n',
+      };
+      check(detectReachedCuiHud(flatWithUnusedNested, ['main.c', 'ui.c']) === false,
+        'P4C-7: flat ui.titan never pulls in unrelated nested ui/tools.titan importing cui.web');
+      const folderWithContributor = {
+        'main.titan': 'local cui = import "cui"\nlocal ui = import "ui"\nfunction main(_a: {string}): integer return ui.val() end\n',
+        'ui/ui.titan': 'function val(): integer return 1 end\n',
+        'ui/tools.titan': 'local web = import "cui.web"\nfunction h(): integer return 2 end\n',
+      };
+      check(detectReachedCuiHud(folderWithContributor, ['main.c', 'ui.c']) === true,
+        'P4C-7: real folder module ui/ui.titan + contributor ui/tools.titan enables HUD');
+      const browserFolderMain = {
+        'main.titan': 'local cui = import "cui"\nlocal ui = import "ui"\nfunction main(_a: {string}): integer return ui.val() end\n',
+        'ui/ui.browser.titan': 'function val(): integer return 1 end\n',
+        'ui/tools.titan': 'local web = import "cui.web"\nfunction h(): integer return 2 end\n',
+      };
+      check(detectReachedCuiHud(browserFolderMain, ['main.c', 'ui.c']) === true,
+        'P4C-7: browser-selected folder main ui/ui.browser.titan + contributor enables HUD');
+      check(detectReachedCuiHud(folderWithContributor, ['main.c']) === false,
+        'P4C-7: unreached folder module does not enable HUD');
+    }
     // Pre-lld wrong-digest rejection (`P4D-1`)
     const badSha = '0'.repeat(64);
     let rejectedSdk = false;
@@ -1314,8 +1387,8 @@ if (!options.only) {
       } catch { rejectedCui = true; }
       check(rejectedCui, 'P4D-1: verifyEmittedProviders rejects mismatched cui.a digest before lld');
     }
-    // StorageRelay protocol & Addendum A3 boundary checks
-    const makeRelayHarness = () => {
+    // StorageRelay protocol, P4C-2 in-flight ops bounds & canonical slicing, and P4C-8 genuine delayed-init reply
+    const makeRelayHarness = (limits = undefined) => {
       const guestMsgs = [];
       const workerMsgs = [];
       const violations = [];
@@ -1336,6 +1409,7 @@ if (!options.only) {
         createWorker: () => { workerCreated++; return worker; },
         guestPort,
         onViolation: reason => violations.push(reason),
+        ...(limits ? { limits } : {}),
       });
       return { relay, worker, guestPort, guestMsgs, workerMsgs, violations,
         get workerCreated() { return workerCreated; },
@@ -1353,28 +1427,75 @@ if (!options.only) {
       'R1/A3: non-empty mounts rejected with SecurityError and 0 workers spawned');
       h.relay.close();
     }
-    // 2. Benign init -> READY -> create+write -> double dispose & late init -> graceful dispose ack -> close
+    // 2. Genuine delayed init reply arriving AFTER DISPOSING never revives READY (`P4C-8`)
     {
       const h = makeRelayHarness();
       h.guestPort.onmessage({ data: baseInit({ sqlite: { url: 'https://evil/x.wasm', sha256: 'f'.repeat(64) } }) });
-      check(h.workerCreated === 1 && h.workerMsgs[0]?.sqlite?.url === 'blob:host-sqlite' && h.workerMsgs[0]?.mounts?.length === 0,
-        'R1/A3: init overrides guest sqlite URL/digest with host-owned URL and empty mounts');
+      check(h.workerCreated === 1 && h.relay.phase === 'STARTING' &&
+        h.workerMsgs[0]?.sqlite?.url === 'blob:host-sqlite' && h.workerMsgs[0]?.mounts?.length === 0 &&
+        typeof h.workerMsgs[0]?.relayLimits?.maxDirEntries === 'number',
+      'R1/A3: init overrides guest sqlite URL/digest, forces empty mounts, and injects host relayLimits');
+      // Issue dispose WHILE init(1) is still in flight (no worker reply yet!)
+      h.guestPort.onmessage({ data: { type: 'dispose', id: 2 } });
+      check(h.relay.phase === 'DISPOSING', 'P4C-8: dispose while init is in flight enters DISPOSING');
+      // Now deliver the delayed init(1) reply from the worker
       h.worker.onmessage({ data: { type: 'reply', id: 1, value: undefined } });
-      check(h.relay.phase === 'READY', 'R1/A3: relay transitions to READY on init reply');
-      h.guestPort.onmessage({ data: { type: 'ops', ops: [[1, 1, 'a.db', 10, 'file', null, 1], [5, 10, 0, new Uint8Array(1024)]] } });
-      check(h.relay.phase === 'READY' && h.relay.ephemeralBytes === 1024 && h.workerMsgs.length === 2,
-        `R1/A3: benign ephemeral create+write within budget forwards cleanly (bytes=${h.relay.ephemeralBytes})`);
+      check(h.relay.phase === 'DISPOSING', 'P4C-8: delayed init reply in DISPOSING NEVER returns relay to READY');
+      // Second dispose and late init are both rejected while DISPOSING
       h.guestPort.onmessage({ data: { type: 'dispose', id: 3 } });
-      h.guestPort.onmessage({ data: { type: 'dispose', id: 4 } });
-      h.guestPort.onmessage({ data: baseInit({ id: 5 }) });
-      check(h.relay.phase === 'DISPOSING' && h.guestMsgs.some(m => m.id === 4 && m.error) && h.guestMsgs.some(m => m.id === 5 && m.error),
-        'R1/A3: second dispose rejected and late init cannot return to READY');
-      h.worker.onmessage({ data: { type: 'reply', id: 3, value: undefined } });
-      check(h.relay.disposeAcknowledged === true, 'R1/A3: graceful dispose ack tracked');
-      h.relay.close();
-      check(h.workerTerminated === true && h.relay.phase === 'CLOSED', 'R1/A3: close terminates worker idempotently');
+      h.guestPort.onmessage({ data: baseInit({ id: 4 }) });
+      check(h.relay.phase === 'DISPOSING' && h.guestMsgs.some(m => m.id === 3 && m.error) && h.guestMsgs.some(m => m.id === 4 && m.error),
+        'R1/A3: second dispose and late init rejected while DISPOSING');
+      // Deliver dispose(2) reply -> acked and closed cleanly
+      h.worker.onmessage({ data: { type: 'reply', id: 2, value: undefined } });
+      check(h.relay.disposeAcknowledged === true && h.relay.phase === 'CLOSED' && h.workerTerminated === true,
+        'P4C-8: dispose reply completes DISPOSING -> CLOSED and terminates worker cleanly');
     }
-    // 3. Duplicate in-flight RPC ID fails fatal
+    // 3. P4C-2: Oversized backing ArrayBuffer canonicalization + delayed-ack in-flight ops batch/byte bounds
+    {
+      const h = makeRelayHarness({ maxInFlightOpsBatches: 2, maxInFlightOpsBytes: 4096 });
+      h.guestPort.onmessage({ data: baseInit() });
+      h.worker.onmessage({ data: { type: 'reply', id: 1, value: undefined } });
+      check(h.relay.phase === 'READY', 'P4C-2: relay transitions to READY on init reply');
+      const bigBuf = new ArrayBuffer(256 * 1024);
+      const narrowWrite = new Uint8Array(bigBuf, 4096, 32);
+      narrowWrite.fill(0x5a);
+      h.guestPort.onmessage({ data: { type: 'ops', ops: [[1, 1, 'a.db', 10, 'file', null, 1], [5, 10, 0, narrowWrite]] } });
+      const forwardedWrite = h.workerMsgs[1]?.ops?.[1]?.[3];
+      check(forwardedWrite instanceof Uint8Array && forwardedWrite.byteLength === 32 && forwardedWrite.buffer.byteLength === 32,
+        `P4C-2: OP_WRITE canonicalizes narrow view out of oversized backing ArrayBuffer (${forwardedWrite?.byteLength}/${forwardedWrite?.buffer?.byteLength})`);
+      const bigSqlBuf = new ArrayBuffer(128 * 1024);
+      const narrowSql = new Uint8Array(bigSqlBuf, 1024, 20);
+      h.guestPort.onmessage({ data: { type: 'sql', id: 2, frame: narrowSql } });
+      const forwardedSql = h.workerMsgs[2]?.frame;
+      check(forwardedSql instanceof Uint8Array && forwardedSql.byteLength === 20 && forwardedSql.buffer.byteLength === 20,
+        `P4C-2: sql frame canonicalizes narrow view out of oversized backing ArrayBuffer (${forwardedSql?.byteLength}/${forwardedSql?.buffer?.byteLength})`);
+      h.worker.onmessage({ data: { type: 'reply', id: 2, value: { frame: new Uint8Array(16), deltas: [] } } });
+      // Fill second in-flight ops slot (endSeq = 3), then release batch 1 (endSeq = 2) via ack
+      h.guestPort.onmessage({ data: { type: 'ops', ops: [[7, 10, 2, 2]] } });
+      check(h.relay.inFlightOpsBatches === 2, `P4C-2: 2 unacked ops batches tracked (got ${h.relay.inFlightOpsBatches})`);
+      h.worker.onmessage({ data: { type: 'ack', seq: 2, unflushed: false } });
+      check(h.relay.inFlightOpsBatches === 1, `P4C-2: ack(seq=2) releases batch 1 (remaining=${h.relay.inFlightOpsBatches})`);
+      h.guestPort.onmessage({ data: { type: 'ops', ops: [[7, 10, 3, 3]] } });
+      check(h.relay.inFlightOpsBatches === 2, 'P4C-2: freed slot accepts next ops batch');
+      const countBeforeOverflow = h.workerMsgs.length;
+      h.guestPort.onmessage({ data: { type: 'ops', ops: [[7, 10, 4, 4]] } });
+      check(h.relay.phase === 'CLOSED' && h.workerMsgs.length === countBeforeOverflow && h.violations.length > 0,
+        'P4C-2: exceeding maxInFlightOpsBatches before ack fails fatal without forwarding');
+    }
+    {
+      const h = makeRelayHarness({ maxInFlightOpsBatches: 10, maxInFlightOpsBytes: 1024 });
+      h.guestPort.onmessage({ data: baseInit() });
+      h.worker.onmessage({ data: { type: 'reply', id: 1, value: undefined } });
+      h.guestPort.onmessage({ data: { type: 'ops', ops: [[5, 10, 0, new Uint8Array(600)]] } });
+      check(h.relay.phase === 'READY' && h.relay.inFlightOpsBytes >= 600,
+        `P4C-2: first unacked ops batch accounted (${h.relay.inFlightOpsBytes} B)`);
+      const countBeforeByteOverflow = h.workerMsgs.length;
+      h.guestPort.onmessage({ data: { type: 'ops', ops: [[5, 10, 600, new Uint8Array(600)]] } });
+      check(h.relay.phase === 'CLOSED' && h.workerMsgs.length === countBeforeByteOverflow && h.violations.length > 0,
+        'P4C-2: exceeding maxInFlightOpsBytes before ack fails fatal without forwarding');
+    }
+    // 4. Duplicate in-flight RPC ID fails fatal
     {
       const h = makeRelayHarness();
       h.guestPort.onmessage({ data: baseInit() });
@@ -1384,7 +1505,7 @@ if (!options.only) {
       check(h.relay.phase === 'CLOSED' && h.guestMsgs.some(m => m.type === 'fatal') && h.violations.length > 0,
         'R1/A3: duplicate in-flight RPC ID fails fatal');
     }
-    // 4. Oversize write extent (offset + len > MAX_EPHEMERAL_FILE_BYTES) rejected before forwarding
+    // 5. Oversize write extent (offset + len > MAX_EPHEMERAL_FILE_BYTES) rejected before forwarding
     {
       const h = makeRelayHarness();
       h.guestPort.onmessage({ data: baseInit() });
@@ -1422,35 +1543,136 @@ body { margin: 0; font: 14px system-ui; color: var(--ink); background: var(--sur
 <div id="editor"></div>
 <script type="module" src="./harness.js"></script></body></html>`);
 fs.writeFileSync(path.join(harnessDir, 'harness.js'), `
+import { AssetManager } from ${JSON.stringify(path.join(engineModule, 'assets.ts'))};
 import { compilerSources, createEngine, decodeShare, encodeShare, exportBundle } from ${JSON.stringify(path.join(engineModule, 'index.ts'))};
+import { loadAuthenticatedStorageAssets, StorageRelay } from ${JSON.stringify(path.join(engineModule, 'storage-relay.ts'))};
 import { createEditor } from ${JSON.stringify(path.join(ROOT, 'src/playground/ui/editor.ts'))};
 import { faultLocation, Terminal } from ${JSON.stringify(path.join(ROOT, 'src/playground/ui/output.ts'))};
 
 const state = { engine: null, progress: [], revision: 0, builds: new Map(), handle: null, run: null, warming: 'idle',
   createdBlobs: [], revokedBlobs: new Set(), editor: null, terminal: null, cursor: null, traceProject: null };
-const workerTel = { storageSpawns: 0, sqlReqs: 0, sqlReplies: 0, disposeAcks: 0 };
+const workerTel = {
+  storageSpawns: 0, activeWorkers: 0, terminatedWorkers: 0,
+  sqlReqs: 0, sqlReplies: 0, sqlErrors: 0, committedInserts: [], disposeAcks: 0, heldRpc: null,
+};
+let holdNextStorageRpcType = null;
+let releaseHeldStorageRpcFn = null;
+const utf8Dec = new TextDecoder();
+function parseSqlReqFrame(frame) {
+  if (!(frame instanceof Uint8Array) || frame.byteLength < 16) return null;
+  const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  const op = frame[0];
+  const count = dv.getUint32(4, true);
+  const handle = dv.getBigUint64(8, true).toString();
+  let sqlText = '';
+  const textArgs = [];
+  if (op === 2 && frame.byteLength >= 20) {
+    const len = dv.getUint32(16, true);
+    if (20 + len <= frame.byteLength) sqlText = utf8Dec.decode(frame.subarray(20, 20 + len));
+  } else if (op === 3) {
+    let pos = 16;
+    for (let i = 0; i < count && pos < frame.byteLength; i++) {
+      const tag = frame[pos++];
+      if (tag === 1 || tag === 2) pos += 8;
+      else if (tag === 3 || tag === 4) {
+        if (pos + 4 > frame.byteLength) break;
+        const len = dv.getUint32(pos, true);
+        pos += 4;
+        if (pos + len > frame.byteLength) break;
+        if (tag === 3) textArgs.push(utf8Dec.decode(frame.subarray(pos, pos + len)));
+        pos += len;
+      } else if (tag !== 5) break;
+    }
+  }
+  return { op, handle, sqlText, textArgs };
+}
 const OrigWorker = window.Worker;
 window.Worker = class extends OrigWorker {
   constructor(url, opts) {
     super(url, opts);
-    if (opts?.name === 'titan-storage-relay') {
+    if (opts?.name === 'titan-preview-storage' || opts?.name === 'titan-storage-relay') {
       workerTel.storageSpawns++;
+      workerTel.activeWorkers++;
+      let terminated = false;
+      let heldQueue = null;
       const pending = new Map();
+      const insertStmts = new Set();
       const origPost = this.postMessage.bind(this);
-      this.postMessage = (msg, ...rest) => {
+      const origTerm = this.terminate.bind(this);
+      const dispatchMsg = (msg, rest) => {
+        if (terminated) return;
         if (msg && typeof msg === 'object' && typeof msg.id === 'number') {
-          if (msg.type === 'sql') { workerTel.sqlReqs++; pending.set(msg.id, 'sql'); }
-          else if (msg.type === 'dispose') pending.set(msg.id, 'dispose');
+          if (msg.type === 'sql') {
+            workerTel.sqlReqs++;
+            pending.set(msg.id, { kind: 'sql', req: parseSqlReqFrame(msg.frame) });
+          } else if (msg.type === 'dispose') {
+            pending.set(msg.id, { kind: 'dispose' });
+          }
         }
         return origPost(msg, ...rest);
+      };
+      this.postMessage = (msg, ...rest) => {
+        if (terminated) return;
+        if (heldQueue !== null) {
+          heldQueue.push([msg, rest]);
+          return;
+        }
+        if (holdNextStorageRpcType && msg && typeof msg === 'object' && msg.type === holdNextStorageRpcType) {
+          holdNextStorageRpcType = null;
+          workerTel.heldRpc = { type: msg.type, id: msg.id ?? null };
+          heldQueue = [[msg, rest]];
+          releaseHeldStorageRpcFn = () => {
+            const items = heldQueue;
+            heldQueue = null;
+            releaseHeldStorageRpcFn = null;
+            workerTel.heldRpc = null;
+            if (!terminated && items) {
+              for (const [m, r] of items) dispatchMsg(m, r);
+            }
+          };
+          return;
+        }
+        return dispatchMsg(msg, rest);
+      };
+      this.terminate = () => {
+        if (!terminated) {
+          terminated = true;
+          heldQueue = null;
+          workerTel.activeWorkers = Math.max(0, workerTel.activeWorkers - 1);
+          workerTel.terminatedWorkers++;
+        }
+        return origTerm();
       };
       this.addEventListener('message', ev => {
         const d = ev.data;
         if (d && d.type === 'reply' && typeof d.id === 'number') {
-          const kind = pending.get(d.id);
+          const info = pending.get(d.id);
           pending.delete(d.id);
-          if (kind === 'sql' && !d.error) workerTel.sqlReplies++;
-          else if (kind === 'dispose' && !d.error) workerTel.disposeAcks++;
+          if (!info) return;
+          if (info.kind === 'sql') {
+            const rf = !d.error && d.value && d.value.frame instanceof Uint8Array ? d.value.frame : null;
+            if (!rf || rf.byteLength < 16 || rf[1] !== 0) {
+              workerTel.sqlErrors++;
+              return;
+            }
+            workerTel.sqlReplies++;
+            const rdv = new DataView(rf.buffer, rf.byteOffset, rf.byteLength);
+            const echoedOp = rf[0];
+            const writing = rf[2];
+            const rHandle = rdv.getBigUint64(8, true).toString();
+            if (info.req?.op === 2 && echoedOp === 2 && /\\bINSERT\\s+INTO\\s+items\\b/i.test(info.req.sqlText)) {
+              insertStmts.add(rHandle);
+            } else if (info.req?.op === 3 && echoedOp === 3 && insertStmts.has(info.req.handle) && rf.byteLength === 24) {
+              const changes = Number(rdv.getBigInt64(16, true));
+              if (changes >= 1 && writing === 0) {
+                workerTel.committedInserts.push({ changes, textArgs: info.req.textArgs });
+              }
+            } else if (info.req?.op === 7 && info.req.handle) {
+              insertStmts.delete(info.req.handle);
+            }
+          } else if (info.kind === 'dispose' && !d.error) {
+            workerTel.disposeAcks++;
+          }
         }
       });
     }
@@ -1514,8 +1736,166 @@ window.harness = {
   clearAssetEvents() {
     state.progress = state.progress.filter(event => event.event !== 'asset');
   },
-  workerTelemetry() { return { ...workerTel }; },
-  resetWorkerTelemetry() { workerTel.storageSpawns = 0; workerTel.sqlReqs = 0; workerTel.sqlReplies = 0; workerTel.disposeAcks = 0; },
+  workerTelemetry() {
+    return { ...workerTel, committedInserts: workerTel.committedInserts.map(r => ({ changes: r.changes, textArgs: [...r.textArgs] })) };
+  },
+  resetWorkerTelemetry() {
+    workerTel.storageSpawns = 0; workerTel.sqlReqs = 0; workerTel.sqlReplies = 0;
+    workerTel.sqlErrors = 0; workerTel.committedInserts = []; workerTel.disposeAcks = 0;
+    workerTel.heldRpc = null; holdNextStorageRpcType = null; releaseHeldStorageRpcFn = null;
+  },
+  holdNextStorageRpc(cmdType) {
+    workerTel.heldRpc = null;
+    holdNextStorageRpcType = cmdType;
+    releaseHeldStorageRpcFn = null;
+  },
+  releaseHeldStorageRpc() {
+    if (releaseHeldStorageRpcFn) releaseHeldStorageRpcFn();
+  },
+  async testRelayWorkerQuotas() {
+    const manifestRes = await fetch('/play/playground-assets.json');
+    const manifest = await manifestRes.json();
+    const mgr = new AssetManager(manifest, import.meta.env.PUBLIC_PLAYGROUND_CDN_BASE, () => {});
+    const auth = await loadAuthenticatedStorageAssets(mgr);
+    const workerUrl = URL.createObjectURL(new Blob([auth.workerBytes], { type: 'text/javascript' }));
+    const sqliteUrl = URL.createObjectURL(new Blob([auth.sqliteBytes], { type: 'application/wasm' }));
+    const ch = new MessageChannel();
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      URL.revokeObjectURL(workerUrl);
+      URL.revokeObjectURL(sqliteUrl);
+    };
+    const relay = new StorageRelay({
+      sqlite: { url: sqliteUrl, sha256: auth.sqliteSha256 },
+      createWorker: () => new window.Worker(workerUrl, { type: 'module', name: 'titan-storage-relay' }),
+      guestPort: ch.port1,
+      onCleanup: cleanup,
+      limits: { maxFileBytes: 48 * 1024, maxTotalBytes: 64 * 1024, maxNodes: 16, maxDirEntries: 10 },
+    });
+    const guest = ch.port2;
+    const pending = new Map();
+    let nextId = 1;
+    let fatalMsg = null;
+    guest.onmessage = ev => {
+      const d = ev.data;
+      if (d?.type === 'fatal') fatalMsg = d.message ?? 'fatal';
+      if (d?.type === 'reply' && pending.has(d.id)) {
+        const fn = pending.get(d.id);
+        pending.delete(d.id);
+        fn(d);
+      }
+    };
+    const rpc = msg => new Promise(resolve => {
+      const id = nextId++;
+      pending.set(id, resolve);
+      guest.postMessage({ ...msg, id });
+    });
+    const enc = new TextEncoder();
+    const makeStrFrame = (op, handle, str) => {
+      const sb = enc.encode(str);
+      const f = new Uint8Array(20 + sb.length);
+      const dv = new DataView(f.buffer);
+      f[0] = op; f[1] = 1; dv.setBigUint64(8, handle, true); dv.setUint32(16, sb.length, true);
+      f.set(sb, 20);
+      return f;
+    };
+    const makeSimpleFrame = (op, handle) => {
+      const f = new Uint8Array(16);
+      const dv = new DataView(f.buffer);
+      f[0] = op; f[1] = 1; dv.setBigUint64(8, handle, true);
+      return f;
+    };
+    const execSql = async (connId, sql) => {
+      const pr = await rpc({ type: 'sql', frame: makeStrFrame(2, connId, sql), cwd: '/', cap: 512 * 1024 * 1024 });
+      if (pr.error || pr.value.frame[1] !== 0) return { stage: 'prepare', error: pr.error ?? null, frame: pr.value?.frame };
+      const stmtId = new DataView(pr.value.frame.buffer, pr.value.frame.byteOffset, 16).getBigUint64(8, true);
+      const ex = await rpc({ type: 'sql', frame: makeSimpleFrame(3, stmtId), cwd: '/', cap: 512 * 1024 * 1024 });
+      await rpc({ type: 'sql', frame: makeSimpleFrame(7, stmtId), cwd: '/', cap: 512 * 1024 * 1024 });
+      return { stage: 'execute', error: ex.error ?? null, frame: ex.value?.frame };
+    };
+    try {
+      const initR = await rpc({ type: 'init', root: 1, base: [], mounts: [], limit: 512 * 1024 * 1024 });
+      const openR = await rpc({ type: 'sql', frame: makeStrFrame(1, 0n, '/q.db'), cwd: '/', cap: 512 * 1024 * 1024 });
+      const connId = new DataView(openR.value.frame.buffer, openR.value.frame.byteOffset, 16).getBigUint64(8, true);
+      const createR = await execSql(connId, 'CREATE TABLE t(x BLOB)');
+      const smallR = await execSql(connId, 'INSERT INTO t VALUES (zeroblob(1024))');
+      const bigR = await execSql(connId, 'INSERT INTO t VALUES (zeroblob(80000))');
+      const bigStatus = bigR.frame ? bigR.frame[1] : -1;
+      const bigCode = bigR.frame && bigR.frame.byteLength >= 20 ? new DataView(bigR.frame.buffer, bigR.frame.byteOffset, 24).getInt32(16, true) : -1;
+      // Verify database remains coherent after SQLITE_FULL rollback: count(*) must be 1
+      const qPrep = await rpc({ type: 'sql', frame: makeStrFrame(2, connId, 'SELECT count(*) FROM t'), cwd: '/', cap: 512 * 1024 * 1024 });
+      const qStmt = new DataView(qPrep.value.frame.buffer, qPrep.value.frame.byteOffset, 16).getBigUint64(8, true);
+      const qRes = await rpc({ type: 'sql', frame: makeSimpleFrame(4, qStmt), cwd: '/', cap: 512 * 1024 * 1024 });
+      await rpc({ type: 'sql', frame: makeSimpleFrame(7, qStmt), cwd: '/', cap: 512 * 1024 * 1024 });
+      const qf = qRes.value.frame;
+      const qStatus = qf[1];
+      let countVal = -1;
+      if (qStatus === 0) {
+        const qdv = new DataView(qf.buffer, qf.byteOffset, qf.byteLength);
+        let pos = 16;
+        const ncols = qdv.getUint32(pos, true); pos += 4;
+        for (let c = 0; c < ncols; c++) {
+          const nl = qdv.getUint32(pos, true); pos += 4 + nl;
+          const dl = qdv.getUint32(pos, true); pos += 4 + (dl === 0xffffffff ? 0 : dl);
+        }
+        const hasRow = qf[pos++];
+        if (hasRow === 1 && qf[pos++] === 1) countVal = Number(qdv.getBigInt64(pos, true));
+      }
+      await rpc({ type: 'sql', frame: makeSimpleFrame(8, connId), cwd: '/', cap: 512 * 1024 * 1024 });
+      // Now exercise OP_LINK exceeding maxDirEntries=10 -> sync reports ENOSPC failure
+      const linkOps = [[1, 1, 'base.bin', 50, 'file', null, 1]];
+      for (let i = 0; i < 15; i++) linkOps.push([2, 1, 'lnk_' + i, 50]);
+      guest.postMessage({ type: 'ops', ops: linkOps });
+      const syncAfterLinks = await rpc({ type: 'sync' });
+      const dispR = await rpc({ type: 'dispose' });
+      return {
+        initOk: !initR.error,
+        createOk: createR.frame?.[1] === 0,
+        smallOk: smallR.frame?.[1] === 0,
+        bigStatus, bigCode,
+        coherentStatus: qStatus, coherentCount: countVal,
+        dirLimitError: syncAfterLinks.error?.message ?? null,
+        disposeOk: !dispR.error,
+        fatalMsg,
+      };
+    } finally {
+      relay.close();
+      guest.close();
+    }
+  },
+  async startInFlightAssetJoin(assetPath) {
+    const manifestRes = await fetch('/play/playground-assets.json');
+    const manifest = await manifestRes.json();
+    const events = [];
+    const mgr = new AssetManager(manifest, import.meta.env.PUBLIC_PLAYGROUND_CDN_BASE, ev => {
+      if (ev.event === 'asset' && ev.path === assetPath) {
+        events.push({ cached: ev.cached, loaded: ev.loaded, total: ev.total });
+      }
+    });
+    const p1 = mgr.bytes(assetPath);
+    const p2 = mgr.bytes(assetPath);
+    window.__p4c9 = { mgr, events, p1, p2, assetPath };
+    return { eventsWhileHeld: events.slice() };
+  },
+  peekInFlightAssetJoin() {
+    return window.__p4c9 ? window.__p4c9.events.slice() : [];
+  },
+  async finishInFlightAssetJoin() {
+    const ctx = window.__p4c9;
+    const [b1, b2] = await Promise.all([ctx.p1, ctx.p2]);
+    const eventsAfterLoad = ctx.events.slice();
+    const beforeHit = ctx.events.length;
+    const b3 = await ctx.mgr.bytes(ctx.assetPath);
+    const hitEvents = ctx.events.slice(beforeHit);
+    window.__p4c9 = null;
+    return {
+      sameLength: b1.length === b2.length && b2.length === b3.length && b1.length > 0,
+      eventsAfterLoad,
+      hitEvents,
+    };
+  },
   async clearCache() {
     await state.engine.request('clearCache', null, 0);
     state.builds.clear();
@@ -1842,6 +2222,16 @@ async function waitForRun(page, predicate, timeout = RUN_TIMEOUT_MS) {
   await page.waitForFunction(predicate, null, { timeout, polling: 100 });
   return page.evaluate(() => window.harness.state());
 }
+async function stopAndAssertClosed(targetPage, label, graceLimit = 1000) {
+  await targetPage.evaluate(() => window.harness.stop());
+  const acked = await targetPage.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: graceLimit + 500, polling: 10 })
+    .then(() => true, () => false);
+  const st = await targetPage.evaluate(() => window.harness.state());
+  check(acked && st.closedAckMs !== null && st.closedAckMs < graceLimit,
+    `${label}: Stop receives preview 'closed' ACK before ${graceLimit} ms grace timeout (ack=${acked}, ms=${st.closedAckMs?.toFixed(1)})`);
+  check(await targetPage.locator('#preview iframe').count() === 0, `${label}: Stop removes preview iframe`);
+  return st;
+}
 function within(promise, ms, what) {
   const { promise: timeout, reject } = Promise.withResolvers();
   const timer = setTimeout(() => reject(new Error(`${what} did not finish within ${ms} ms`)), ms);
@@ -2031,7 +2421,7 @@ check(await page.evaluate(() => window.crossOriginIsolated === true), '/play/ ha
   check(cold.storage.includes(true) && !cold.storage.includes(false), `Cache Storage is reported persistent (${cold.storage})`);
   console.log(`  cold: tier 1 ready ${tier1.toFixed(0)} ms, tier 2 staged ${cold.ms.toFixed(0)} ms after it (${cold.assets} assets, ${cold.cached} cached)`);
 }
-const browserNonCuiSelected = orderedSelected.filter(example => analysisProfile(example.files) === 'base');
+const browserNonCuiSelected = orderedSelected.filter(example => NON_CUI_SLUG_SET.has(example.slug));
 let checkedBrowserZeroCui = false;
 const isCuiAssetUrl = url => /providers\/cui\/|cui-NOTICES\.txt/.test(url);
 
@@ -2053,7 +2443,7 @@ if (!options.only && browserNonCuiSelected.length > 0) {
 }
 
 for (const example of orderedSelected) {
-  if (!checkedBrowserZeroCui && analysisProfile(example.files) === 'cui') {
+  if (!checkedBrowserZeroCui && CUI_SLUG_SET.has(example.slug)) {
     checkedBrowserZeroCui = true;
     await assertBrowserZeroCui(`Stage B ${browserNonCuiSelected.length} non-CUI builds/runs/ZIPs`);
     // Warm reload of a non-CUI example in the same browser context must still fetch 0 CUI bytes.
@@ -2110,10 +2500,14 @@ for (const example of orderedSelected) {
   if (isPreview(example)) {
     const run = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
     check(run.errors.length === 0, `${slug}: preview starts without errors (${run.errors.join('; ')})`);
+    if (slug === 'hello-cui') {
+      check(run.bindings?.includes('cui (WebGL2 bindings)'),
+        `P4C-10: hello-cui WebGL2-capable preview reports truthful bindings label (${JSON.stringify(run.bindings)})`);
+    }
     if (slug === 'todo-cui') {
       const f = await previewFrame(page);
       todoEmptyPng = await waitForCanvasDrawn(f, 25_000);
-      todoSqlRepliesBefore = (await page.evaluate(() => window.harness.workerTelemetry())).sqlReplies;
+      todoSqlRepliesBefore = (await page.evaluate(() => window.harness.workerTelemetry())).committedInserts.length;
     }
     try {
       await PREVIEW[slug](await previewFrame(page), slug, check);
@@ -2121,14 +2515,20 @@ for (const example of orderedSelected) {
       check(false, `${slug}: interaction failed: ${error.message}`);
     }
     if (slug === 'todo-cui') {
-      // Addendum A5 Oracle A: wait for acknowledged SQLite INSERT reply over the parent relay before stopping.
+      // Addendum A5 Oracle A + P4C-8: correlate actual SQLite INSERT EXECUTE reply frame
+      // (status=0, writing=0, changes=1) for bound title 'Verify playground task' before stopping.
       const sqlAcked = await page.waitForFunction(
-        before => window.harness.workerTelemetry().sqlReplies > before,
+        before => {
+          const t = window.harness.workerTelemetry();
+          return t.committedInserts.length > before &&
+            t.committedInserts.some(r => r.changes === 1 && r.textArgs.includes('Verify playground task'));
+        },
         todoSqlRepliesBefore, { timeout: 8_000, polling: 50 },
       ).then(() => true, () => false);
-      check(sqlAcked, 'todo-cui Oracle A: parent storage relay acknowledged SQLite write reply');
+      const telNow = await page.evaluate(() => window.harness.workerTelemetry());
+      check(sqlAcked && telNow.sqlErrors === 0,
+        `todo-cui Oracle A: SQLite INSERT frame committed 'Verify playground task' with status=0, writing=0, changes=1 (acked=${sqlAcked}, sqlErrors=${telNow.sqlErrors}, inserts=${JSON.stringify(telNow.committedInserts)})`);
     }
-    await shot(page, slug);
     const after = await page.evaluate(() => window.harness.state());
     check(after.errors.length === 0, `${slug}: no errors while interacting (${after.errors.join('; ')})`);
     // and live theme-following check (on first preview example).
@@ -2193,8 +2593,7 @@ for (const example of orderedSelected) {
       const leakedPx = restartedPng ? pngDiff(todoEmptyPng, restartedPng, rowBand) : -1;
       check(restartedPng !== null && leakedPx < 40,
         `todo-cui Oracle A: ephemeral restart clears added task (${leakedPx} px diff vs initial empty state)`);
-      await page.evaluate(() => window.harness.stop());
-      await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+      await stopAndAssertClosed(page, 'todo-cui Oracle A restart', 1000);
     }
   } else {
     const run = await waitForRun(page, () => window.harness.state().stopped);
@@ -2303,28 +2702,72 @@ for (const example of orderedSelected) {
     const serverA = await listen(staticServer([['/', zipDir, opfsHeaders]]));
     const serverB = await listen(staticServer([['/', zipDir, opfsHeaders]]));
     const workerTrackerScript = `(() => {
-      const tel = { sqlReplies: 0, sqlPending: 0, disposeAcks: 0 };
+      const tel = { sqlReplies: 0, sqlErrors: 0, sqlPending: 0, committedInserts: [], disposeAcks: 0 };
       window.__zipWorkerTel = tel;
+      const dec = new TextDecoder();
+      function parseReq(frame) {
+        if (!(frame instanceof Uint8Array) || frame.byteLength < 16) return null;
+        const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+        const op = frame[0], count = dv.getUint32(4, true), handle = dv.getBigUint64(8, true).toString();
+        let sqlText = '';
+        const textArgs = [];
+        if (op === 2 && frame.byteLength >= 20) {
+          const len = dv.getUint32(16, true);
+          if (20 + len <= frame.byteLength) sqlText = dec.decode(frame.subarray(20, 20 + len));
+        } else if (op === 3) {
+          let pos = 16;
+          for (let i = 0; i < count && pos < frame.byteLength; i++) {
+            const tag = frame[pos++];
+            if (tag === 1 || tag === 2) pos += 8;
+            else if (tag === 3 || tag === 4) {
+              if (pos + 4 > frame.byteLength) break;
+              const len = dv.getUint32(pos, true); pos += 4;
+              if (pos + len > frame.byteLength) break;
+              if (tag === 3) textArgs.push(dec.decode(frame.subarray(pos, pos + len)));
+              pos += len;
+            } else if (tag !== 5) break;
+          }
+        }
+        return { op, handle, sqlText, textArgs };
+      }
       const OrigW = window.Worker;
       window.Worker = class extends OrigW {
         constructor(url, opts) {
           super(url, opts);
           const kinds = new Map();
+          const insertStmts = new Set();
           const origPost = this.postMessage.bind(this);
           this.postMessage = (msg, ...rest) => {
             if (msg && typeof msg === 'object' && typeof msg.id === 'number') {
-              if (msg.type === 'sql') { tel.sqlPending++; kinds.set(msg.id, 'sql'); }
-              else if (msg.type === 'dispose') kinds.set(msg.id, 'dispose');
+              if (msg.type === 'sql') { tel.sqlPending++; kinds.set(msg.id, { kind: 'sql', req: parseReq(msg.frame) }); }
+              else if (msg.type === 'dispose') kinds.set(msg.id, { kind: 'dispose' });
             }
             return origPost(msg, ...rest);
           };
           this.addEventListener('message', ev => {
             const d = ev.data;
             if (d && d.type === 'reply' && typeof d.id === 'number') {
-              const k = kinds.get(d.id);
+              const info = kinds.get(d.id);
               kinds.delete(d.id);
-              if (k === 'sql') { tel.sqlPending = Math.max(0, tel.sqlPending - 1); if (!d.error) tel.sqlReplies++; }
-              else if (k === 'dispose' && !d.error) tel.disposeAcks++;
+              if (!info) return;
+              if (info.kind === 'sql') {
+                tel.sqlPending = Math.max(0, tel.sqlPending - 1);
+                const rf = !d.error && d.value && d.value.frame instanceof Uint8Array ? d.value.frame : null;
+                if (!rf || rf.byteLength < 16 || rf[1] !== 0) { tel.sqlErrors++; return; }
+                tel.sqlReplies++;
+                const rdv = new DataView(rf.buffer, rf.byteOffset, rf.byteLength);
+                const rHandle = rdv.getBigUint64(8, true).toString();
+                if (info.req?.op === 2 && rf[0] === 2 && /\\bINSERT\\s+INTO\\s+items\\b/i.test(info.req.sqlText)) {
+                  insertStmts.add(rHandle);
+                } else if (info.req?.op === 3 && rf[0] === 3 && insertStmts.has(info.req.handle) && rf.byteLength === 24) {
+                  const changes = Number(rdv.getBigInt64(16, true));
+                  if (changes >= 1 && rf[2] === 0) tel.committedInserts.push({ changes, textArgs: info.req.textArgs });
+                } else if (info.req?.op === 7 && info.req.handle) {
+                  insertStmts.delete(info.req.handle);
+                }
+              } else if (info.kind === 'dispose' && !d.error) {
+                tel.disposeAcks++;
+              }
             }
           });
         }
@@ -2338,7 +2781,6 @@ for (const example of orderedSelected) {
       check(await pageA1.evaluate(() => window.crossOriginIsolated === true), 'todo-cui Oracle B: standalone ZIP is cross-origin isolated');
       const emptyA = await waitForCanvasDrawn(pageA1.mainFrame(), 25_000);
       await pageA1.waitForFunction(() => window.__zipWorkerTel.sqlReplies > 0 && window.__zipWorkerTel.sqlPending === 0, null, { timeout: 10_000 });
-      const repliesBefore = await pageA1.evaluate(() => window.__zipWorkerTel.sqlReplies);
       const canvasA1 = pageA1.locator('canvas').first();
       await canvasA1.click({ position: { x: 200, y: 90 } });
       await pageA1.waitForTimeout(200);
@@ -2346,13 +2788,15 @@ for (const example of orderedSelected) {
       await pageA1.keyboard.press('Enter');
       const rowBand = emptyA ? { x0: 0, y0: 150, x1: emptyA.width, y1: Math.min(emptyA.height, 480) } : null;
       const committedA1 = await pageA1.waitForFunction(
-        before => window.__zipWorkerTel.sqlReplies > before && window.__zipWorkerTel.sqlPending === 0,
-        repliesBefore, { timeout: 10_000 },
+        () => window.__zipWorkerTel.sqlPending === 0 &&
+          window.__zipWorkerTel.committedInserts.some(r => r.changes === 1 && r.textArgs.includes('Persisted 1')),
+        null, { timeout: 10_000 },
       ).then(() => true, () => false);
+      const zipTelA1 = await pageA1.evaluate(() => window.__zipWorkerTel);
       const addedDiffA1 = emptyA ? await waitForCanvasDiff(pageA1.mainFrame(), emptyA, 150, 5_000, rowBand) : 0;
       const addedA = emptyA ? decodePng(await canvasA1.screenshot()) : null;
-      check(committedA1 && addedDiffA1 > 150,
-        `todo-cui Oracle B: Origin A committed "Persisted 1" to SQLite (committed=${committedA1}, diff=${addedDiffA1} px)`);
+      check(committedA1 && zipTelA1.sqlErrors === 0 && addedDiffA1 > 150,
+        `todo-cui Oracle B: Origin A committed "Persisted 1" to SQLite (committed=${committedA1}, sqlErrors=${zipTelA1.sqlErrors}, diff=${addedDiffA1} px)`);
       // Clean close via pagehide so durable OPFS handle flushes and acknowledges dispose.
       await pageA1.evaluate(() => window.dispatchEvent(new Event('pagehide')));
       const disposedA1 = await pageA1.waitForFunction(() => window.__zipWorkerTel.disposeAcks > 0, null, { timeout: 5_000 })
@@ -2375,7 +2819,9 @@ for (const example of orderedSelected) {
       check(vsEmpty > 150 && vsAdded < 120,
         `todo-cui Oracle B: Origin A reload persisted "Persisted 1" (vsEmpty=${vsEmpty} px, vsAdded=${vsAdded} px)`);
       await pageA2.evaluate(() => window.dispatchEvent(new Event('pagehide')));
-      await pageA2.waitForFunction(() => window.__zipWorkerTel.disposeAcks > 0, null, { timeout: 5_000 }).catch(() => {});
+      const disposedA2 = await pageA2.waitForFunction(() => window.__zipWorkerTel.disposeAcks > 0, null, { timeout: 5_000 })
+        .then(() => true, () => false);
+      check(disposedA2, 'todo-cui Oracle B: Origin A reload clean pagehide acknowledged storage dispose');
       await pageA2.close();
 
       // Open on DIFFERENT Origin B: "Persisted 1" must be absent (origin isolation)!
@@ -2411,6 +2857,26 @@ for (const example of orderedSelected) {
       { mutate, expect: (ok, message) => { if (!ok) caught.push(message); } });
     check(caught.length > 0, `${slug}: the bundle check rejects a bundle ${breakage}`);
   }
+}
+
+// Gate N0 post-CUI return-to-base in the same tab (`P4C-8`): after CUI examples ran,
+// switching back to a non-CUI project must compile, link, and run with 0 CUI network or logical lookups.
+if (!options.only && browserNonCuiSelected.length > 0) {
+  const returnBaseEx = browserNonCuiSelected[0];
+  const returnBaseProj = projectOf(returnBaseEx);
+  returnBaseProj.files['main.titan'] = '-- post-CUI return-to-base check\n' + returnBaseProj.files['main.titan'];
+  const netStart = assetRequests.length;
+  await page.evaluate(() => window.harness.clearAssetEvents());
+  const retIntel = await page.evaluate(files => window.harness.intelligence(files), returnBaseProj.files);
+  const retBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['n0-return-base', returnBaseProj]);
+  await page.evaluate(([k, p]) => window.harness.run(k, p), ['n0-return-base', returnBaseProj]);
+  const retRun = await waitForRun(page, () => window.harness.state().stopped);
+  const retNetLeaks = assetRequests.slice(netStart).filter(isCuiAssetUrl);
+  const retLogicalLeaks = (await page.evaluate(() => window.harness.assetEvents()))
+    .filter(ev => ev.path.startsWith('providers/cui/') || ev.path === 'licenses/cui-NOTICES.txt');
+  check(retIntel.diagnostics === 0 && retBuilt.providers.length === 0 && retRun.errors.length === 0 &&
+    retNetLeaks.length === 0 && retLogicalLeaks.length === 0,
+  `Gate N0 (post-CUI return-to-base ${returnBaseEx.slug}): 0 CUI providers, 0 network (${retNetLeaks.length}), 0 logical (${retLogicalLeaks.length}) CUI fetches`);
 }
 
 // Live .d.ts intelligence (check/hover/complete/diagnostics), mixed .d.ts +
@@ -2969,8 +3435,7 @@ if (!options.only) {
       const relRun = await waitForRun(page, () => window.harness.state().result !== null || window.harness.state().errors.length > 0);
       check(relRun.errors.length === 0 && relRun.result?.kind === 'returned' && /sqlite=titan:42/.test(relRun.stdout),
         `Gate R1: opaque preview SQLite relay run ${n} succeeds without cross-run leak (${relRun.errors.join('; ') || relRun.stdout.trim()})`);
-      await page.evaluate(() => window.harness.stop());
-      await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+      await stopAndAssertClosed(page, `Gate R1 opaque SQLite run ${n}`, 1000);
     }
     check(await page.locator('#preview iframe').count() === 0, 'Gate R1: opaque SQLite relay removes its frame after Stop');
     check((await waitForWorkers(n => n === baseWorkers)) === baseWorkers, 'Gate R1: opaque SQLite relay leaves 0 leaked parent workers');
@@ -2990,8 +3455,7 @@ if (!options.only) {
       const ranTampered = await page.evaluate(() => globalThis.__TAMPERED_COMPANION_RAN === true);
       check(!ranTampered && runT.errors.length === 0 && /sqlite=titan:42/.test(runT.stdout),
         `Gate R1: parent storage relay runs host-authenticated SDK worker and never executes IDB companion JS (ranTampered=${ranTampered}, out=${runT.stdout.trim()})`);
-      await page.evaluate(() => window.harness.stop());
-      await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+      await stopAndAssertClosed(page, 'Gate R1 tampered IDB companion run', 1000);
     }
 
     // Exported Download ZIP with companions (ephemeral, no bundleStorage profile -> omits _headers)
@@ -3134,23 +3598,79 @@ if (!options.only) {
     check(unusedHit.hit && unusedHit.ms.compile === 0 && unusedHit.ms.link === 0,
       'Gate P2: unused_cui.titan hits warm cachedBuild cleanly');
 
-    // Gate R1: rapid Stop -> Run x3 on todo-cui + immediate pre-ready Stop leaves 0 leaked workers
+    // Gate R1 (`P4C-8`): genuine in-flight init Stop, stalled in-flight sql Stop, and rapid Stop -> Run x3
+    // with strict closedAck checks (never swallowing ack timeout) and live worker resource counters.
     const todoExample = examples.find(e => e.slug === 'todo-cui');
     if (todoExample) {
       const todoProj = projectOf(todoExample);
       await page.evaluate(([k, p]) => window.harness.build(k, p), ['r1-todo-rapid', todoProj]);
-      // Pre-ready immediate Stop during init
-      await page.evaluate(([k, p]) => { window.harness.run(k, p); window.harness.stop(); }, ['r1-todo-rapid', todoProj]);
-      await page.waitForTimeout(250);
+      // 1. Stop DURING genuine in-flight storage init (worker spawned + iframe mounted + init RPC held),
+      // then release init so delayed init reply arrives in DISPOSING followed by clean dispose + closedAck!
+      await page.evaluate(() => { window.harness.resetWorkerTelemetry(); window.harness.holdNextStorageRpc('init'); });
+      await page.evaluate(([k, p]) => window.harness.run(k, p), ['r1-todo-rapid', todoProj]);
+      const heldInit = await page.waitForFunction(
+        () => {
+          const t = window.harness.workerTelemetry();
+          return t.heldRpc?.type === 'init' && t.activeWorkers === 1;
+        },
+        null, { timeout: 10_000, polling: 20 },
+      ).then(() => true, () => false);
+      const iframeDuringInit = await page.locator('#preview iframe').count();
+      check(heldInit && iframeDuringInit === 1,
+        `Gate R1/P4C-8: observed real in-flight storage init RPC with active worker and mounted iframe (held=${heldInit}, iframes=${iframeDuringInit})`);
+      const stopDuringInitPromise = stopAndAssertClosed(page, 'Gate R1/P4C-8 in-flight init Stop', 1000);
+      await page.waitForTimeout(40);
+      await page.evaluate(() => window.harness.releaseHeldStorageRpc());
+      await stopDuringInitPromise;
+      const telAfterInitStop = await page.evaluate(() => window.harness.workerTelemetry());
+      check(telAfterInitStop.activeWorkers === 0 && telAfterInitStop.terminatedWorkers >= 1,
+        `Gate R1/P4C-8: in-flight init Stop terminated relay worker cleanly (active=${telAfterInitStop.activeWorkers}, terminated=${telAfterInitStop.terminatedWorkers})`);
       check((await waitForWorkers(n => n === baseWorkers)) === baseWorkers,
-        'Gate R1: immediate Stop during todo-cui init leaves 0 leaked workers');
+        'Gate R1/P4C-8: in-flight init Stop leaves 0 leaked browser workers');
+
+      // 2. Stop DURING permanently stalled in-flight SQL RPC -> forced grace teardown frees all workers & frame
+      await page.evaluate(() => window.harness.resetWorkerTelemetry());
+      await page.evaluate(([k, p]) => window.harness.run(k, p), ['r1-todo-rapid', todoProj]);
+      const runForSqlHold = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+      check(runForSqlHold.errors.length === 0, `Gate R1/P4C-8: todo-cui ready before stalled-sql Stop (${runForSqlHold.errors.join('; ')})`);
+      const fSqlHold = await previewFrame(page);
+      await waitForCanvasDrawn(fSqlHold, 25_000);
+      await page.evaluate(() => window.harness.holdNextStorageRpc('sql'));
+      await fSqlHold.locator('canvas').first().click({ position: { x: 200, y: 90 } });
+      await page.waitForTimeout(150);
+      await page.keyboard.insertText('Stalled SQL');
+      await page.keyboard.press('Enter');
+      const heldSql = await page.waitForFunction(
+        () => window.harness.workerTelemetry().heldRpc?.type === 'sql',
+        null, { timeout: 8_000, polling: 20 },
+      ).then(() => true, () => false);
+      check(heldSql, 'Gate R1/P4C-8: observed real in-flight SQL RPC held before Stop');
+      // Stop WITHOUT releasing held SQL -> CLOSE_GRACE_MS forced teardown must terminate worker and remove frame
+      await page.evaluate(() => window.harness.stop());
+      const graceCleaned = await page.waitForFunction(
+        () => window.harness.state().stopped === true &&
+          window.harness.workerTelemetry().activeWorkers === 0 &&
+          document.querySelectorAll('#preview iframe').length === 0,
+        null, { timeout: 3_000, polling: 25 },
+      ).then(() => true, () => false);
+      const afterSqlStop = await page.evaluate(() => ({ st: window.harness.state(), tel: window.harness.workerTelemetry() }));
+      check(graceCleaned && afterSqlStop.st.closedAck === false && afterSqlStop.tel.activeWorkers === 0,
+        `Gate R1/P4C-8: stalled-SQL forced Stop tears down frame and worker after grace timeout (cleaned=${graceCleaned}, closedAck=${afterSqlStop.st.closedAck}, active=${afterSqlStop.tel.activeWorkers})`);
+      check((await waitForWorkers(n => n === baseWorkers)) === baseWorkers,
+        'Gate R1/P4C-8: stalled-SQL forced Stop leaves 0 leaked browser workers');
+
+      // 3. Rapid Stop -> Run x3 with strict closedAck & disposeAck checks on every cycle
+      await page.evaluate(() => window.harness.resetWorkerTelemetry());
       for (let cycle = 1; cycle <= 3; cycle++) {
         await page.evaluate(([k, p]) => window.harness.run(k, p), ['r1-todo-rapid', todoProj]);
         const r = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
         check(r.errors.length === 0, `Gate R1: rapid todo-cui cycle ${cycle} starts cleanly (${r.errors.join('; ')})`);
-        await page.evaluate(() => window.harness.stop());
-        await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+        await waitForCanvasDrawn(await previewFrame(page), 20_000);
+        await stopAndAssertClosed(page, `Gate R1 rapid todo-cui cycle ${cycle}`, 1000);
       }
+      const telAfterCycles = await page.evaluate(() => window.harness.workerTelemetry());
+      check(telAfterCycles.activeWorkers === 0 && telAfterCycles.disposeAcks >= 3,
+        `Gate R1: rapid Stop -> Run x3 recorded all 3 graceful dispose ACKs and 0 active workers (active=${telAfterCycles.activeWorkers}, disposeAcks=${telAfterCycles.disposeAcks})`);
       check((await waitForWorkers(n => n === baseWorkers)) === baseWorkers,
         'Gate R1: rapid Stop -> Run x3 on todo-cui leaves 0 leaked workers');
     }
@@ -3194,8 +3714,7 @@ end
     check(adHocRun.errors.length === 0, `Gate C1: ad-hoc console-mode CUI runs in preview frame (${adHocRun.errors.join('; ')})`);
     const adHocShot = await waitForCanvasDrawn(await previewFrame(page), 20_000);
     check(adHocShot !== null && pngColorCount(adHocShot) > 15, 'Gate C1: ad-hoc console-mode CUI renders canvas');
-    await page.evaluate(() => window.harness.stop());
-    await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+    await stopAndAssertClosed(page, 'Gate C1 ad-hoc CUI', 1000);
 
     // Gate C1: CUI + project .d.ts + custom bindings.js composition in preview & ZIP, plus reserved binding conflict rejection
     const CUI_COMPOSED = {
@@ -3230,8 +3749,7 @@ end
       `Gate C1: CUI + .d.ts + bindings.js runs composed (${compRun.errors.join('; ') || compRun.stdout.trim()})`);
     const compShot = await waitForCanvasDrawn(await previewFrame(page), 20_000);
     check(compShot !== null, 'Gate C1: CUI + .d.ts + bindings.js renders canvas');
-    await page.evaluate(() => window.harness.stop());
-    await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+    await stopAndAssertClosed(page, 'Gate C1 composed CUI', 1000);
     const compZipB64 = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['c1-composed', CUI_COMPOSED]);
     await runBundle(context, 'c1-composed', compZipB64, async (standalone, expect) => {
       const img = await waitForCanvasDrawn(standalone.mainFrame(), 20_000);
@@ -3309,8 +3827,7 @@ end
     const hudRun = await waitForRun(page, () => window.harness.state().result !== null || window.harness.state().errors.length > 0);
     check(hudRun.errors.length === 0 && hudRun.result?.kind === 'returned' && /hud=rendered objects=[1-9]/.test(hudRun.stdout),
       `Gate C1: cui.web HUD preview renders cleanly (${hudRun.errors.join('; ') || hudRun.stdout.trim()})`);
-    await page.evaluate(() => window.harness.stop());
-    await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+    await stopAndAssertClosed(page, 'Gate C1 cui.web HUD', 1000);
     const hudZipB64 = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['c1-hud', CUI_HUD_PROJECT]);
     const hudZip = await runBundle(context, 'c1-hud', hudZipB64, async (standalone, expect) => {
       const br = await bundleConsoleRun(standalone);
@@ -3368,8 +3885,7 @@ end
       const c2HRun = await waitForRun(c2Page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
       check(c2HRun.errors.length === 0 && (await waitForCanvasDrawn(await previewFrame(c2Page), 20_000)) !== null,
         `Gate C2/A4: hello-cui runs from IDB with compile/link/cui.a blocked (${c2HRun.errors.join('; ')})`);
-      await c2Page.evaluate(() => window.harness.stop());
-      await c2Page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+      await stopAndAssertClosed(c2Page, 'Gate C2/A4 hello-cui', 1000);
       const c2HZip = await c2Page.evaluate(([k, p]) => window.harness.zip(k, p), ['c2-hello', helloProj]);
       check(c2HZip.length > 1000, 'Gate C2/A4: hello-cui ZIP exports from IDB with compile/link/cui.a blocked');
 
@@ -3377,17 +3893,17 @@ end
       const c2TRun = await waitForRun(c2Page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
       check(c2TRun.errors.length === 0 && (await waitForCanvasDrawn(await previewFrame(c2Page), 20_000)) !== null,
         `Gate C2/A4: todo-cui runs from IDB with compile/link/cui.a blocked (${c2TRun.errors.join('; ')})`);
-      await c2Page.evaluate(() => window.harness.stop());
-      await c2Page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+      await stopAndAssertClosed(c2Page, 'Gate C2/A4 todo-cui', 1000);
       const c2TZip = await c2Page.evaluate(([k, p]) => window.harness.zip(k, p), ['c2-todo', todoProj]);
       check(c2TZip.length > 1000, 'Gate C2/A4: todo-cui ZIP exports from IDB with compile/link/cui.a blocked');
 
-      const allowedC2 = new Set([
-        'titanc.mjs', 'titanc.wasm.gz', 'stdlib_catalog.bin.gz', 'analysis-target', 'absent-modules',
+      const allowedLogicalC2 = [
+        'titanc.mjs', 'titanc.wasm', 'stdlib_catalog.bin', 'analysis-target', 'absent-modules',
         'providers/cui/cui.bindings.mjs', 'providers/cui/cui-panel.bindings.mjs', 'providers/cui/cui-webgl.bindings.mjs',
         'licenses/image-NOTICES.txt', 'licenses/cui-NOTICES.txt',
-        'titan-storage-worker.mjs', 'titan-sqlite3-service.wasm.gz',
-      ]);
+        STORAGE_WORKER_ASSET, 'titan-storage-worker.mjs', STORAGE_SQLITE_ASSET,
+      ];
+      const allowedC2 = new Set(allowedLogicalC2.filter(p => rows.has(p)).map(p => physicalPath(rows.get(p))));
       const unexpectedC2 = c2PermittedRuntimeHits.filter(rel => !allowedC2.has(rel));
       check(c2BlockedHits.length === 0 && unexpectedC2.length === 0,
         `Gate C2/A4: 0 compile/link/cui.a requests (${c2BlockedHits.join(', ')}) and only expected runtime/export assets (${unexpectedC2.join(', ')})`);
@@ -3478,9 +3994,7 @@ end
         () => window.harness.state().events.includes('stop-request'), null, { timeout: 2_000, polling: 50 },
       ).then(() => true, () => false);
       check(gotStopReq, 'Gate C3: unconsumed Escape in preview frame emits stop-request');
-      await swPage.evaluate(() => window.harness.stop());
-      await swPage.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
-      check(await swPage.locator('#preview iframe').count() === 0, 'Gate C3: Stop cleanly removes focused CUI preview frame');
+      await stopAndAssertClosed(swPage, 'Gate C3 Canvas 2D fallback', 1000);
       await swPage.evaluate(() => window.harness.dispose());
       await swPage.close();
       await swCtx.close();
@@ -3531,6 +4045,113 @@ end
       await evPage.evaluate(() => window.harness.dispose());
       await evPage.close();
       await evCtx.close();
+    }
+
+    // Gate P4C-1 + P4C-2 (browser): real adapted titan-storage-relay-worker.mjs enforces pre-allocation
+    // SQLITE_FULL + post-rollback coherence + OP_LINK maxDirEntries under tight relayLimits.
+    {
+      const qRes = await page.evaluate(() => window.harness.testRelayWorkerQuotas());
+      check(qRes.initOk && qRes.createOk && qRes.smallOk &&
+        qRes.bigStatus === 1 && qRes.bigCode === 13 &&
+        qRes.coherentStatus === 0 && qRes.coherentCount === 1 &&
+        typeof qRes.dirLimitError === 'string' && qRes.dirLimitError.length > 0,
+      `Gate P4C-1/P4C-2: adapted relay worker enforces pre-allocation SQLITE_FULL (status=${qRes.bigStatus}, code=${qRes.bigCode}), stays coherent (count=${qRes.coherentCount}), and rejects excess OP_LINK (${qRes.dirLimitError})`);
+      check((await waitForWorkers(n => n === baseWorkers)) === baseWorkers,
+        'Gate P4C-1/P4C-2: relay worker quota probe leaves 0 leaked workers');
+    }
+
+    // Gate P4C-4 (browser): stale build(R) during delayed cui.a.gz fetch superseded by sync(R+1) rejects
+    // stale and never commits/repopulates, and clearCache invalidates persisted IDB entries.
+    if (manifest.providers?.cui && helloEx) {
+      const p4Ctx = await newContext();
+      const p4Page = await openHarness(p4Ctx);
+      const cuiUrl = `${assetBase}${manifest.version}/${physicalPath(rows.get(manifest.providers.cui.archivePath))}`;
+      let hitCuiResolve;
+      const hitCui = new Promise(r => { hitCuiResolve = r; });
+      let releaseCui;
+      const holdCui = new Promise(r => { releaseCui = r; });
+      await p4Page.route(cuiUrl, async route => {
+        hitCuiResolve();
+        await holdCui;
+        await route.continue();
+      });
+      await p4Page.evaluate(() => window.harness.createEngine());
+      await p4Page.evaluate(() => window.harness.startWarm());
+      await p4Page.evaluate(() => window.harness.warmDone());
+      const helloProj = projectOf(helloEx);
+      const nextBaseFiles = { 'main.titan': 'local io = import "io"\nfunction main(_a: {string}): integer\n  io.print("p4c4=ok")\n  return 0\nend\n' };
+      await p4Page.evaluate(f1 => window.harness.staleBuildPreflight(f1), helloProj.files);
+      await within(hitCui, 20_000, 'cui.a.gz fetch during build(R)');
+      const finishPromise = p4Page.evaluate(f2 => window.harness.staleBuildFinish(f2), nextBaseFiles);
+      await p4Page.waitForTimeout(100);
+      releaseCui();
+      const p4Res = await within(finishPromise, 20_000, 'stale build(R) cancellation across cui.a overlap');
+      const builtNext = await p4Page.evaluate(([k, p]) => window.harness.build(k, p),
+        ['p4c4-next', { v: 1, previewMode: 'console', files: nextBaseFiles }]);
+      check(p4Res.diags === 0 && p4Res.buildRes.ok === false && p4Res.buildRes.code === 'stale' && builtNext.providers.length === 0,
+        `Gate P4C-4: superseded build(R) during delayed cui.a rejects stale without polluting R+1 (${JSON.stringify(p4Res)}, nextProviders=${JSON.stringify(builtNext.providers)})`);
+      await p4Page.evaluate(() => window.harness.dispose());
+      await p4Page.close();
+      await p4Ctx.close();
+    }
+
+    // Gate P4C-7 (browser): flat ui.titan + unused ui/tools.titan importing cui.web does NOT set cuiHud,
+    // whereas real folder module ui/ui.titan + contributor ui/tools.titan DOES set cuiHud.
+    {
+      const FLAT_NO_HUD = {
+        v: 1, previewMode: 'cui',
+        files: {
+          'main.titan': 'local cui = import "cui"\nlocal ui = import "ui"\nfunction main(_a: {string}): integer\n  const c = cui.Context.offscreen(64, 64)\n  defer c:close()\n  return ui.v() - 1\nend\n',
+          'ui.titan': 'function v(): integer return 1 end\n',
+          'ui/tools.titan': 'local web = import "cui.web"\nfunction unused(): boolean\n  const t? = web.hud_target()\n  return t ~= nil\nend\n',
+        },
+      };
+      const flatBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['p4c7-flat', FLAT_NO_HUD]);
+      check(flatBuilt.providers.includes('cui') && flatBuilt.cuiHud === false,
+        `Gate P4C-7 (browser): flat ui.titan with unused nested ui/tools.titan keeps cuiHud=false (providers=${JSON.stringify(flatBuilt.providers)}, cuiHud=${flatBuilt.cuiHud})`);
+      const FOLDER_HUD = {
+        v: 1, previewMode: 'cui',
+        files: {
+          'main.titan': 'local cui = import "cui"\nlocal ui = import "ui"\nfunction main(_a: {string}): integer\n  const c = cui.Context.offscreen(64, 64)\n  defer c:close()\n  return ui.v() - 1\nend\n',
+          'ui/ui.titan': 'function v(): integer return 1 end\n',
+          'ui/tools.titan': 'local web = import "cui.web"\nlocal function touch(): boolean\n  const t? = web.hud_target()\n  return t ~= nil\nend\n',
+        },
+      };
+      const folderBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['p4c7-folder', FOLDER_HUD]);
+      check(folderBuilt.providers.includes('cui') && folderBuilt.cuiHud === true,
+        `Gate P4C-7 (browser): real folder module ui/ui.titan + contributor ui/tools.titan sets cuiHud=true (providers=${JSON.stringify(folderBuilt.providers)}, cuiHud=${folderBuilt.cuiHud})`);
+    }
+
+    // Gate P4C-9 (browser): joining an in-flight delayed asset fetch NEVER reports cached:true, loaded:total before completion.
+    if (manifest.providers?.cui) {
+      const p9Ctx = await newContext();
+      const p9Page = await openHarness(p9Ctx);
+      const noticesPath = manifest.providers.cui.noticesPath;
+      const noticesUrl = `${assetBase}${manifest.version}/${physicalPath(rows.get(noticesPath))}`;
+      let hitNoticesResolve;
+      const hitNotices = new Promise(r => { hitNoticesResolve = r; });
+      let releaseNotices;
+      const holdNotices = new Promise(r => { releaseNotices = r; });
+      await p9Page.route(noticesUrl, async route => {
+        hitNoticesResolve();
+        await holdNotices;
+        await route.continue();
+      });
+      await p9Page.evaluate(p => window.harness.startInFlightAssetJoin(p), noticesPath);
+      await within(hitNotices, 10_000, 'delayed asset fetch hit');
+      await p9Page.waitForTimeout(100);
+      const eventsWhileHeld = await p9Page.evaluate(() => window.harness.peekInFlightAssetJoin());
+      const falseEarly = eventsWhileHeld.filter(e => e.cached === true || (e.total > 0 && e.loaded >= e.total));
+      check(falseEarly.length === 0,
+        `Gate P4C-9: joining an in-flight delayed fetch reports 0 premature cached/complete events (${JSON.stringify(eventsWhileHeld)})`);
+      releaseNotices();
+      const finished = await p9Page.evaluate(() => window.harness.finishInFlightAssetJoin());
+      const finalEv = finished.eventsAfterLoad[finished.eventsAfterLoad.length - 1];
+      check(finished.sameLength && finalEv && finalEv.cached === false && finalEv.loaded === finalEv.total &&
+        finished.hitEvents.some(e => e.cached === true && e.loaded === e.total),
+      `Gate P4C-9: delayed join finishes with truthful non-cached completion and post-settlement lookup reports cached:true (${JSON.stringify({ finalEv, hitEvents: finished.hitEvents })})`);
+      await p9Page.close();
+      await p9Ctx.close();
     }
   }
 }

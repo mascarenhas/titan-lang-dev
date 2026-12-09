@@ -165,6 +165,7 @@ export function startPlayground(app: HTMLElement): void {
   const previewEmpty = part(app, "preview-empty");
   const previewExpand = part<HTMLButtonElement>(app, "preview-expand");
   const previewExpandLabel = previewExpand.querySelector<HTMLElement>("[data-pg-label]");
+  const previewCached = part(app, "preview-cached");
   const bindingsRow = part(app, "bindings-row");
   const bindingsList = part(app, "bindings-list");
   const previewClock = part(app, "preview-clock");
@@ -505,6 +506,7 @@ export function startPlayground(app: HTMLElement): void {
     terminal.clear();
     previewConsole.clear();
     receipt.hidden = true;
+    previewCached.hidden = true;
     const example = project.origin.kind === "example" ? bySlug.get(project.origin.slug) : undefined;
     exampleTitle.textContent =
       example?.title ?? (project.origin.kind === "share" ? copy.gallery.sharedProject : copy.gallery.ownProject);
@@ -822,6 +824,7 @@ export function startPlayground(app: HTMLElement): void {
       await engine.request("clearCache", null, 0);
       lastBuilt = null;
       cuiProgress.clear();
+      previewCached.hidden = true;
       renderToolchain();
       renderInspectStale();
       showToast(copy.pipeline.cacheCleared);
@@ -970,6 +973,7 @@ export function startPlayground(app: HTMLElement): void {
     terminal.clear();
     previewConsole.clear();
     receipt.hidden = true;
+    previewCached.hidden = true;
     bindingsList.replaceChildren();
     bindingsRow.hidden = true;
     const headers = terms.map((term) => term.line(copy.output.header("main")));
@@ -1037,6 +1041,11 @@ export function startPlayground(app: HTMLElement): void {
     const cachedBuild = build.ms.check === 0 && build.ms.compile === 0 && build.ms.link === 0;
     const cold = !toolchainWarm;
     if (!cachedBuild) toolchainWarm = true;
+    if (cachedBuild) {
+      // Report warm IDB cache reuse immediately on admission, even while an interactive preview stays live (`P4C-9`).
+      renderReceipt(receipt, build, null, cold);
+      previewCached.hidden = !frame;
+    }
     inspect.showBuild(build);
     renderInspectStale();
     if (lamps.check.state === "active") {

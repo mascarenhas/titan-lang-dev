@@ -268,7 +268,7 @@ export const examples: readonly ExampleDefinition[] = [
     slug: "caffeine-instrument",
     title: "Caffeine Instrument",
     category: "CUI",
-    summary: "Pharmacokinetic dot-matrix chart, draggable cup event track, and bedtime cutoff display with zero-allocation instrument rendering.",
+    summary: "Pharmacokinetic caffeine simulator with draggable cup events, bedtime cutoff display, and zero-allocation dot-matrix chart and event-track drawing.",
     bookLink: "https://cui.titan-lang.dev/docs/reference/cui-instruments/",
     bookLabel: "Read in titan-cui docs",
     previewMode: "cui",

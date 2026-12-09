@@ -185,6 +185,7 @@ const tabs = ["output", "preview", "problems", "inspect"] as const;
             <div class="pg-frame-chrome">
               <span class="pg-kicker">{copy.preview.kicker}</span>
               <span class="pg-frame-subtitle">{copy.preview.sandbox}</span>
+              <span class="pg-cached-badge" data-pg="preview-cached" hidden>{copy.output.receiptNoteCached}</span>
               <span class="pg-spacer"></span>
               <button
                 type="button"
