@@ -1,0 +1,76 @@
+--- The workbench's middle: the open file in a code editor (Titan and Lua highlighting) or
+-- as a diff against its saved text, and the build log under it.
+-- @module workspace
+
+local cui = import "cui"
+local data = import "cui.data"
+local navigation = import "cui.navigation"
+local layout = import "cui.layout"
+local project = import "project"
+
+--- Tabs over the file.
+const TAB_EDITOR: integer = 1
+const TAB_DIFF: integer = 2
+
+local const TABS: {string} = { "Editor", "Diff" }
+
+--- The open file, its log and which tab shows.
+record Workspace
+  --- The file open in the editor: project.MAIN or project.PLUGIN_LUA.
+  file: integer
+  tab: integer
+  const main: cui.TextBuffer
+  const plugin: cui.TextBuffer
+  const log: data.LogBuffer
+  --- Lines of the assistant's log already copied into `log`.
+  copied: integer
+end
+
+--- The workspace as the workbench opens it: main.titan edited, in the editor.
+function Workspace.new(): Workspace
+  const w: Workspace = { file = project.MAIN, tab = TAB_EDITOR, main = cui.TextBuffer(project.EDITED, 4096),
+                         plugin = cui.TextBuffer(project.PLUGIN, 4096), log = data.LogBuffer(256, 16384),
+                         copied = 0 }
+  w.log:append(cui.LOG_INFO, "workbench: opened src/main.titan", 0.0)
+  return w
+end
+
+--- The editor's buffer for the open file.
+function Workspace:buffer(): cui.TextBuffer
+  if self.file == project.PLUGIN_LUA then return self.plugin end
+  return self.main
+end
+
+--- The open file's language for highlighting.
+function Workspace:lang(): string
+  if self.file == project.PLUGIN_LUA then return "lua" end
+  return "titan"
+end
+
+--- Copy the assistant's new log lines into the log view's buffer.
+function Workspace:copy_log(lines: const? {string}, now: float)
+  if #lines < self.copied then self.copied = 0 end
+  while self.copied < #lines do
+    self.copied = self.copied + 1
+    self.log:append(cui.LOG_INFO, lines[self.copied], now)
+  end
+end
+
+--- The middle pane.
+-- @param ui The frame's context.
+function Workspace:build(ui: cui.Context)
+  local saved = project.SAVED
+  if self.file == project.PLUGIN_LUA then saved = project.PLUGIN end
+  layout.column { ui = ui, width = cui.FILL, height = cui.FILL, gap = 8.0, body = function ()
+    const changed, tab = navigation.tabs { ui = ui, id = "tabs", items = TABS, index = self.tab }
+    if changed then self.tab = tab end
+    if self.tab == TAB_DIFF then
+      data.diff_view { ui = ui, id = "diff", old_text = saved, new_text = self:buffer():text(), language = self:lang(),
+                       old_title = "saved", new_title = "editor", width = cui.FILL, height = 360.0 }
+    else
+      data.code_editor { ui = ui, id = "editor", buffer = self:buffer(), lang = self:lang(), width = cui.FILL,
+                         height = 360.0 }
+    end
+    data.log_view { ui = ui, id = "log", buf = self.log, width = cui.FILL, height = 150.0, timestamps = true }
+  end }
+end

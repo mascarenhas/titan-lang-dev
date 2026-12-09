@@ -5,7 +5,7 @@
 // Storage bucket for later visits. When Cache Storage is unavailable, or fails
 // later, assets last for the session and a `storage` progress event says so;
 // network, size, and decompression failures still fail the request.
-import type { PlaygroundAsset, PlaygroundManifest, Progress } from '../types.ts';
+import type { PlaygroundAsset, PlaygroundManifest, PlaygroundProviderDescriptor, Progress } from '../types.ts';
 import type { AssetSource } from './toolchain.ts';
 
 const CACHE_PREFIX = 'titan-playground-v2-';
@@ -16,7 +16,22 @@ export const MAX_WIRE_BYTES = 25 * 1024 * 1024;
 export const MAX_DECODED_BYTES = 128 * 1024 * 1024;
 const VERSION_ID = /^[A-Za-z0-9._-]+$/;
 const ASSET_PATH = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
+const HEX40 = /^[0-9a-f]{40}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const ALLOWED_CUI_REPO = 'mascarenhas/titan-cui';
 
+/** Computes the dev-safe cache bucket & IndexedDB scope for a validated manifest (Addendum A4). */
+export function manifestCacheScope(manifest: PlaygroundManifest): string {
+  const parts = [manifest.version, manifest.titanRevision.slice(0, 12)];
+  if (manifest.sdkArchiveSha256) parts.push(manifest.sdkArchiveSha256.slice(0, 8));
+  if (manifest.sdkSqliteSha256) parts.push(manifest.sdkSqliteSha256.slice(0, 8));
+  if (manifest.sdkStorageWorkerSha256) parts.push(manifest.sdkStorageWorkerSha256.slice(0, 8));
+  const cui = manifest.providers?.cui;
+  if (cui) {
+    parts.push(cui.revision.slice(0, 12), cui.catalogSha256.slice(0, 8), cui.archiveSha256.slice(0, 8));
+  }
+  return parts.join(':');
+}
 /** Physical relative path under `<version>/`: `<path>.gz` for gzip rows, `<path>` for identity rows. */
 export function physicalAssetPath(row: Pick<PlaygroundAsset, 'path' | 'encoding'>): string {
   return row.encoding === 'gzip' ? `${row.path}.gz` : row.path;
@@ -57,6 +72,7 @@ export function validateManifestStructure(manifest: unknown): asserts manifest i
   }
   if (!Array.isArray(candidate.assets) || candidate.assets.length === 0) throw new Error('playground manifest has no assets');
   const physicalKeys = new Set<string>(['playground-assets.json']);
+  const byPath = new Map<string, PlaygroundAsset>();
   let previous: string | null = null;
   for (const row of candidate.assets as PlaygroundAsset[]) {
     validateAssetRow(row);
@@ -67,6 +83,70 @@ export function validateManifestStructure(manifest: unknown): asserts manifest i
     const physical = physicalAssetPath(row);
     if (physicalKeys.has(physical)) throw new Error(`playground manifest physical key collision at ${physical}`);
     physicalKeys.add(physical);
+    byPath.set(row.path, row);
+  }
+  for (const digestField of ['sdkArchiveSha256', 'sdkSqliteSha256', 'sdkStorageWorkerSha256'] as const) {
+    const val = candidate[digestField];
+    if (val !== undefined && (typeof val !== 'string' || !HEX64.test(val))) {
+      throw new Error(`playground manifest ${digestField} must be a 64-hex lowercase digest`);
+    }
+  }
+  if (candidate.sdkStorageWorkerSha256 !== undefined) {
+    const relayRow = byPath.get('titan-storage-relay-worker.mjs');
+    if (!relayRow || relayRow.tier !== 2 || relayRow.encoding !== 'identity') {
+      throw new Error('playground manifest with sdkStorageWorkerSha256 must declare tier-2 identity titan-storage-relay-worker.mjs');
+    }
+  }
+  if (candidate.providers !== undefined) {
+    if (!candidate.providers || typeof candidate.providers !== 'object' || Array.isArray(candidate.providers)) {
+      throw new Error('playground manifest providers must be an object');
+    }
+    for (const [id, rawDesc] of Object.entries(candidate.providers as Record<string, unknown>)) {
+      if (id !== 'cui') throw new Error(`unsupported playground provider ${JSON.stringify(id)}`);
+      if (!rawDesc || typeof rawDesc !== 'object' || Array.isArray(rawDesc)) {
+        throw new Error(`playground provider ${id} descriptor must be an object`);
+      }
+      const desc = rawDesc as Partial<PlaygroundProviderDescriptor>;
+      if (desc.id !== 'cui' || desc.repo !== ALLOWED_CUI_REPO || desc.archiveName !== 'cui.a') {
+        throw new Error('playground provider cui has invalid identity or repository');
+      }
+      if (typeof desc.revision !== 'string' || !HEX40.test(desc.revision)) {
+        throw new Error('playground provider cui revision must be a 40-hex lowercase commit SHA');
+      }
+      if (typeof desc.version !== 'string' || !desc.version || desc.version.length > 64) {
+        throw new Error('playground provider cui version is invalid');
+      }
+      if (typeof desc.archiveSha256 !== 'string' || !HEX64.test(desc.archiveSha256) ||
+          typeof desc.catalogSha256 !== 'string' || !HEX64.test(desc.catalogSha256)) {
+        throw new Error('playground provider cui digests must be 64-hex lowercase SHA-256');
+      }
+      if (!desc.bindings || typeof desc.bindings !== 'object') {
+        throw new Error('playground provider cui bindings map is missing');
+      }
+      const expectedRows: ReadonlyArray<readonly [unknown, 1 | 2, 'identity' | 'gzip', string]> = [
+        [desc.lockPath, 1, 'identity', 'providers/cui/cui.lock.json'],
+        [desc.catalogPath, 1, 'gzip', 'providers/cui/cui_catalog.bin'],
+        [desc.archivePath, 2, 'gzip', 'providers/cui/cui.a'],
+        [desc.bindings.base, 2, 'identity', 'providers/cui/cui.bindings.mjs'],
+        [desc.bindings.panel, 2, 'identity', 'providers/cui/cui-panel.bindings.mjs'],
+        [desc.bindings.webgl, 2, 'identity', 'providers/cui/cui-webgl.bindings.mjs'],
+        [desc.bindings.hud, 2, 'identity', 'providers/cui/cui-hud.bindings.mjs'],
+        [desc.noticesPath, 2, 'identity', 'licenses/cui-NOTICES.txt'],
+      ];
+      for (const [assetPath, tier, encoding, expectedPath] of expectedRows) {
+        if (assetPath !== expectedPath) {
+          throw new Error(`playground provider cui expected path ${expectedPath}, got ${String(assetPath)}`);
+        }
+        const row = byPath.get(expectedPath);
+        if (!row) throw new Error(`playground provider cui asset ${expectedPath} is missing from manifest.assets`);
+        if (row.tier !== tier || row.encoding !== encoding) {
+          throw new Error(`playground provider cui asset ${expectedPath} must have tier ${tier} and encoding ${encoding}`);
+        }
+      }
+      if (typeof candidate.sdkArchiveSha256 !== 'string' || !HEX64.test(candidate.sdkArchiveSha256)) {
+        throw new Error('playground manifest with providers.cui must declare sdkArchiveSha256');
+      }
+    }
   }
 }
 
@@ -152,21 +232,35 @@ async function gunzipBounded(wire: Uint8Array, expectedBytes: number, label: str
 
 export class AssetManager implements AssetSource {
   readonly version: string;
+  readonly scope: string;
+  readonly manifest: PlaygroundManifest;
   private persistent: boolean | null = null;
   private readonly rows = new Map<string, PlaygroundAsset>();
   private readonly payloads = new Map<string, Promise<Uint8Array>>();
+  private readonly settledPayloads = new Set<string>();
   private readonly modules = new Map<string, Promise<WebAssembly.Module>>();
+  private readonly settledModules = new Set<string>();
+  private readonly digests = new Map<string, Promise<string>>();
+  private generation = 0;
+  private readonly pathEpoch = new Map<string, number>();
+  private readonly payloadOwners = new WeakMap<Uint8Array, { path: string; generation: number; pathEpoch: number }>();
   private cache: Promise<Cache | null>;
   private readonly base: string;
-  private readonly onProgress: (event: Progress) => void;
-
+  private onProgress: (event: Progress) => void;
   constructor(manifest: PlaygroundManifest, base: string, onProgress: (event: Progress) => void) {
     validateManifestStructure(manifest);
+    this.manifest = manifest;
     this.version = manifest.version;
+    this.scope = manifestCacheScope(manifest);
     this.base = base;
     this.onProgress = onProgress;
     for (const row of manifest.assets) this.rows.set(row.path, row);
     this.cache = this.openCache();
+  }
+
+  /** Rebinds the progress listener (used so `pageAssets()` reports logical requests to the active engine). */
+  setProgressListener(onProgress: (event: Progress) => void): void {
+    this.onProgress = onProgress;
   }
 
   private storage(persistent: boolean): void {
@@ -177,7 +271,7 @@ export class AssetManager implements AssetSource {
 
   private async openCache(): Promise<Cache | null> {
     try {
-      const name = CACHE_PREFIX + this.version;
+      const name = CACHE_PREFIX + this.scope;
       // Older versions' buckets (including v1) are ours to drop; the current one is kept.
       for (const key of await caches.keys()) {
         if ((key.startsWith(CACHE_PREFIX) && key !== name) || key.startsWith(LEGACY_CACHE_PREFIX)) {
@@ -223,6 +317,9 @@ export class AssetManager implements AssetSource {
 
   private async load(row: PlaygroundAsset): Promise<Uint8Array> {
     validateAssetRow(row);
+    const startGen = this.generation;
+    const startPathEpoch = this.pathEpoch.get(row.path) ?? 0;
+    const isCurrent = () => this.generation === startGen && (this.pathEpoch.get(row.path) ?? 0) === startPathEpoch;
     const cacheKey = this.cacheUrl(row.path);
     const cachedResponse = await this.cached(cache => cache.match(cacheKey));
     if (cachedResponse) {
@@ -241,10 +338,16 @@ export class AssetManager implements AssetSource {
         stored = new Uint8Array(0);
       }
       if (stored && stored.length === row.bytes) {
-        this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
+        this.payloadOwners.set(stored, { path: row.path, generation: startGen, pathEpoch: startPathEpoch });
+        if (isCurrent()) {
+          this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
+        }
         return stored;
       }
-      await this.cached(cache => cache.delete(cacheKey));
+      if (isCurrent()) await this.cached(cache => cache.delete(cacheKey));
+    }
+    if (isCurrent()) {
+      this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: 0, total: row.wireBytes, cached: false });
     }
     const fetchUrl = this.url(row.path);
     const response = await fetch(fetchUrl, { credentials: 'omit' });
@@ -260,37 +363,98 @@ export class AssetManager implements AssetSource {
       }
     }
     const wire = await readBoundedExact(response.body, row.wireBytes, row.path, 'wire', loaded => {
-      this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded, total: row.wireBytes, cached: false });
+      if (isCurrent()) {
+        this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded, total: row.wireBytes, cached: false });
+      }
     });
-    if (row.wireBytes === 0) {
+    if (row.wireBytes === 0 && isCurrent()) {
       this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: 0, total: 0, cached: false });
     }
     const decoded = row.encoding === 'gzip'
       ? await gunzipBounded(wire, row.bytes, row.path)
       : wire;
-    await this.cached(cache => cache.put(cacheKey, new Response(decoded as Uint8Array<ArrayBuffer>, { headers: { 'Content-Type': row.mime } })));
+    // Never publish a pre-clear / pre-evict fetch into a newly reopened bucket (`P4C-4`).
+    if (isCurrent()) {
+      await this.cached(cache => {
+        if (!isCurrent()) return Promise.resolve();
+        return cache.put(cacheKey, new Response(decoded as Uint8Array<ArrayBuffer>, { headers: { 'Content-Type': row.mime } }));
+      });
+    }
+    this.payloadOwners.set(decoded, { path: row.path, generation: startGen, pathEpoch: startPathEpoch });
     return decoded;
   }
 
   bytes(path: string): Promise<Uint8Array> {
+    const row = this.row(path);
     let payload = this.payloads.get(path);
-    if (!payload) {
-      payload = this.load(this.row(path));
-      // A failure is not remembered: the next request retries.
-      payload.catch(() => this.payloads.delete(path));
-      this.payloads.set(path, payload);
+    if (payload) {
+      // Only settled entries emit `cached: true, loaded: wireBytes`; in-flight joiners
+      // receive truthful live chunk/completion progress from the active load (`P4C-9`).
+      if (this.settledPayloads.has(path)) {
+        this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
+      }
+    } else {
+      const pending = this.load(row);
+      this.payloads.set(path, pending);
+      pending.then(
+        () => {
+          if (this.payloads.get(path) === pending) this.settledPayloads.add(path);
+        },
+        () => {
+          if (this.payloads.get(path) === pending) {
+            this.payloads.delete(path);
+            this.settledPayloads.delete(path);
+          }
+        },
+      );
+      payload = pending;
     }
     return payload;
   }
 
+  /**
+   * Addendum A1: computes and memoizes the SHA-256 of an immutable asset once
+   * per cache lifetime, invalidated on `evict()` / `clear()`.
+   */
+  sha256(path: string): Promise<string> {
+    let cached = this.digests.get(path);
+    if (!cached) {
+      const pending = this.bytes(path).then(async data => {
+        const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data as Uint8Array<ArrayBuffer>));
+        return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+      });
+      this.digests.set(path, pending);
+      pending.catch(() => {
+        if (this.digests.get(path) === pending) this.digests.delete(path);
+      });
+      cached = pending;
+    }
+    return cached;
+  }
+
   /** Compiles a verified `.wasm`; only the module, not its bytes, stays in memory. */
   wasmModule(path: string): Promise<WebAssembly.Module> {
+    const row = this.row(path);
     let module = this.modules.get(path);
-    if (!module) {
-      const row = this.row(path);
-      module = this.load(row).then(bytes => WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>));
-      module.catch(() => this.modules.delete(path));
-      this.modules.set(path, module);
+    if (module) {
+      if (this.settledModules.has(path)) {
+        this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
+      }
+    } else {
+      const pending = this.load(row).then(bytes => WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>));
+      this.modules.set(path, pending);
+      pending.then(
+        () => {
+          if (this.modules.get(path) === pending) this.settledModules.add(path);
+        },
+        () => {
+          if (this.modules.get(path) === pending) {
+            this.modules.delete(path);
+            this.settledModules.delete(path);
+          }
+        },
+      );
+      module = pending;
     }
     return module;
   }
@@ -306,10 +470,46 @@ export class AssetManager implements AssetSource {
     }
   }
 
+  /**
+   * Evicts one corrupt or mismatched entry from memory and Cache Storage without wiping healthy assets.
+   * When `expectedBytes` is provided (`P4C-4`), eviction proceeds ONLY if those bytes belong to the
+   * current `(generation, pathEpoch)` of `path`, so a late verifier from an older generation can
+   * never evict a healthy replacement.
+   */
+  async evict(path: string, expectedBytes?: Uint8Array): Promise<void> {
+    if (expectedBytes !== undefined) {
+      const owner = this.payloadOwners.get(expectedBytes);
+      if (!owner || owner.path !== path || owner.generation !== this.generation ||
+          owner.pathEpoch !== (this.pathEpoch.get(path) ?? 0)) {
+        return;
+      }
+    }
+    const evictGen = this.generation;
+    const nextEpoch = (this.pathEpoch.get(path) ?? 0) + 1;
+    this.pathEpoch.set(path, nextEpoch);
+    this.payloads.delete(path);
+    this.settledPayloads.delete(path);
+    this.modules.delete(path);
+    this.settledModules.delete(path);
+    this.digests.delete(path);
+    if (!this.rows.has(path)) return;
+    const cacheKey = this.cacheUrl(path);
+    await this.cached(cache => {
+      if (this.generation !== evictGen || (this.pathEpoch.get(path) ?? 0) !== nextEpoch || this.settledPayloads.has(path)) {
+        return Promise.resolve(false);
+      }
+      return cache.delete(cacheKey);
+    });
+  }
+
   /** Drops the playground's own Cache Storage buckets and the in-memory copies. */
   async clear(): Promise<void> {
+    this.generation++;
     this.payloads.clear();
+    this.settledPayloads.clear();
     this.modules.clear();
+    this.settledModules.clear();
+    this.digests.clear();
     try {
       for (const key of await caches.keys()) {
         if (key.startsWith(CACHE_PREFIX) || key.startsWith(LEGACY_CACHE_PREFIX)) await caches.delete(key);
@@ -318,5 +518,17 @@ export class AssetManager implements AssetSource {
       this.storage(false);
     }
     this.cache = this.openCache();
+  }
+
+  /** Drops in-memory copies and reopens Cache Storage after another owner deleted the buckets. */
+  async resetMemoryAndCache(): Promise<void> {
+    this.generation++;
+    this.payloads.clear();
+    this.settledPayloads.clear();
+    this.modules.clear();
+    this.settledModules.clear();
+    this.digests.clear();
+    this.cache = this.openCache();
+    await this.cache;
   }
 }

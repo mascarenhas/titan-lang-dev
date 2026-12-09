@@ -1,0 +1,120 @@
+--- The caffeine window: the headline readouts, the dot-matrix chart with one series per
+-- cup, the event track of cups under it, and the verdict on a dot-matrix display.
+-- Click the chart to pour a cup there, drag a cup along the track, double-click a cup
+-- to remove it; the curve, the peak and the verdict follow.
+-- @module view
+
+local cui = import "cui"
+local layout = import "cui.layout"
+local controls = import "cui.controls"
+local instruments = import "cui.instruments"
+local strings = import "string"
+local model = import "model"
+
+--- The window's theme and accent (tests draw offscreen with the same).
+const THEME: cui.ThemeMode = cui.THEME_DARK
+const ACCENT: cui.Accent = cui.ACCENT_BLUE
+
+--- What a frame shows, and where its interactive parts were.
+record Screen
+  const m: model.Model
+  --- The chart's rectangle in window points, as of the previous frame.
+  chart: cui.Rect
+  --- The event track's rectangle, as of the previous frame.
+  track: cui.Rect
+end
+
+--- A screen on `m`.
+function Screen.new(m: model.Model): Screen
+  const none = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
+  return { m = m, chart = none, track = none }
+end
+
+-- CUI's instruments keep a 34-point gutter at the end edge for value labels: the time axis
+-- spans the rest of the component's width (cui_instrument.c, CUI__INS_GUTTER).
+local const GUTTER: float = 34.0
+-- The event dots' center below the top of the track (cui_instrument.c, CUI__EV_DOT_Y).
+local const DOT_Y: float = 12.0
+
+--- The window x where the chart puts the time `h` (hours since midnight), as of the previous frame.
+function Screen:chart_x(h: float): float
+  return self.chart.x + (self.chart.w - GUTTER) * (h - model.DAY_START) / (model.DAY_END - model.DAY_START)
+end
+
+--- The window point of the dot for the time `h` on the event track, as of the previous frame.
+function Screen:track_point(h: float): (float, float)
+  return self.track.x + (self.track.w - GUTTER) * (h - model.DAY_START) / (model.DAY_END - model.DAY_START),
+         self.track.y + DOT_Y
+end
+
+-- Series for the chart: one per cup, the selected one in the accent color.
+local function series_of(m: model.Model): {instruments.DotSeries}
+  const out: {instruments.DotSeries} = {}
+  for c = 1, #m.cups do out[c] = instruments.DotSeries { values = m.curves[c], accent = c == m.selected } end
+  return out
+end
+
+-- The limit line always; bedtime and the peak once there is a cup.
+local function annotations_of(m: model.Model): {cui.ChartAnnotation}
+  const out: {cui.ChartAnnotation} = {
+    cui.ChartAnnotation { kind = cui.ANNOTATION_Y, y = model.LIMIT_MG, label = "50" },
+  }
+  if #m.cups > 0 then
+    out[2] = cui.ChartAnnotation { kind = cui.ANNOTATION_X, x = model.BEDTIME, label = "BED 23:00",
+                                   detail = strings.format("%.0f MG STILL IN YOU", m.at_bed) }
+    out[3] = cui.ChartAnnotation { kind = cui.ANNOTATION_X, x = m.peak_at, label = strings.format("PEAK %.0f MG", m.peak),
+                                   detail = model.clock_text(m.peak_at) }
+  end
+  return out
+end
+
+local function header(ui: cui.Context, m: model.Model)
+  const n = #m.cups
+  layout.row { ui = ui, width = cui.FILL, gap = 28.0, wrap = true, align = cui.ALIGN_END, body = function ()
+    layout.column { ui = ui, gap = 4.0, body = function ()
+      controls.text { ui = ui, text = "CAFFEINE", font = cui.FONT_MONO }
+      controls.text { ui = ui, font = cui.FONT_MONO, color = cui.COLOR_TEXT_MUTED, size = 12.0,
+                      text = strings.format("%d CUPS \u{B7} %.0f MG \u{B7} HALF-LIFE %.0fH", n, n * model.CUP_MG,
+                                            model.HALF_LIFE) }
+    end }
+    layout.spacer(ui)
+    local peak, peak_time = "\u{2014}", ""
+    if n > 0 then peak, peak_time = strings.format("%.0f", m.peak), model.clock_text(m.peak_at) end
+    instruments.readout { ui = ui, label = "PEAK", value = peak, unit = "MG", detail = peak_time, size = cui.SIZE_SM }
+    const over = m.at_bed > model.LIMIT_MG
+    instruments.readout { ui = ui, label = "AT BED", value = strings.format("%.0f", m.at_bed), unit = "MG",
+                          size = cui.SIZE_SM, accent = over, detail = over and "OVER THE LINE" or "UNDER THE LINE" }
+  end }
+end
+
+--- One frame of the window.
+-- @param ui The frame's context.
+function Screen:build(ui: cui.Context)
+  const m = self.m
+  layout.column { ui = ui, width = cui.FILL, height = cui.FILL, bg = cui.COLOR_BACKGROUND, align = cui.ALIGN_CENTER,
+    body = function ()
+      layout.column { ui = ui, width = cui.FILL, max_width = 880.0, height = cui.FILL, pad = 28.0, gap = 22.0,
+        body = function ()
+          header(ui, m)
+          layout.column { ui = ui, width = cui.FILL, gap = 0.0, body = function ()
+            const r = instruments.dot_chart { ui = ui, id = "level", series = series_of(m), count = model.SAMPLES,
+                                              height = 300.0, x_min = model.DAY_START, x_max = model.DAY_END,
+                                              x_units = cui.AXIS_HOURS, min = 0.0, max = 260.0, unit = "MG",
+                                              no_axis = true, annotations = annotations_of(m) }
+            self.chart = ui:last_rect()
+            -- A click on the chart pours a cup there.
+            if r.clicked then m:pour(r.x) end
+            const track, selected = instruments.event_track { ui = ui, id = "cups", times = m.cups,
+                                                              capacity = model.MAX_CUPS, min = model.DAY_START,
+                                                              max = model.DAY_END, step = 0.25, units = cui.AXIS_HOURS,
+                                                              label_step = 6.0, selected = m.selected }
+            m.selected = selected
+            if track.changed then m:update() end
+            self.track = ui:last_rect()
+          end }
+          layout.spacer(ui)
+          instruments.dot_display { ui = ui, text = m:verdict_text(), pitch = 3.0, width = cui.FILL,
+                                    accent = m:is_over() }
+        end }
+    end }
+end

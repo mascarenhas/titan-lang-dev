@@ -1,0 +1,92 @@
+--- workbench-studio: an editor with Titan and Lua highlighting, a diff against the saved
+-- file, a build log, a project tree, a scripted coding assistant and a task board. The
+-- same file is a native window and a browser canvas.
+-- Usage: workbench-studio [--snapshot]
+--   --snapshot    the assistant's whole script applied up front, no Tasks (screenshots, tests)
+-- @module main
+
+local async = import "async"
+local cui = import "cui"
+local app = import "cui.app"
+local timer = import "timer"
+local project = import "project"
+local assistant = import "assistant"
+local workspace = import "workspace"
+local view = import "view"
+
+--- The question the workbench opens with.
+const PROMPT: string = "Make the greeting excited and take the name from the arguments."
+--- Milliseconds between the assistant's events.
+const INTERVAL_MS: integer = 700
+
+--- Runs the assistant's script from a Task, one event per interval, asking the window
+-- for a frame after each.
+record Driver
+  local const a: assistant.Assistant
+  local const window: app.App
+  local task: async.Task<|integer, value|>?
+end
+
+--- Start the script from where the assistant is (no-op while it runs).
+function Driver:start()
+  const t? = self.task
+  if t ~= nil and not t:status():has_finished() then return end
+  self.task = async.run<|integer, value|>(function (): integer
+    while not self.a:done() do
+      timer.sleep(INTERVAL_MS)
+      self.a:step()
+      if not self.window:is_closed() then self.window:request_redraw() end
+    end
+    return 0
+  end)
+end
+
+--- Cancel the script's Task and wait until it has finished, even while the caller is
+-- being cancelled.
+function Driver:stop()
+  const t? = self.task
+  self.task = nil
+  if t == nil or t:status():has_finished() then return end
+  t:cancel()
+  if t:status():has_finished() then return end
+  const _ = async.await_cleanup<|nil, nil|>(function (resolve: function (nil), _reject: function (nil),
+                                                      _fatal: function (value, string))
+    const remove = t:add_terminal_listener(function (_: async.TaskStatus<|integer, value|>) resolve(nil) end)
+    if t:status():has_finished() then
+      remove()
+      resolve(nil)
+    end
+  end)
+end
+
+--- The assistant `--snapshot` shows: the whole script applied.
+function snapshot_assistant(): assistant.Assistant
+  const a = assistant.Assistant(PROMPT)
+  while a:step() ~= nil do end
+  return a
+end
+
+local function has(args: {string}, flag: string): boolean
+  for i = 1, #args do
+    if args[i] == flag then return true end
+  end
+  return false
+end
+
+function main(args: {string}): integer
+  const snapshot = has(args, "--snapshot")
+  const a = snapshot and snapshot_assistant() or assistant.Assistant(PROMPT)
+  const window = app.create { title = "Workbench studio", width = 1280, height = 900, theme = view.THEME,
+                              accent = view.ACCENT }
+  -- Defers run in reverse: the assistant's Task has finished before the window closes.
+  defer window:close()
+  const driver = Driver { a = a, window = window, task = nil }
+  defer driver:stop()
+  const s = view.Screen(project.Project(), workspace.Workspace(), a, function (prompt: string)
+    a:ask(prompt)
+    driver:start()
+  end)
+  if not snapshot then driver:start() end
+  window:run(function (ui: cui.Context) s:build(ui) end)
+  return 0
+end

@@ -1,0 +1,145 @@
+--- The workbench's project: a small file tree, the file open in the editor with its saved
+-- text (what the diff compares against), and the task board's cards.
+-- @module project
+
+local cui = import "cui"
+local data = import "cui.data"
+
+--- The saved `main.titan`: what the diff compares the editor against.
+const SAVED: string = [[
+--- A greeting, in Titan.
+local io = import "io"
+
+local function greet(name: string): string
+  return "Hello, " .. name
+end
+
+function main(args: {string}): integer
+  io.print(greet("world"))
+  return 0
+end
+]]
+
+--- The editor's text when the workbench opens: the saved file with two edits.
+const EDITED: string = [[
+--- A greeting, in Titan.
+local io = import "io"
+
+local function greet(name: string, excited: boolean): string
+  if excited then return "Hello, " .. name .. "!" end
+  return "Hello, " .. name
+end
+
+function main(args: {string}): integer
+  io.print(greet(args[1] or "world", true))
+  return 0
+end
+]]
+
+--- A Lua plugin next to the Titan sources (the editor highlights both).
+const PLUGIN: string = [[
+-- A Lua plugin the app loads at run time.
+local M = {}
+
+function M.shout(text)
+  return string.upper(text) .. "!"
+end
+
+return M
+]]
+
+--- The tree's nodes, by index.
+const SRC: integer = 1
+const MAIN: integer = 2
+const VIEW: integer = 3
+const PLUGIN_LUA: integer = 4
+const TESTS: integer = 5
+const VIEW_TEST: integer = 6
+const README: integer = 7
+
+--- Each node's name, by index.
+const NAMES: {string} = { "src", "main.titan", "view.titan", "plugin.lua", "tests", "view_test.titan", "README.md" }
+
+--- A card on the board.
+record Card
+  --- Unique, and what the board identifies the card by.
+  const id: integer
+  const title: string
+  const tag: string
+end
+
+--- The board's columns, in order.
+const COLUMN_TITLES: {string} = { "Todo", "Doing", "Done" }
+
+--- The project's state.
+record Project
+  --- The file tree (a flat array linked by index, 1-based; 0 is none).
+  const nodes: {data.TreeNode}
+  --- The board's cards, one array per column.
+  const columns: {{Card}}
+end
+
+local function folder(first_child: integer, next_sibling: integer): data.TreeNode
+  return data.TreeNode { parent = 0, first_child = first_child, next_sibling = next_sibling,
+                         flags = cui.TREE_HAS_CHILDREN | cui.TREE_OPEN }
+end
+
+local function file(parent: integer, next_sibling: integer): data.TreeNode
+  return data.TreeNode { parent = parent, first_child = 0, next_sibling = next_sibling, flags = 0 }
+end
+
+--- The project as the workbench opens it.
+function Project.new(): Project
+  return {
+    nodes = { folder(MAIN, TESTS), file(SRC, VIEW), file(SRC, PLUGIN_LUA), file(SRC, 0), folder(VIEW_TEST, README),
+              file(TESTS, 0), data.TreeNode { parent = 0, first_child = 0, next_sibling = 0, flags = 0 } },
+    columns = {
+      { Card { id = 1, title = "Excited greetings", tag = "feature" }, Card { id = 2, title = "Read the name from args", tag = "feature" } },
+      { Card { id = 3, title = "Highlight Lua plugins", tag = "editor" } },
+      { Card { id = 4, title = "Diff against the saved file", tag = "editor" } },
+    },
+  }
+end
+
+--- Whether node `n` is a folder.
+function Project:is_folder(n: integer): boolean
+  return self.nodes[n].flags & cui.TREE_HAS_CHILDREN ~= 0
+end
+
+--- The children of `parent` (0: the top level), in order.
+function Project:children(parent: integer): {integer}
+  const out: {integer} = {}
+  local n = 1
+  if parent ~= 0 then n = self.nodes[parent].first_child end
+  while n ~= 0 do
+    out[#out + 1] = n
+    n = self.nodes[n].next_sibling
+  end
+  return out
+end
+
+local function Project:take_card(card: integer): Card?
+  for c = 1, #self.columns do
+    const col = self.columns[c]
+    for i = 1, #col do
+      if col[i].id == card then
+        const found = col[i]
+        for k = i, #col - 1 do col[k] = col[k + 1] end
+        col[#col] = nil
+        return found
+      end
+    end
+  end
+  return nil
+end
+
+--- Move a card (by id) to `to_index` of column `to_column`, as the board reports a drop.
+function Project:move_card(card: integer, to_column: integer, to_index: integer)
+  const found? = self:take_card(card)
+  if found == nil then return end
+  const dest = self.columns[to_column]
+  local at = to_index
+  if at < 1 then at = 1 elseif at > #dest + 1 then at = #dest + 1 end
+  for k = #dest, at, -1 do dest[k + 1] = dest[k] end
+  dest[at] = found
+end

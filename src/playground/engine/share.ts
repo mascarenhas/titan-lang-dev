@@ -5,7 +5,7 @@
 // before building strings.
 
 import type { PreviewMode, Project } from '../types.ts';
-import { projectProblem } from './paths.ts';
+import { isPreviewMode, projectProblem } from './paths.ts';
 
 /** Share links above this many compressed bytes deserve a download instead. */
 export const SHARE_WARN_BYTES = 16 * 1024;
@@ -15,7 +15,6 @@ const MAX_SHARE_JSON_BYTES = 4 * 1024 * 1024;
 // Deflate never expands by more than a few bytes per 16 KiB block.
 const MAX_FRAGMENT_CHARS = PREFIX.length + Math.ceil((MAX_SHARE_JSON_BYTES * 1.01 + 1024) * 4 / 3);
 const TOO_LARGE = 'The project is too large for a share link; download it instead.';
-const PREVIEW_MODES: readonly PreviewMode[] = ['console', 'canvas2d', 'dom', 'three'];
 
 function base64url(bytes: Uint8Array): string {
   let binary = '';
@@ -57,9 +56,8 @@ async function collect(stream: ReadableStream<Uint8Array>, limit: number): Promi
 function validate(files: Record<string, string>, previewMode: unknown): PreviewMode {
   const problem = projectProblem(files);
   if (problem) throw new Error(problem);
-  const mode = PREVIEW_MODES.find(candidate => candidate === previewMode);
-  if (!mode) throw new Error('The project names an unknown preview mode.');
-  return mode;
+  if (!isPreviewMode(previewMode)) throw new Error('The project names an unknown preview mode.');
+  return previewMode;
 }
 
 export async function encodeShare(project: Project): Promise<string> {

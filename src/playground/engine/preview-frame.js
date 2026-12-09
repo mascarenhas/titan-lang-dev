@@ -10,12 +10,15 @@
 
 // Capture authentic browser primitives before any project module evaluates.
 const NativeBlob = globalThis.Blob;
+const NativeWorker = globalThis.Worker;
 const nativeCreateObjectURL = URL.createObjectURL.bind(URL);
 const nativeRevokeObjectURL = URL.revokeObjectURL.bind(URL);
 const nativeObjectKeys = Object.keys;
 
 const stage = document.getElementById('stage');
 let port = null;
+let storagePort = null;
+let storageToken = null;
 let run = 0;
 let instance = null;
 let controller = null;
@@ -44,9 +47,38 @@ addEventListener('error', event => send({ type: 'console', level: 'error',
 addEventListener('unhandledrejection', event =>
   send({ type: 'console', level: 'error', text: `Unhandled rejection: ${describe([event.reason])}` }));
 addEventListener('keydown', event => {
-  if (event.key === 'Escape') send({ type: 'stop-request' });
+  if (event.key === 'Escape' && !event.defaultPrevented) send({ type: 'stop-request' });
 });
-stage.addEventListener('pointerdown', () => stage.focus({ preventScroll: true }));
+
+function installStorageWorkerShim(relayPort, token) {
+  let activeToken = token;
+  function ScopedWorker(url, options) {
+    if (activeToken !== null && String(url) === activeToken) {
+      activeToken = null;
+      const proxy = {
+        onmessage: null,
+        onerror: null,
+        postMessage(data, transfer) {
+          relayPort.postMessage(data, transfer ?? []);
+        },
+        terminate() {
+          try { relayPort.postMessage({ type: 'terminate' }); } catch { /* ignore */ }
+          try { relayPort.close(); } catch { /* ignore */ }
+        },
+      };
+      relayPort.onmessage = ev => {
+        if (typeof proxy.onmessage === 'function') proxy.onmessage({ data: ev.data });
+      };
+      relayPort.onmessageerror = () => {
+        if (typeof proxy.onerror === 'function') proxy.onerror({ message: 'storage relay message error' });
+      };
+      return proxy;
+    }
+    return new NativeWorker(url, options);
+  }
+  if (typeof NativeWorker === 'function') ScopedWorker.prototype = NativeWorker.prototype;
+  Object.defineProperty(globalThis, 'Worker', { value: ScopedWorker, writable: false, configurable: false });
+}
 
 addEventListener('message', function accept(event) {
   const data = event.data;
@@ -55,6 +87,11 @@ addEventListener('message', function accept(event) {
   removeEventListener('message', accept);
   port = event.ports[0];
   run = data.run;
+  if (event.ports[1] && typeof data.storageToken === 'string' && data.storageToken.length > 0) {
+    storagePort = event.ports[1];
+    storageToken = data.storageToken;
+    installStorageWorkerShim(storagePort, storageToken);
+  }
   port.onmessage = message => {
     if (message.data?.type === 'start') start(message.data);
     else if (message.data?.type === 'style') applyStyle(message.data.style);
@@ -79,11 +116,41 @@ async function start(message) {
   if (controller) return;
   controller = new AbortController();
   applyStyle(message.style);
+  const isCui = Boolean(message.cuiBindings);
   const canvas = document.createElement('canvas');
-  canvas.width = 640;
-  canvas.height = 400;
-  if (message.mode === 'canvas2d' || message.mode === 'three') stage.append(canvas);
-  const host = { root: stage, canvas, signal: controller.signal };
+  let textarea = null;
+  let hudTarget = null;
+  if (isCui) {
+    document.documentElement.classList.add('pg-cui');
+    document.body.classList.add('pg-cui');
+    stage.append(canvas);
+    textarea = document.createElement('textarea');
+    textarea.className = 'pg-cui-ime';
+    textarea.setAttribute('aria-hidden', 'true');
+    textarea.autocomplete = 'off';
+    textarea.autocapitalize = 'off';
+    textarea.spellcheck = false;
+    stage.append(textarea);
+    if (message.cuiBindings.hud) {
+      hudTarget = document.createElement('div');
+      hudTarget.id = 'hud-target';
+      hudTarget.tabIndex = 0;
+      hudTarget.setAttribute('aria-label', 'HUD controls');
+      stage.append(hudTarget);
+    }
+  } else {
+    canvas.width = 640;
+    canvas.height = 400;
+    if (message.mode === 'canvas2d' || message.mode === 'three') stage.append(canvas);
+    stage.addEventListener('pointerdown', () => stage.focus({ preventScroll: true }));
+  }
+  const host = {
+    root: stage,
+    canvas,
+    ...(textarea ? { textarea } : {}),
+    ...(hudTarget ? { hudTarget } : {}),
+    signal: controller.signal,
+  };
 
   // Bare `three` resolves to frame-local copies of the verified vendored pair;
   // the module's only relative specifier is the core module (the packer checks
@@ -116,6 +183,27 @@ async function start(message) {
     return;
   }
 
+  const providerMods = [];
+  let hasWebglMod = false;
+  let hasHudMod = false;
+  if (isCui) {
+    try {
+      providerMods.push(await import(blob(message.cuiBindings.base, 'text/javascript')));
+      providerMods.push(await import(blob(message.cuiBindings.panel, 'text/javascript')));
+      if (typeof message.cuiBindings.webgl === 'string' && typeof WebGL2RenderingContext === 'function') {
+        providerMods.push(await import(blob(message.cuiBindings.webgl, 'text/javascript')));
+        hasWebglMod = true;
+      }
+      if (typeof message.cuiBindings.hud === 'string') {
+        providerMods.push(await import(blob(message.cuiBindings.hud, 'text/javascript')));
+        hasHudMod = true;
+      }
+    } catch (error) {
+      send({ type: 'error', message: `CUI bindings: ${describe([error])}` });
+      return;
+    }
+  }
+
   let genMod = null;
   if (typeof message.generatedBindings === 'string') {
     try {
@@ -137,13 +225,19 @@ async function start(message) {
   let bindings = {};
   let reflection;
   try {
-    const resolved = resolveHostBindings(genMod, customMod, host);
+    const providerRoots = isCui ? { canvas, textarea, ...(hudTarget ? { hudtarget: hudTarget } : {}) } : {};
+    const resolved = resolveHostBindings(genMod, customMod, host, providerMods, providerRoots);
     bindings = resolved.bindings;
     reflection = resolved.reflection;
-    const visibleBindings = nativeObjectKeys(bindings).filter(name => !name.startsWith('__dts_'));
-    if (visibleBindings.length > 0 || resolved.hasGenerated) {
-      send({ type: 'bindings', names: visibleBindings.length > 0 ? visibleBindings : ['generated (.d.ts)'] });
+    const customKeys = nativeObjectKeys(bindings).filter(name => !name.startsWith('__dts_'));
+    const labels = [];
+    if (isCui) {
+      labels.push(hasWebglMod ? 'cui (WebGL2 bindings)' : 'cui (Canvas 2D)');
+      if (hasHudMod) labels.push('cui-hud');
     }
+    labels.push(...customKeys);
+    if (labels.length === 0 && resolved.hasGenerated) labels.push('generated (.d.ts)');
+    if (labels.length > 0) send({ type: 'bindings', names: labels });
   } catch (error) {
     send({ type: 'error', message: describe([error]) });
     return;
@@ -158,7 +252,12 @@ async function start(message) {
       directBlobBorrow: true,
       requireTrace: true,
       env: message.env,
-      locateFile: name => name.endsWith('.wasm.trace') ? trace : wasm,
+      locateFile: name => {
+        if (name.endsWith('.wasm.trace')) return trace;
+        if (storageToken !== null && name.endsWith('.worker.mjs')) return storageToken;
+        if (storageToken !== null && name.endsWith('.sqlite3.wasm')) return `${storageToken}#sqlite`;
+        return wasm;
+      },
       stdout: bytes => send({ type: 'stream', channel: 'stdout', bytes }),
       stderr: bytes => send({ type: 'stream', channel: 'stderr', bytes }),
       ...(message.stdin ? { stdin: () => { const chunk = stdin; stdin = null; return chunk; } } : {}),

@@ -40,10 +40,11 @@ import type { Completion, Diagnostic, Hover } from "../types";
 import { el } from "./dom";
 import { cassiniEditorTheme, cassiniHighlighting } from "./highlight";
 import { renderHighlighted } from "./highlight-code";
+import { isMarkdownPath, markdownLanguage } from "./markdown-language";
 import { titanLanguage } from "./titan-language";
 
 import { isDtsPath, isTitanPath } from "../engine";
-export { isDtsPath, isTitanPath };
+export { isDtsPath, isMarkdownPath, isTitanPath };
 
 export interface EditorHooks {
   onChange(path: string, text: string): void;
@@ -267,11 +268,13 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
   function extensions(path: string, readOnly: boolean): Extension[] {
     const language = isTitanPath(path)
       ? [titanLanguage]
-      : isDtsPath(path) || /\.ts$/.test(path)
-        ? [javascript({ typescript: true })]
-        : /\.m?js$/.test(path)
-          ? [javascript()]
-          : [];
+      : isMarkdownPath(path)
+        ? [markdownLanguage, EditorView.lineWrapping]
+        : isDtsPath(path) || /\.ts$/.test(path)
+          ? [javascript({ typescript: true })]
+          : /\.m?js$/.test(path)
+            ? [javascript()]
+            : [];
     return [
       shortcuts,
       lineNumbers(),

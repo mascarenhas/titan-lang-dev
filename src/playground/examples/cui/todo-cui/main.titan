@@ -1,0 +1,53 @@
+--- todo-cui: a todo list persisted in SQLite.
+-- Usage: todo-cui [--db PATH]   (default: todo.sqlite3 in the working directory)
+-- Exit status: 0 when every edit was saved; 1 when the database failed (the failing and
+-- every later edit were not saved) or the writer did not finish cleanly; 2 when the save
+-- queue was full and refused edits (every accepted edit was saved, the refused ones not).
+-- @module main
+
+local cui = import "cui"
+local app = import "cui.app"
+local io = import "io"
+local store = import "store"
+local writer = import "writer"
+local view = import "view"
+
+local function db_path(args: {string}): string
+  for i = 1, #args - 1 do
+    if args[i] == "--db" then return args[i + 1] end
+  end
+  return "todo.sqlite3"
+end
+
+function main(args: {string}): integer
+  const db = store.open(db_path(args))  -- main is the bootstrap root Task: waiting is allowed here
+  defer db:close()                      -- runs last: after the writer retired
+  const items = db:load()               -- before the writer starts (a Cursor reserves the connection)
+  const out = writer.start(db)
+  defer out:stop()                      -- every exit path, including raises and cancellation
+  const model = view.Model(items, out)
+  const window = app.create { title = "Todo", width = 520, height = 640 }
+  defer window:close()
+  -- An idle window only repaints on input or a redraw request: show a late save failure now.
+  out:on_failure(function () if not window:is_closed() then window:request_redraw() end end)
+  window:run(function (ui: cui.Context) model:build(ui) end)
+  window:close()                        -- window gone before the final flush
+  const status = out:stop()             -- every accepted intent committed in order
+  const ok, _ = status:has_succeeded()
+  if not ok then
+    io.print("todo-cui: the writer did not finish cleanly: " .. status:as_string())
+    return 1
+  end
+  local code = 0
+  const failure? = out:failure()
+  if failure ~= nil then
+    io.print("todo-cui: changes were not saved: " .. failure)
+    code = 1
+  end
+  const refused = out:dropped()
+  if refused > 0 then
+    io.print("todo-cui: the save queue was full: " .. refused .. " edit(s) were refused and not saved")
+    if code == 0 then code = 2 end
+  end
+  return code
+end

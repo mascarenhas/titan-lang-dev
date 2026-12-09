@@ -1,0 +1,214 @@
+--- The dashboard window: a sidebar of sections, the headline metrics and the request
+-- rate (overview), the services table (sortable by its headers), the burst log, a status
+-- bar, and a command palette on Ctrl+K (Command+K on Apple keyboards).
+-- @module view
+
+local cui = import "cui"
+local layout = import "cui.layout"
+local controls = import "cui.controls"
+local charts = import "cui.charts"
+local data = import "cui.data"
+local navigation = import "cui.navigation"
+local overlay = import "cui.overlay"
+local icons = import "cui.icons"
+local strings = import "string"
+local model = import "model"
+local telemetry = import "telemetry"
+
+--- The window's theme and accent (tests draw offscreen with the same).
+const THEME: cui.ThemeMode = cui.THEME_DARK
+const ACCENT: cui.Accent = cui.ACCENT_GREEN
+
+--- The palette's commands, in order.
+const COMMAND_OVERVIEW: integer = 1
+const COMMAND_SERVICES: integer = 2
+const COMMAND_EVENTS: integer = 3
+const COMMAND_TOGGLE: integer = 4
+const COMMAND_SORT_LATENCY: integer = 5
+
+local const COMMANDS: {overlay.Command} = {
+  overlay.Command { title = "Go to overview", icon = icons.LAYOUT_DASHBOARD, group = "Navigate" },
+  overlay.Command { title = "Go to services", icon = icons.CHART_BAR, group = "Navigate" },
+  overlay.Command { title = "Go to events", icon = icons.BELL, group = "Navigate" },
+  overlay.Command { title = "Pause or resume telemetry", icon = icons.PAUSE, group = "Telemetry" },
+  overlay.Command { title = "Sort services by latency", icon = icons.ARROW_DOWN, group = "Telemetry" },
+}
+
+local const COLUMNS: {data.TableColumn} = {
+  data.TableColumn { title = "Service", sortable = true },
+  data.TableColumn { title = "Requests/s", align = cui.TEXT_RIGHT, sortable = true, descending_first = true },
+  data.TableColumn { title = "p95 (ms)", align = cui.TEXT_RIGHT, sortable = true, descending_first = true },
+  data.TableColumn { title = "Errors", align = cui.TEXT_RIGHT, sortable = true, descending_first = true },
+}
+
+--- What the window shows, and the feed its controls drive (nil in snapshot mode).
+record Screen
+  const m: model.Model
+  feed: telemetry.Feed?
+  palette_open: boolean
+  --- The table's sort, kept in step with the model's.
+  const sort: data.TableSort
+  --- The sidebar items' rectangles in window points (by section), as of the previous frame.
+  const nav: {cui.Rect}
+  --- The services table's rectangle, as of the previous frame it was shown.
+  table: cui.Rect
+end
+
+--- A screen on `m`, showing the overview.
+function Screen.new(m: model.Model, feed: telemetry.Feed?): Screen
+  const none = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
+  return { m = m, feed = feed, palette_open = false,
+           sort = data.TableSort { column = m.sort_column, descending = m.sort_desc },
+           nav = { none, none, none }, table = none }
+end
+
+local function Screen:is_live(): boolean
+  const f? = self.feed
+  return f ~= nil and f:is_running()
+end
+
+local function Screen:toggle()
+  const f? = self.feed
+  if f == nil then return end
+  if f:is_running() then f:pause() else f:start() end
+end
+
+local const SECTIONS: {string} = { "Overview", "Services", "Events" }
+local const SECTION_ICONS: {string} = { icons.LAYOUT_DASHBOARD, icons.CHART_BAR, icons.BELL }
+
+local function Screen:sidebar(ui: cui.Context)
+  const m = self.m
+  const log = m:event_log()
+  layout.column { ui = ui, width = cui.px(200.0), height = cui.FILL, pad = 12.0, gap = 2.0, bg = cui.COLOR_SURFACE,
+    body = function ()
+      navigation.nav_section(ui, "MONITOR")
+      for i = 1, #SECTIONS do
+        local badge: string? = nil
+        if i == model.SECTION_EVENTS and #log > 0 then badge = strings.format("%d", #log) end
+        if navigation.nav_item { ui = ui, label = SECTIONS[i], icon = SECTION_ICONS[i], badge = badge,
+                                 selected = m.section == i } then
+          m.section = i
+        end
+        self.nav[i] = ui:last_rect()
+      end
+    end }
+end
+
+local function Screen:header(ui: cui.Context, title: string)
+  layout.row { ui = ui, width = cui.FILL, gap = 12.0, align = cui.ALIGN_CENTER, body = function ()
+    controls.heading(ui, title, 2)
+    if self:is_live() then
+      controls.badge { ui = ui, text = "LIVE", tone = cui.TONE_SUCCESS, dot = true }
+    else
+      controls.badge { ui = ui, text = "PAUSED", tone = cui.TONE_NEUTRAL, dot = true }
+    end
+    layout.spacer(ui)
+    controls.muted(ui, "Commands: Ctrl+K (Command+K on a Mac)")
+    if self.feed ~= nil then
+      const playing = self:is_live()
+      if controls.button { ui = ui, label = playing and "Pause" or "Resume", icon = playing and icons.PAUSE or icons.PLAY,
+                           variant = cui.BUTTON_SECONDARY } then
+        self:toggle()
+      end
+    end
+  end }
+end
+
+local function Screen:overview(ui: cui.Context)
+  const m = self.m
+  const k = m:kpis()
+  const rps = m:rps_series()
+  self:header(ui, "Overview")
+  layout.row { ui = ui, width = cui.FILL, gap = 12.0, body = function ()
+    controls.metric { ui = ui, label = "Requests/s", value = strings.format("%d", k.rps), delta = k.rps_change,
+                      spark = rps, width = cui.FILL }
+    controls.metric { ui = ui, label = "p95 latency", value = strings.format("%d ms", k.p95_ms),
+                      spark = m:p95_series(), width = cui.FILL, lower_is_better = true }
+    controls.metric { ui = ui, label = "Errors", value = strings.format("%.2f%%", k.error_pct),
+                      spark = m:error_series(), width = cui.FILL, lower_is_better = true }
+    controls.metric { ui = ui, label = "Fleet CPU", value = strings.format("%d%%", k.cpu_pct), spark = m:cpu_series(),
+                      width = cui.FILL }
+  end }
+  charts.line_chart { ui = ui, id = "rps", series = { charts.Series { name = "Requests/s", values = rps } },
+                      width = cui.FILL, height = 260.0, area = true, smooth = true, no_legend = true, format = "%.0f" }
+end
+
+local function Screen:services(ui: cui.Context)
+  const m = self.m
+  self:header(ui, "Services")
+  -- A box around the table alone, so the box's rectangle is the table's.
+  layout.column { ui = ui, id = "services-box", width = cui.FILL, body = function ()
+    data.table { ui = ui, id = "services", columns = COLUMNS, sort = self.sort, striped = true, body = function ()
+      -- A header click updated `self.sort` when the table began: follow it.
+      m.sort_column, m.sort_desc = self.sort.column, self.sort.descending
+      const rows = m:rows()
+      for i = 1, #rows do
+        const r = rows[i]
+        data.table_row(ui, false)
+        data.table_cell_text(ui, r.name)
+        data.table_cell_text(ui, strings.format("%d", r.rps))
+        data.table_cell_text(ui, strings.format("%d", r.p95_ms))
+        data.table_cell_text(ui, strings.format("%d", r.errors))
+      end
+    end }
+  end }
+  self.table = ui:rect_of(ui:make_id("services-box"))
+end
+
+local function Screen:events(ui: cui.Context)
+  self:header(ui, "Events")
+  const log = self.m:event_log()
+  if #log == 0 then
+    controls.muted(ui, "No bursts yet: they come every 37 ticks.")
+  end
+  for i = #log, 1, -1 do controls.text { ui = ui, text = log[i], font = cui.FONT_MONO, size = 13.0 } end
+end
+
+local function Screen:status(ui: cui.Context)
+  const m = self.m
+  const latest? = m:latest()
+  navigation.status_bar { ui = ui, id = "status", body = function ()
+    if latest ~= nil then
+      navigation.status_bar_text { ui = ui, text = strings.format("tick %d", latest.tick), icon = icons.CLOCK }
+    end
+    navigation.status_bar_text { ui = ui, text = strings.format("%d of %d samples", m:size(), m.capacity) }
+    navigation.status_bar_spacer(ui)
+    const running = self:is_live()
+    navigation.status_bar_text { ui = ui, text = running and "telemetry: live" or "telemetry: paused",
+                                 tone = running and cui.TONE_SUCCESS or cui.TONE_NEUTRAL }
+  end }
+end
+
+local function Screen:run_command(chosen: integer)
+  const m = self.m
+  if chosen == COMMAND_OVERVIEW then m.section = model.SECTION_OVERVIEW
+  elseif chosen == COMMAND_SERVICES then m.section = model.SECTION_SERVICES
+  elseif chosen == COMMAND_EVENTS then m.section = model.SECTION_EVENTS
+  elseif chosen == COMMAND_TOGGLE then self:toggle()
+  elseif chosen == COMMAND_SORT_LATENCY then
+    m.section = model.SECTION_SERVICES
+    m.sort_column, m.sort_desc = model.COLUMN_P95, true
+    self.sort.column, self.sort.descending = model.COLUMN_P95, true
+  end
+end
+
+--- One frame of the window.
+-- @param ui The frame's context.
+function Screen:build(ui: cui.Context)
+  const m = self.m
+  if ui:shortcut(cui.MOD_PRIMARY, cui.KEY_K) then self.palette_open = true end
+  layout.column { ui = ui, width = cui.FILL, height = cui.FILL, bg = cui.COLOR_BACKGROUND, body = function ()
+    layout.row { ui = ui, width = cui.FILL, height = cui.FILL, body = function ()
+      self:sidebar(ui)
+      layout.column { ui = ui, width = cui.FILL, height = cui.FILL, pad = 20.0, gap = 16.0, body = function ()
+        if m.section == model.SECTION_SERVICES then self:services(ui)
+        elseif m.section == model.SECTION_EVENTS then self:events(ui)
+        else self:overview(ui) end
+      end }
+    end }
+    self:status(ui)
+  end }
+  const chosen, open = overlay.command_palette { ui = ui, commands = COMMANDS, open = self.palette_open }
+  self.palette_open = open
+  if chosen > 0 then self:run_command(chosen) end
+end

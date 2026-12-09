@@ -1,9 +1,10 @@
 // The editable project: files, preview mode, revision, per-example local
 // persistence of user edits, dirty tracking, and Reset support.
-import { compilerSources, hasDtsFiles, isDtsPath, projectProblem } from "../engine";
-import type { ExampleDefinition, Files, PreviewMode, Project } from "../types";
+import { compilerSources, hasDtsFiles, isCompilerSourcePath, isDtsPath, isPreviewMode, isTitanPath, projectProblem } from "../engine";
+import type { BundleStorageProfile, ExampleDefinition, Files, PreviewMode, Project } from "../types";
 
 export const ENTRY = "main.titan";
+export const README = "README.md";
 export const BINDINGS = "bindings.js";
 export const BINDINGS_TEMPLATE = "export default function createBindings(host) {\n  return {};\n}\n";
 
@@ -46,10 +47,6 @@ function isFiles(value: unknown): value is Files {
     Object.values(value).every((text) => typeof text === "string") &&
     projectProblem(value as Files) === null
   );
-}
-
-function isPreviewMode(value: unknown): value is PreviewMode {
-  return value === "console" || value === "canvas2d" || value === "dom" || value === "three";
 }
 
 function isStoredDraft(value: unknown): value is StoredDraft {
@@ -147,9 +144,10 @@ export class ProjectStore {
   files: Files;
   previewMode: PreviewMode;
   origin: Origin;
-  /** Snapshot identity, unique in this page; the compiler echoes it so late replies can be discarded. */
+  /** Compiler snapshot identity, unique in this page; the compiler echoes it so late replies can be discarded. */
   revision = nextRevision();
-  /** Whether anything differs from the base example (or was edited from a shared link). */
+  /** Runtime snapshot identity; advances on compiler edits, structural file changes, and `bindings.js` edits. */
+  runtimeRevision = nextRevision();
   changed = false;
   /** Files whose text differs from the base example (or changed in a custom project). */
   readonly dirty = new Set<string>();
@@ -158,19 +156,23 @@ export class ProjectStore {
 
   private readonly baseFiles: Files | null;
   private readonly basePreviewMode: PreviewMode | null;
+  private readonly baseBundleStorage: BundleStorageProfile | null;
   private saveTimer = 0;
   private savePending = false;
   private constructor(
     files: Files,
     previewMode: PreviewMode,
     origin: Origin,
-    base: { files: Files; previewMode: PreviewMode } | null = null,
+    base: { files: Files; previewMode: PreviewMode; bundleStorage?: BundleStorageProfile } | null = null,
   ) {
     this.files = { ...files };
     this.previewMode = previewMode;
     this.origin = origin;
     this.baseFiles = base ? { ...base.files } : null;
     this.basePreviewMode = base ? base.previewMode : null;
+    this.baseBundleStorage = base?.bundleStorage
+      ? { ...base.bundleStorage, args: [...base.bundleStorage.args] }
+      : null;
     this.recomputeDiff();
   }
 
@@ -183,7 +185,7 @@ export class ProjectStore {
         draft.files,
         draft.previewMode,
         { kind: "example", slug: example.slug },
-        { files: example.files, previewMode: example.previewMode },
+        { files: example.files, previewMode: example.previewMode, bundleStorage: example.bundleStorage },
       );
       if (draft.activeFile && Object.hasOwn(store.files, draft.activeFile)) {
         store.activeFile = draft.activeFile;
@@ -199,7 +201,7 @@ export class ProjectStore {
       example.files,
       example.previewMode,
       { kind: "example", slug: example.slug },
-      { files: example.files, previewMode: example.previewMode },
+      { files: example.files, previewMode: example.previewMode, bundleStorage: example.bundleStorage },
     );
   }
 
@@ -215,7 +217,7 @@ export class ProjectStore {
       example.files,
       example.previewMode,
       { kind: "example", slug: example.slug },
-      { files: example.files, previewMode: example.previewMode },
+      { files: example.files, previewMode: example.previewMode, bundleStorage: example.bundleStorage },
     );
   }
 
@@ -282,9 +284,20 @@ export class ProjectStore {
     this.activeFile = path;
     if (this.changed) this.scheduleSave();
   }
-  /** Project files in display order: entry first, then .titan modules, then .d.ts declarations, then bindings.js. */
+  /** Project files in display order: entry, README.md, other .titan modules, .d.ts declarations, bindings.js, then other files. */
   paths(): string[] {
-    const rank = (path: string) => (path === ENTRY ? 0 : path === BINDINGS ? 3 : isDtsPath(path) ? 2 : 1);
+    const rank = (path: string) =>
+      path === ENTRY
+        ? 0
+        : path === README
+          ? 1
+          : isTitanPath(path)
+            ? 2
+            : isDtsPath(path)
+              ? 3
+              : path === BINDINGS
+                ? 4
+                : 5;
     return Object.keys(this.files).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
   }
 
@@ -294,7 +307,14 @@ export class ProjectStore {
   }
 
   project(): Project {
-    return { v: 1, files: { ...this.files }, previewMode: this.previewMode };
+    return {
+      v: 1,
+      files: { ...this.files },
+      previewMode: this.previewMode,
+      ...(this.baseBundleStorage
+        ? { bundleStorage: { ...this.baseBundleStorage, args: [...this.baseBundleStorage.args] } }
+        : {}),
+    };
   }
 
   /** The `.titan` and `.d.ts` sources the compiler needs. */
@@ -306,7 +326,9 @@ export class ProjectStore {
     if (this.files[path] === text) return;
     this.files[path] = text;
     if (!this.baseFiles) this.dirty.add(path);
-    this.touch(true);
+    const affectsCompiler = isCompilerSourcePath(path);
+    const affectsRuntime = affectsCompiler || path === BINDINGS;
+    this.touch(true, affectsCompiler, affectsRuntime);
   }
 
   add(path: string, text: string): void {
@@ -342,8 +364,9 @@ export class ProjectStore {
     this.changed = filesDifferFromBase(this.files, this.previewMode, this.baseFiles, this.basePreviewMode);
   }
 
-  private touch(debounce: boolean): void {
-    this.revision = nextRevision();
+  private touch(debounce: boolean, bumpCompiler = true, bumpRuntime = true): void {
+    if (bumpCompiler) this.revision = nextRevision();
+    if (bumpCompiler || bumpRuntime) this.runtimeRevision = nextRevision();
     if (this.baseFiles && this.basePreviewMode) {
       this.recomputeDiff();
     } else {

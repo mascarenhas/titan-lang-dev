@@ -1,0 +1,165 @@
+--- A two-body Kepler orbit around the Earth, and its control panel.
+-- Shared by the window (`main`) and the browser HUD over a host WebGL2 scene (`hud_main`).
+-- @module orbit
+
+local cui = import "cui"
+local layout = import "cui.layout"
+local controls = import "cui.controls"
+local icons = import "cui.icons"
+local math = import "math"
+local strings = import "string"
+
+--- The Earth's gravitational parameter, km^3/s^2.
+const MU: float = 398600.4418
+--- The Earth's equatorial radius, km.
+const EARTH_RADIUS: float = 6378.137
+--- Time warps the panel offers (simulated seconds per second).
+const WARPS: {integer} = { 60, 600, 3600 }
+local const WARP_LABELS: {string} = { "60×", "600×", "3600×" }
+local const MIN_A: float = 8000.0
+local const MAX_A: float = 40000.0
+local const MAX_E: float = 0.9
+
+--- The orbit and the simulation clock.
+record Orbit
+  --- Semi-major axis, km.
+  a: float
+  --- Eccentricity, 0 (circle) up to 0.9.
+  e: float
+  --- Time since periapsis passage, s (kept within one period).
+  t: float
+  playing: boolean
+  --- Index into `WARPS`.
+  warp: integer
+end
+
+--- The default orbit: a = 16000 km, e = 0.5, at periapsis, playing at 600×.
+-- @return A fresh orbit.
+function Orbit.new(): Orbit
+  return { a = 16000.0, e = 0.5, t = 0.0, playing = true, warp = 2 }
+end
+
+--- Solve Kepler's equation `E - e sin E = M` for the eccentric anomaly by Newton's method.
+-- @param m Mean anomaly, radians.
+-- @param e Eccentricity in [0, 1).
+-- @return E with a residual below 1e-12.
+function solve_kepler(m: float, e: float): float
+  local x = m
+  if e > 0.8 then x = math.pi end
+  for _ = 1, 50 do
+    const step = (x - e * math.sin(x) - m) / (1.0 - e * math.cos(x))
+    x = x - step
+    if math.abs(step) < 1e-15 then break end
+  end
+  return x
+end
+
+--- Orbital period, s.
+function Orbit:period(): float
+  return 2.0 * math.pi * math.sqrt(self.a * self.a * self.a / MU)
+end
+
+--- Semi-minor axis, km.
+function Orbit:semi_minor(): float
+  return self.a * math.sqrt(1.0 - self.e * self.e)
+end
+
+--- Eccentric anomaly at time `t` after periapsis.
+function Orbit:anomaly(t: float): float
+  const n = math.sqrt(MU / (self.a * self.a * self.a))
+  return solve_kepler(math.fmod(n * t, 2.0 * math.pi), self.e)
+end
+
+--- Position at time `t` in the orbital plane, km: the Earth at the origin, periapsis on +x.
+function Orbit:position(t: float): (float, float)
+  const ea = self:anomaly(t)
+  return self.a * (math.cos(ea) - self.e), self:semi_minor() * math.sin(ea)
+end
+
+--- Velocity at time `t`, km/s.
+function Orbit:velocity(t: float): (float, float)
+  const ea = self:anomaly(t)
+  const rate = math.sqrt(MU / (self.a * self.a * self.a)) / (1.0 - self.e * math.cos(ea))
+  return -self.a * math.sin(ea) * rate, self:semi_minor() * math.cos(ea) * rate
+end
+
+--- Distance from the Earth's center at time `t`, km.
+function Orbit:radius(t: float): float
+  return self.a * (1.0 - self.e * math.cos(self:anomaly(t)))
+end
+
+--- Periapsis distance from the Earth's center, km.
+function Orbit:periapsis(): float
+  return self.a * (1.0 - self.e)
+end
+
+--- Apoapsis distance from the Earth's center, km.
+function Orbit:apoapsis(): float
+  return self.a * (1.0 + self.e)
+end
+
+--- `count` points of the ellipse, evenly spaced in eccentric anomaly, as x, y pairs (km).
+-- @param count Number of points, at least 3.
+function Orbit:sample(count: integer): {float}
+  const points: {float} = {}
+  const b = self:semi_minor()
+  for k = 0, count - 1 do
+    const ea = 2.0 * math.pi * k / count
+    points[2 * k + 1] = self.a * (math.cos(ea) - self.e)
+    points[2 * k + 2] = b * math.sin(ea)
+  end
+  return points
+end
+
+--- Advance the clock by `dt` seconds of wall time at the current warp (only while playing).
+function Orbit:advance(dt: float)
+  if not self.playing or not (dt > 0.0) then return end
+  self.t = math.fmod(self.t + dt * WARPS[self.warp], self:period())
+end
+
+-- Keeps the satellite at the same fraction of its orbit when the shape changes.
+local function Orbit:reshape(a: float, e: float)
+  const phase = self.t / self:period()
+  self.a = a
+  self.e = e
+  self.t = phase * self:period()
+end
+
+local function km(v: float): string
+  return strings.format("%.0f km", v)
+end
+
+--- The control panel: play/pause, shape, time warp and live readouts.
+-- @param ui The frame's context.
+-- @return The Play/Pause button's rectangle (where a test or host clicks it).
+function Orbit:build_hud(ui: cui.Context): cui.Rect
+  local play = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
+  layout.card { ui = ui, id = "orbit-panel", width = cui.FILL, pad = 16.0, gap = 10.0, body = function ()
+    controls.heading(ui, "Orbit", 3)
+    layout.row { ui = ui, gap = 8.0, body = function ()
+      -- "###play" keeps one identity across the label change, so the button keeps
+      -- keyboard focus when it toggles.
+      const label = self.playing and "Pause###play" or "Play###play"
+      const icon = self.playing and icons.PAUSE or icons.PLAY
+      if controls.button { ui = ui, label = label, icon = icon, variant = cui.BUTTON_PRIMARY } then
+        self.playing = not self.playing
+      end
+      play = ui:last_rect()
+      const changed, index = controls.segmented(ui, "warp", WARP_LABELS, self.warp)
+      if changed then self.warp = index end
+    end }
+    const e_changed, e = controls.slider { ui = ui, label = "Eccentricity", min = 0.0, max = MAX_E, value = self.e,
+                                           show_value = true, format = "%.2f" }
+    if e_changed then self:reshape(self.a, e) end
+    const a_changed, a = controls.slider { ui = ui, label = "Semi-major axis", min = MIN_A, max = MAX_A, value = self.a,
+                                           show_value = true, format = "%.0f km", step = 500.0 }
+    if a_changed then self:reshape(a, self.e) end
+    const vx, vy = self:velocity(self.t)
+    controls.text(ui, "Altitude " .. km(self:radius(self.t) - EARTH_RADIUS))
+    controls.text(ui, strings.format("Speed %.2f km/s", math.sqrt(vx * vx + vy * vy)))
+    controls.text(ui, strings.format("Period %.2f h", self:period() / 3600.0))
+    controls.secondary(ui, "Periapsis " .. km(self:periapsis() - EARTH_RADIUS) .. " · apoapsis "
+      .. km(self:apoapsis() - EARTH_RADIUS))
+  end }
+  return play
+end

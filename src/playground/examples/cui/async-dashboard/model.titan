@@ -1,0 +1,170 @@
+--- The dashboard's model: a ring of the latest samples, the figures derived from it, and
+-- what the view shows (section, sort order).
+-- @module model
+
+local telemetry = import "telemetry"
+
+--- Columns of the services table.
+const COLUMN_NAME: integer = 1
+const COLUMN_RPS: integer = 2
+const COLUMN_P95: integer = 3
+const COLUMN_ERRORS: integer = 4
+
+--- Sidebar sections.
+const SECTION_OVERVIEW: integer = 1
+const SECTION_SERVICES: integer = 2
+const SECTION_EVENTS: integer = 3
+
+local const MAX_EVENTS: integer = 50
+
+--- The headline figures of the latest sample, with the change since the one before.
+record Kpis
+  const rps: integer
+  const p95_ms: integer
+  --- Failed requests, percent.
+  const error_pct: float
+  const cpu_pct: integer
+  --- Requests per second, percent change from the previous sample (0 with fewer than two).
+  const rps_change: float
+end
+
+record Model
+  --- How many samples the ring keeps.
+  const capacity: integer
+  local const ring: {telemetry.Sample}
+  local head: integer
+  local count: integer
+  section: integer
+  sort_column: integer
+  sort_desc: boolean
+  --- Notable moments, newest last ("tick 37: burst, 2 errors").
+  local const events: {string}
+end
+
+--- An empty model keeping the latest `capacity` samples, showing the overview.
+function Model.new(capacity: integer): Model
+  return { capacity = capacity, ring = {}, head = 0, count = 0, section = SECTION_OVERVIEW,
+           sort_column = COLUMN_RPS, sort_desc = true, events = {} }
+end
+
+--- Samples in the ring.
+function Model:size(): integer
+  return self.count
+end
+
+--- The `i`-th sample, oldest first (1 .. size).
+function Model:at(i: integer): telemetry.Sample
+  const slot = (self.head - self.count + i - 1) % self.capacity + 1
+  return self.ring[slot]
+end
+
+--- Add a sample, dropping the oldest when full; bursts are logged as events.
+function Model:push(s: telemetry.Sample)
+  self.head = self.head % self.capacity + 1
+  self.ring[self.head] = s
+  if self.count < self.capacity then self.count = self.count + 1 end
+  if self.count >= 2 and s.rps > 1.5 * self:at(self.count - 1).rps then
+    local errors = 0
+    for i = 1, #s.services do errors = errors + s.services[i].errors end
+    const events = self.events
+    if #events == MAX_EVENTS then
+      for i = 1, MAX_EVENTS - 1 do events[i] = events[i + 1] end
+      events[MAX_EVENTS] = nil
+    end
+    events[#events + 1] = "tick " .. s.tick .. ": traffic burst, " .. errors .. " failed requests"
+  end
+end
+
+--- The latest sample, or nil before the first.
+function Model:latest(): telemetry.Sample?
+  if self.count == 0 then return nil end
+  return self.ring[self.head]
+end
+
+--- The latest events (at most 50), oldest first.
+function Model:event_log(): const? { string }
+  return self.events
+end
+
+--- Headline figures (all zero before the first sample).
+function Model:kpis(): Kpis
+  const s? = self:latest()
+  if s == nil then return Kpis { rps = 0, p95_ms = 0, error_pct = 0.0, cpu_pct = 0, rps_change = 0.0 } end
+  local change = 0.0
+  if self.count >= 2 then
+    const before = self:at(self.count - 1)
+    change = 100.0 * (s.rps - before.rps) / before.rps
+  end
+  return Kpis { rps = s.rps, p95_ms = s.p95_ms, error_pct = s.error_bp / 100.0, cpu_pct = s.cpu_pct,
+                rps_change = change }
+end
+
+--- Requests per second over the ring, oldest first.
+function Model:rps_series(): {float}
+  const out: {float} = {}
+  for i = 1, self.count do out[i] = self:at(i).rps end
+  return out
+end
+
+--- 95th percentile latency over the ring, oldest first.
+function Model:p95_series(): {float}
+  const out: {float} = {}
+  for i = 1, self.count do out[i] = self:at(i).p95_ms end
+  return out
+end
+
+--- Failed requests (basis points) over the ring, oldest first.
+function Model:error_series(): {float}
+  const out: {float} = {}
+  for i = 1, self.count do out[i] = self:at(i).error_bp end
+  return out
+end
+
+--- Fleet CPU (percent) over the ring, oldest first.
+function Model:cpu_series(): {float}
+  const out: {float} = {}
+  for i = 1, self.count do out[i] = self:at(i).cpu_pct end
+  return out
+end
+
+local function less(column: integer, a: telemetry.ServiceSample, b: telemetry.ServiceSample): boolean
+  if column == COLUMN_NAME then return a.name < b.name end
+  if column == COLUMN_P95 then return a.p95_ms < b.p95_ms end
+  if column == COLUMN_ERRORS then
+    if a.errors ~= b.errors then return a.errors < b.errors end
+    return a.name < b.name
+  end
+  return a.rps < b.rps
+end
+
+--- The latest sample's services in the table's order.
+function Model:rows(): {telemetry.ServiceSample}
+  const out: {telemetry.ServiceSample} = {}
+  const s? = self:latest()
+  if s == nil then return out end
+  for i = 1, #s.services do out[i] = s.services[i] end
+  -- Insertion sort: six rows, stable, no comparator closure.
+  for i = 2, #out do
+    const v = out[i]
+    local j = i - 1
+    while j >= 1 do
+      local before = less(self.sort_column, v, out[j])
+      if self.sort_desc then before = less(self.sort_column, out[j], v) end
+      if not before then break end
+      out[j + 1] = out[j]
+      j = j - 1
+    end
+    out[j + 1] = v
+  end
+  return out
+end
+
+--- Sort by `column`; the same column again flips the direction.
+function Model:sort_by(column: integer)
+  if self.sort_column == column then
+    self.sort_desc = not self.sort_desc
+  else
+    self.sort_column = column
+    self.sort_desc = column ~= COLUMN_NAME
+  end
+end

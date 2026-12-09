@@ -1,0 +1,68 @@
+--- The orbit view: the Earth, the ellipse, periapsis and the satellite, drawn in a canvas.
+-- @module scene
+
+local cui = import "cui"
+local draw = import "cui.draw"
+local orbit = import "orbit"
+local math = import "math"
+
+--- The orbit's color (the theme accent).
+const ORBIT_COLOR: cui.Color = cui.COLOR_ACCENT
+--- The periapsis marker's color.
+const PERIAPSIS_COLOR: cui.Color = cui.rgb(0xf59e0b)
+--- The satellite's color.
+const SATELLITE_COLOR: cui.Color = cui.rgb(0xef4444)
+local const EARTH_COLOR: cui.Color = cui.rgb(0x2563eb)
+--- Points sampled along the ellipse.
+const SAMPLES: integer = 256
+--- Radius of the periapsis marker, points.
+const MARKER_RADIUS: float = 5.0
+
+--- Maps orbital-plane kilometres (y up) to canvas points (y down).
+record View
+  const cx: float
+  const cy: float
+  const scale: float
+end
+
+--- The view that fits the whole orbit and the Earth into `w` x `h` points with a margin.
+-- @param o The orbit.
+-- @param w Canvas width, points.
+-- @param h Canvas height, points.
+function View.for_orbit(o: orbit.Orbit, w: float, h: float): View
+  const margin = 24.0
+  const width = 2.0 * o.a
+  const height = 2.0 * math.max(o:semi_minor(), orbit.EARTH_RADIUS)
+  const scale = math.min((w - 2.0 * margin) / width, (h - 2.0 * margin) / height)
+  -- The ellipse's center is a·e left of the focus (the Earth).
+  return { cx = w / 2.0 + o.a * o.e * scale, cy = h / 2.0, scale = math.max(scale, 1e-6) }
+end
+
+--- Canvas point of the orbital-plane position (x, y) km.
+function View:point(x: float, y: float): (float, float)
+  return self.cx + x * self.scale, self.cy - y * self.scale
+end
+
+--- Paint the orbit into `d` (a `draw.canvas` paint call of `w` x `h` points).
+-- @param d The canvas's draw list.
+-- @param o The orbit.
+-- @param w Canvas width.
+-- @param h Canvas height.
+function draw_orbit(d: draw.DrawList, o: orbit.Orbit, w: float, h: float)
+  const v = View.for_orbit(o, w, h)
+  const km = o:sample(SAMPLES)
+  const pts: {float} = {}
+  for k = 1, #km, 2 do
+    const x, y = v:point(km[k], km[k + 1])
+    pts[k] = x
+    pts[k + 1] = y
+  end
+  d:circle(v.cx, v.cy, math.max(orbit.EARTH_RADIUS * v.scale, 3.0), EARTH_COLOR)
+  d:polyline(pts, 2.0, ORBIT_COLOR, true)
+  const px, py = v:point(o:periapsis(), 0.0)
+  d:circle(px, py, MARKER_RADIUS, PERIAPSIS_COLOR)
+  const sx, sy = o:position(o.t)
+  const qx, qy = v:point(sx, sy)
+  d:line(v.cx, v.cy, qx, qy, 1.0, cui.COLOR_TEXT_MUTED)
+  d:circle(qx, qy, 6.0, SATELLITE_COLOR)
+end

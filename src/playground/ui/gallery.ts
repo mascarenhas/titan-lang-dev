@@ -5,7 +5,7 @@ import type { ExampleDefinition } from "../types";
 import { el } from "./dom";
 import { bindPopover, type Popover } from "./popover";
 
-const CATEGORIES: ExampleDefinition["category"][] = ["Language", "Runtime", "Browser"];
+const CATEGORIES: ExampleDefinition["category"][] = ["Language", "Browser", "Runtime", "CUI"];
 
 export interface GalleryController extends Popover {
   select(slug: string | null): void;
@@ -37,11 +37,16 @@ export function createGallery(
         disclosure.close();
         choose(example);
       });
+      const isExternal = /^https?:\/\//i.test(example.bookLink);
+      const linkLabel = `${example.bookLabel ?? copy.gallery.openBook} ↗`;
+      const linkAttrs: Record<string, string> = isExternal
+        ? { class: "pg-gallery-book", href: example.bookLink, target: "_blank", rel: "noopener noreferrer" }
+        : { class: "pg-gallery-book", href: example.bookLink };
       const item = el(
         "li",
         {},
         pick,
-        el("a", { class: "pg-gallery-book", href: example.bookLink }, `${copy.gallery.openBook} ↗`),
+        el("a", linkAttrs, linkLabel),
       );
       items.set(example.slug, item);
       list.append(item);

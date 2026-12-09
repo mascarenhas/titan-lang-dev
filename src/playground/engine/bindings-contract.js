@@ -3,7 +3,7 @@
 // Keeps custom-only, generated-only, and mixed `.d.ts` + `bindings.js`
 // validation, envelope handling, and duplicate-reflection rejection identical.
 
-export function resolveHostBindings(genMod, customMod, host) {
+export function resolveHostBindings(genMod, customMod, host, providerMods = [], providerRoots = {}) {
   const ENVELOPE = Symbol.for('titan.browser.bindingsEnvelope');
   const isPlainMap = value => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -11,14 +11,30 @@ export function resolveHostBindings(genMod, customMod, host) {
     return proto === null || proto === Object.prototype;
   };
 
-  let generated = null;
+  let composeFn = null;
+  const parts = [];
+
+  if (Array.isArray(providerMods)) {
+    for (const mod of providerMods) {
+      if (!mod) continue;
+      if (typeof mod.createGenerated !== 'function' || typeof mod.composeBindings !== 'function') {
+        throw new Error('provider bindings module is missing createGenerated / composeBindings');
+      }
+      composeFn ??= mod.composeBindings;
+      const allowAmbient = Array.isArray(mod.requestedGlobalAnchors) ? mod.requestedGlobalAnchors : [];
+      parts.push(mod.createGenerated(providerRoots, { allowAmbient }));
+    }
+  }
+
+  let hasGenerated = false;
   if (genMod !== null && genMod !== undefined) {
     if (typeof genMod.createGenerated !== 'function' || typeof genMod.composeBindings !== 'function') {
       throw new Error('generated bindings module is missing createGenerated / composeBindings');
     }
-    generated = genMod.createGenerated(host, { allowAmbient: true });
+    composeFn ??= genMod.composeBindings;
+    parts.push(genMod.createGenerated(host, { allowAmbient: true }));
+    hasGenerated = true;
   }
-
   let customBindings;
   let customReflection;
   if (customMod !== null && customMod !== undefined) {
@@ -36,9 +52,9 @@ export function resolveHostBindings(genMod, customMod, host) {
     }
   }
 
-  if (genMod !== null && genMod !== undefined && generated !== null) {
-    const composed = genMod.composeBindings(generated, customBindings, customReflection);
-    return { bindings: composed.bindings, reflection: composed.reflection, hasGenerated: true };
+  if (parts.length > 0 && composeFn !== null) {
+    const composed = composeFn(parts.length === 1 ? parts[0] : parts, customBindings, customReflection);
+    return { bindings: composed.bindings, reflection: composed.reflection, hasGenerated: hasGenerated || parts.length > 0 };
   }
 
   if (customBindings !== undefined) {

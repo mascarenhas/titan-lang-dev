@@ -28,9 +28,9 @@ env:
   # unique `playground/<version>-pr<N>-<hex>/` folder so deploys never collide.
   R2_BUCKET: titan-lang-cdn
   TITAN_NODE_VERSION: "26.13.0"
-  # The only Titan repository a playground version may be built from.
+  # The only repositories playground versions and providers may be built from.
   TITAN_REPO: mascarenhas/titan
-  # Chrome for Testing headless shell, the JSPI browser scripts/verify-examples.mjs drives.
+  TITAN_CUI_REPO: mascarenhas/titan-cui
   # CfT publishes no .sha256 sidecar, so the ZIP digest is pinned here.
   CHROME_VERSION: "156.0.8078.80"
   CHROME_SHA256: "547dcd374e02961bf998f6046a267644f8502225c36bb78ca307dab32a0b3eb4"
@@ -68,12 +68,15 @@ jobs:
         run: node scripts/upload-r2.check.mjs
 
       # Read the pinned Titan commit and playground bundle version from sources.json.
+      # Read the pinned Titan commit, titan-cui commit, and playground bundle version from sources.json.
       - &pin-titan
-        name: Read the pinned Titan revision and playground version
+        name: Read the pinned Titan revision, titan-cui revision, and playground version
         run: |
           set -euo pipefail
           repo="$(jq -er .titan.repo sources.json)"
           sha="$(jq -er .titan.sha sources.json)"
+          cui_repo="$(jq -er .titanCui.repo sources.json)"
+          cui_sha="$(jq -er .titanCui.sha sources.json)"
           ver="$(jq -er .playground.version sources.json)"
           if [ "$repo" != "$TITAN_REPO" ]; then
             echo "::error::sources.json pins $repo; playground versions are built only from $TITAN_REPO."
@@ -83,13 +86,22 @@ jobs:
             echo "::error::sources.json titan.sha must be a full commit ID, got '$sha'."
             exit 1
           fi
+          if [ "$cui_repo" != "$TITAN_CUI_REPO" ]; then
+            echo "::error::sources.json pins $cui_repo; the CUI provider is built only from $TITAN_CUI_REPO."
+            exit 1
+          fi
+          if ! [[ "$cui_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sources.json titanCui.sha must be a full commit ID, got '$cui_sha'."
+            exit 1
+          fi
           if ! [[ "$ver" =~ ^[A-Za-z0-9._-]+$ ]] || [ "$ver" = "." ] || [ "$ver" = ".." ] || [ "${#ver}" -gt 64 ]; then
             echo "::error::sources.json playground.version is invalid: '$ver'."
             exit 1
           fi
           echo "TITAN_SHA=$sha" >> "$GITHUB_ENV"
+          echo "TITAN_CUI_SHA=$cui_sha" >> "$GITHUB_ENV"
           echo "PLAYGROUND_BASE_VERSION=$ver" >> "$GITHUB_ENV"
-          echo "Playground base version: $ver (Titan $sha)"
+          echo "Playground base version: $ver (Titan $sha, titan-cui $cui_sha)"
 
       - name: Verify the playground version on the CDN
         id: live
@@ -98,7 +110,8 @@ jobs:
         run: |
           set -uo pipefail
           status=0
-          node scripts/upload-r2.mjs --verify-live --version "$PLAYGROUND_BASE_VERSION" --titan-revision "$TITAN_SHA" \
+          node scripts/upload-r2.mjs --verify-live --version "$PLAYGROUND_BASE_VERSION" \
+            --titan-revision "$TITAN_SHA" --cui-revision "$TITAN_CUI_SHA" --cui-repo "$TITAN_CUI_REPO" \
             --download "$RUNNER_TEMP/playground" || status=$?
           case "$status" in
             0)
@@ -119,6 +132,19 @@ jobs:
       - name: Install dependencies
         if: env.PLAYGROUND_VERIFY == 'true'
         run: npm ci
+
+      - name: Checkout titan-cui at the pinned revision (examples sync check)
+        if: env.PLAYGROUND_VERIFY == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.TITAN_CUI_REPO }}
+          ref: ${{ env.TITAN_CUI_SHA }}
+          path: .titan-cui-src
+          persist-credentials: false
+
+      - name: Verify playground CUI examples match pinned titan-cui
+        if: env.PLAYGROUND_VERIFY == 'true'
+        run: node scripts/sync-cui-examples.mjs --check --cui-dir .titan-cui-src
 
       # Shared with playground-publish, which sets PLAYGROUND_VERIFY for the whole job.
       - &restore-chrome
@@ -225,6 +251,14 @@ jobs:
           submodules: true
           persist-credentials: false
 
+      - name: Checkout titan-cui at the pinned revision
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.TITAN_CUI_REPO }}
+          ref: ${{ env.TITAN_CUI_SHA }}
+          path: .titan-cui-src
+          persist-credentials: false
+
       - name: Free disk space for the Titan build
         run: |
           if [[ -d /usr/local/lib/android/sdk && ! -L /usr/local/lib/android/sdk ]]; then
@@ -291,8 +325,24 @@ jobs:
           make lua-browser PREFIX="$prefix"
           make browser-sdk PREFIX="$prefix"
           make playground-sdk PREFIX="$prefix" PLAYGROUND_OUT="$out"
+          echo "TITAN_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "TITAN_BUNDLE=$out" >> "$GITHUB_ENV"
 
+      - name: Build the titan-cui playground provider bundle
+        run: |
+          set -euo pipefail
+          cui_out="$RUNNER_TEMP/cui-provider"
+          bash scripts/build-cui-playground-provider.sh \
+            --titan-src .titan-src \
+            --prefix "$TITAN_PREFIX" \
+            --titan-bundle "$TITAN_BUNDLE" \
+            --cui-dir .titan-cui-src \
+            --cui-revision "$TITAN_CUI_SHA" \
+            --out "$cui_out"
+          echo "CUI_PROVIDER_OUT=$cui_out" >> "$GITHUB_ENV"
+
+      - name: Verify playground CUI examples match pinned titan-cui
+        run: node scripts/sync-cui-examples.mjs --check --cui-dir .titan-cui-src
       - name: Restore browser wasm-opt build
         id: cache_wasm_opt
         uses: actions/cache@v6
@@ -321,11 +371,14 @@ jobs:
           node scripts/build-playground-assets.mjs \
             --titan-bundle "$TITAN_BUNDLE" \
             --titan-revision "$TITAN_SHA" \
+            --cui-provider "$CUI_PROVIDER_OUT" \
+            --cui-dir .titan-cui-src \
+            --cui-revision "$TITAN_CUI_SHA" \
+            --cui-repo "$TITAN_CUI_REPO" \
             --version "$PLAYGROUND_VERSION" \
             --wasm-opt "$HOME/.cache/playground-toolchain/wasm-opt" \
             --wasi-sdk "$WASI_SDK_PATH" \
             --out "$staged"
-
       - *restore-chrome
       - *install-chrome
 
@@ -340,8 +393,9 @@ jobs:
         run: node scripts/upload-r2.mjs --dir "$RUNNER_TEMP/playground"
 
       - name: Verify the published version on the CDN
-        run: node scripts/upload-r2.mjs --verify-live --version "$PLAYGROUND_VERSION" --titan-revision "$TITAN_SHA"
-
+        run: |
+          node scripts/upload-r2.mjs --verify-live --version "$PLAYGROUND_VERSION" \
+            --titan-revision "$TITAN_SHA" --cui-revision "$TITAN_CUI_SHA" --cui-repo "$TITAN_CUI_REPO"
       - name: Upload published playground manifest artifact
         uses: actions/upload-artifact@v7
         with:

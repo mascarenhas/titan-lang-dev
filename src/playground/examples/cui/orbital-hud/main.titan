@@ -1,0 +1,99 @@
+--- orbital-hud: a Kepler orbit you can reshape while it plays.
+-- The same file is a native window and a browser canvas (full page, a fixed panel, or
+-- a transparent overlay over the page); `hud_main` puts the panel over a host WebGL2 scene.
+-- Usage: orbital-hud [--snapshot] [--overlay] [--mount=NAME]
+--   --snapshot    a fixed, paused state (screenshots and tests)
+--   --overlay     transparent window background: only the panel and the orbit are drawn
+--   --mount=NAME  browser: create the canvas in the host binding NAME (trusted page profile)
+-- @module main
+
+local cui = import "cui"
+local app = import "cui.app"
+local layout = import "cui.layout"
+local draw = import "cui.draw"
+local orbit = import "orbit"
+local scene = import "scene"
+local strings = import "string"
+
+--- The window's theme and accent (tests draw offscreen with the same).
+const THEME: cui.ThemeMode = cui.THEME_DARK
+const ACCENT: cui.Accent = cui.ACCENT_VIOLET
+
+--- What a frame shows: the orbit, the split position, and where the orbit view was.
+record Screen
+  const orbit: orbit.Orbit
+  ratio: float
+  --- The orbit view's rectangle in window points, as of the previous frame.
+  view: cui.Rect
+  --- The Play/Pause button's rectangle, as of the previous frame.
+  play: cui.Rect
+end
+
+--- A screen on `o` with the panel taking a third of the width.
+function Screen.new(o: orbit.Orbit): Screen
+  const none = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
+  return { orbit = o, ratio = 0.36, view = none, play = none }
+end
+
+--- The paused state screenshots show: a third of the way round the default orbit.
+function snapshot_orbit(): orbit.Orbit
+  const o = orbit.Orbit()
+  o.t = o:period() / 3.0
+  o.playing = false
+  return o
+end
+
+--- One frame: the panel beside the orbit view.
+-- @param ui The frame's context.
+function Screen:build(ui: cui.Context)
+  const o = self.orbit
+  self.ratio = layout.split { ui = ui, id = "orbital", ratio = self.ratio, min_first = 260.0, min_second = 200.0,
+    body_first = function ()
+      layout.column { ui = ui, pad = 16.0, width = cui.FILL, body = function () self.play = o:build_hud(ui) end }
+    end,
+    body_second = function ()
+      const r = draw.canvas { ui = ui, id = "view", width = cui.FILL, height = cui.FILL,
+                              paint = function (d: draw.DrawList, w: float, h: float) scene.draw_orbit(d, o, w, h) end }
+      self.view = cui.Rect { x = r.x, y = r.y, w = r.w, h = r.h }
+    end }
+end
+
+--- Advance the clock by this frame's step and, while playing, ask for the next frame.
+-- The request goes through the frame's own context, so it is paced: one frame per
+-- presented frame natively, one per animation frame in the browser. A paused orbit
+-- requests nothing and the window goes idle.
+-- @param ui The frame's context.
+-- @param o The orbit.
+function step(ui: cui.Context, o: orbit.Orbit)
+  if not o.playing then return end
+  o:advance(ui:delta_time())
+  ui:request_redraw()
+end
+
+local function has(args: {string}, flag: string): boolean
+  for i = 1, #args do
+    if args[i] == flag then return true end
+  end
+  return false
+end
+
+local function value_of(args: {string}, prefix: string): string?
+  for i = 1, #args do
+    const a = args[i]
+    if strings.sub(a, 1, #prefix) == prefix then return strings.sub(a, #prefix + 1) end
+  end
+  return nil
+end
+
+function main(args: {string}): integer
+  const o = has(args, "--snapshot") and snapshot_orbit() or orbit.Orbit()
+  const s = Screen(o)
+  const window = app.create { title = "Orbital HUD", width = 960, height = 600, theme = THEME, accent = ACCENT,
+                              overlay = has(args, "--overlay"), mount = value_of(args, "--mount=") }
+  defer window:close()
+  window:run(function (ui: cui.Context)
+    step(ui, o)
+    s:build(ui)
+  end)
+  return 0
+end

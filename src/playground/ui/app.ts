@@ -6,6 +6,7 @@ import {
   encodeShare,
   exportBundle,
   hasDtsFiles,
+  isCompilerSourcePath,
   isDtsPath,
   loadManifest,
   SHARE_WARN_BYTES,
@@ -102,6 +103,12 @@ export function startPlayground(app: HTMLElement): void {
   /** Eager toolchain assets, sized from the manifest so progress has a fixed denominator. */
   const assets = new Map<string, AssetProgress>();
   let deferredMiB: string | null = null;
+  /** Known wire sizes for lazy CUI assets from the manifest (never mixed into Tier 1/2). */
+  const cuiKnownSizes = new Map<string, number>();
+  /** Active and completed lazy CUI asset progress (separate from Tier 1/2 denominators). */
+  const cuiProgress = new Map<string, { loaded: number; total: number; cached: boolean }>();
+  let cuiAvailable = false;
+  let cuiArchivePath = "providers/cui/cui.a";
   /** A Run pressed while the deferred toolchain was still downloading. */
   let pendingRun = false;
 
@@ -134,8 +141,8 @@ export function startPlayground(app: HTMLElement): void {
   let lastBuilt: Built | null = null;
   /** Whether a build has already run on this page's loaded toolchain. */
   let toolchainWarm = false;
-  let lastRun: { revision: number; at: number; headers: HTMLElement[] } | null = null;
-  let runtimeFault: { message: string; frame: Frame | null; revision: number } | null = null;
+  let lastRun: { revision: number; runtimeRevision: number; at: number; headers: HTMLElement[] } | null = null;
+  let runtimeFault: { message: string; frame: Frame | null; revision: number; runtimeRevision: number } | null = null;
   const lamps: Record<Stage, { state: LampState; note: string }> = {
     check: { state: "warming", note: "" },
     compile: { state: "queued", note: "" },
@@ -159,6 +166,7 @@ export function startPlayground(app: HTMLElement): void {
   const previewEmpty = part(app, "preview-empty");
   const previewExpand = part<HTMLButtonElement>(app, "preview-expand");
   const previewExpandLabel = previewExpand.querySelector<HTMLElement>("[data-pg-label]");
+  const previewCached = part(app, "preview-cached");
   const bindingsRow = part(app, "bindings-row");
   const bindingsList = part(app, "bindings-list");
   const previewClock = part(app, "preview-clock");
@@ -190,7 +198,9 @@ export function startPlayground(app: HTMLElement): void {
     onChange(path, text) {
       if (!Object.hasOwn(project.files, path)) return;
       project.edit(path, text);
-      afterEdit();
+      const affectsCompiler = isCompilerSourcePath(path);
+      const affectsRuntime = affectsCompiler || path === BINDINGS;
+      afterEdit(affectsCompiler, affectsRuntime);
       scheduleFiles();
     },
     onCursor(path, line, column) {
@@ -424,11 +434,11 @@ export function startPlayground(app: HTMLElement): void {
     // Hosts that print no line numbers name only the file; open it without inventing a line.
     if (frame.line !== null) editor.reveal(frame.path, frame.line);
   }
-  function afterEdit() {
+  function afterEdit(affectsCompiler = true, affectsRuntime = true) {
     forgetLink();
     renderReset();
-    markStale();
-    scheduleCheck();
+    if (affectsCompiler || affectsRuntime) markStale();
+    if (affectsCompiler) scheduleCheck();
   }
 
   function afterStructureChange() {
@@ -499,6 +509,7 @@ export function startPlayground(app: HTMLElement): void {
     terminal.clear();
     previewConsole.clear();
     receipt.hidden = true;
+    previewCached.hidden = true;
     const example = project.origin.kind === "example" ? bySlug.get(project.origin.slug) : undefined;
     exampleTitle.textContent =
       example?.title ?? (project.origin.kind === "share" ? copy.gallery.sharedProject : copy.gallery.ownProject);
@@ -569,9 +580,11 @@ export function startPlayground(app: HTMLElement): void {
       if (dtsInputSignature(project.files) !== generatedInputsKey) void refreshGenerated();
       if (tab === "inspect") void refreshEmit();
     } catch (error) {
+      clearIncompleteCuiProgress();
       if (isRequestError(error) && error.code === "stale") return;
       if (revision !== project.revision) return;
       setLamp("check", "error", "");
+      renderToolchain();
       showToolchainFailure(errorMessage(error));
     }
   }
@@ -639,6 +652,40 @@ export function startPlayground(app: HTMLElement): void {
     return { state: "loading", percent };
   }
 
+  function clearIncompleteCuiProgress() {
+    for (const [path, entry] of cuiProgress) {
+      if (entry.total === 0 || entry.loaded < entry.total) cuiProgress.delete(path);
+    }
+  }
+
+  function cuiFetchProgress(): { loaded: number; total: number; percent: number } | null {
+    let loaded = 0;
+    let total = 0;
+    let active = false;
+    for (const entry of cuiProgress.values()) {
+      if (entry.total === 0 || entry.loaded < entry.total) {
+        active = true;
+        loaded += entry.loaded;
+        total += entry.total;
+      }
+    }
+    if (!active) return null;
+    return { loaded, total, percent: total > 0 ? Math.min(100, Math.floor((100 * loaded) / total)) : 0 };
+  }
+
+  function cuiView(): TierView | undefined {
+    if (!cuiAvailable && cuiProgress.size === 0) return undefined;
+    const fetching = cuiFetchProgress();
+    if (fetching) {
+      return { state: "loading", percent: fetching.total > 0 ? fetching.percent : null };
+    }
+    const archive = cuiProgress.get(cuiArchivePath);
+    if (archive && archive.total > 0 && archive.loaded >= archive.total) {
+      return { state: "ready", percent: 100 };
+    }
+    return { state: "on-demand", percent: null };
+  }
+
   let warmingFrame = 0;
   function onProgress(progress: Progress) {
     if (progress.event === "storage") {
@@ -647,6 +694,18 @@ export function startPlayground(app: HTMLElement): void {
       return;
     }
     if (progress.event === "asset") {
+      if (progress.path.startsWith("providers/cui/")) {
+        const total = progress.total || cuiKnownSizes.get(progress.path) || 0;
+        cuiProgress.set(progress.path, { loaded: progress.loaded, total, cached: progress.cached });
+        if (!warmingFrame) {
+          warmingFrame = requestAnimationFrame(() => {
+            warmingFrame = 0;
+            renderToolchain();
+            if (building) renderPreviewEmpty();
+          });
+        }
+        return;
+      }
       // Only eager assets count toward the tiers; Three, notices and lazy sources load on demand.
       const known = assets.get(progress.path);
       if (!known) return;
@@ -686,7 +745,7 @@ export function startPlayground(app: HTMLElement): void {
       setLamp("compile", "warming", percent2 === null ? "" : `${percent2}%`, percent2 ?? 0);
       setLamp("link", "queued", "");
     }
-    panel.render({ tier1: tierView(tier1, 1), tier2: tierView(tier2, 2), sessionOnly });
+    panel.render({ tier1: tierView(tier1, 1), tier2: tierView(tier2, 2), cui: cuiView(), sessionOnly });
     renderRunButtons();
     renderOutputIdle();
   }
@@ -742,7 +801,12 @@ export function startPlayground(app: HTMLElement): void {
     try {
       const manifest = await loadManifest();
       const bytes = new Map<string, number>();
-      for (const asset of manifest.assets) bytes.set(asset.path, asset.wireBytes);
+      cuiAvailable = Boolean(manifest.providers?.cui);
+      if (manifest.providers?.cui) cuiArchivePath = manifest.providers.cui.archivePath;
+      for (const asset of manifest.assets) {
+        bytes.set(asset.path, asset.wireBytes);
+        if (asset.path.startsWith("providers/cui/")) cuiKnownSizes.set(asset.path, asset.wireBytes);
+      }
       for (const [tier, paths] of [[1, TIER1_PATHS], [2, TIER2_PATHS]] as const) {
         for (const path of paths) {
           if (!assets.has(path)) assets.set(path, { tier, path, loaded: 0, total: bytes.get(path) ?? 0, cached: false, started: null });
@@ -761,6 +825,11 @@ export function startPlayground(app: HTMLElement): void {
     if (!engine) return;
     try {
       await engine.request("clearCache", null, 0);
+      lastBuilt = null;
+      cuiProgress.clear();
+      previewCached.hidden = true;
+      renderToolchain();
+      renderInspectStale();
       showToast(copy.pipeline.cacheCleared);
     } catch (error) {
       showToast(copy.pipeline.toolchainFailed(errorMessage(error)));
@@ -806,8 +875,18 @@ export function startPlayground(app: HTMLElement): void {
         label.push(el("span", { class: "pg-stop-square", "aria-hidden": "true" }), copy.toolbar.stop);
         if (!compact) label.push(el("kbd", {}, copy.shortcuts.stop));
       } else if (building) {
-        const stageText = copy.pipeline.stagesActive[buildStage ?? "check"];
-        label.push(el("span", { class: "pg-run-spinner", "aria-hidden": "true" }), copy.toolbar.runBuilding(stageText));
+        const cuiFetch = cuiFetchProgress();
+        if (cuiFetch) {
+          const labelText = cuiFetch.total > 0
+            ? (compact
+              ? copy.toolbar.runFetchingCuiCompact(cuiFetch.percent)
+              : copy.toolbar.runFetchingCui(formatMiB(cuiFetch.loaded), formatMiB(cuiFetch.total)))
+            : copy.toolbar.runFetchingCuiIndeterminate;
+          label.push(el("span", { class: "pg-run-spinner", "aria-hidden": "true" }), labelText);
+        } else {
+          const stageText = copy.pipeline.stagesActive[buildStage ?? "check"];
+          label.push(el("span", { class: "pg-run-spinner", "aria-hidden": "true" }), copy.toolbar.runBuilding(stageText));
+        }
         disabled = true;
       } else if (pendingRun) {
         label.push(el("span", { class: "pg-run-spinner", "aria-hidden": "true" }), copy.toolbar.runQueued(percent));
@@ -831,7 +910,7 @@ export function startPlayground(app: HTMLElement): void {
   /** Labels output, Problems and Inspect from an earlier revision as stale. */
   function markStale() {
     renderInspectStale();
-    if (!lastRun || lastRun.revision === project.revision) return;
+    if (!lastRun || lastRun.runtimeRevision === project.runtimeRevision) return;
     const stale = `${copy.output.header("main")} · ${copy.output.stale(formatAgo(performance.now() - lastRun.at))}`;
     for (const header of lastRun.headers) header.textContent = stale;
     renderProblems();
@@ -844,29 +923,53 @@ export function startPlayground(app: HTMLElement): void {
       return;
     }
     if (building || pendingRun || !engine || tier1 !== "ready") return;
-    if (tier2 === "deferred" || tier2 === "failed") {
-      // An explicit Run starts the download and runs once the toolchain is staged.
-      pendingRun = true;
-      renderRunButtons();
-      renderPreviewEmpty();
-      void warmTier2();
-      return;
-    }
-    if (tier2 === "loading") {
-      // Queue the run so it starts automatically as soon as Tier 2 finishes loading.
-      pendingRun = true;
-      renderRunButtons();
-      renderPreviewEmpty();
-      return;
-    }
-    if (tier2 !== "ready") return;
 
-    building = true;
-    buildStage = "check";
     const epoch = ++runEpoch;
     // Everything the run needs comes from one snapshot, whatever is edited meanwhile.
     const snapshot = project.project();
-    const frame = project.usesFrame();
+    let revision = project.revision;
+    const runtimeRevision = project.runtimeRevision;
+    let build: Build | null = null;
+
+    if (tier2 !== "ready") {
+      // Non-blocking warm IDB check (`P4D-5`, `A4`): reuse a persisted build immediately
+      // without waiting for or triggering Tier 2 download.
+      if (lastBuilt?.revision === revision) {
+        build = lastBuilt.build;
+      } else {
+        building = true;
+        try {
+          revision = await ensureSynced();
+          build = await engine.request("cachedBuild", null, revision);
+        } catch {
+          build = null;
+        }
+        if (epoch !== runEpoch) return;
+        building = false;
+        if (revision !== project.revision) return;
+      }
+      if (!build) {
+        if (tier2 === "deferred" || tier2 === "failed") {
+          // An explicit Run starts the download and runs once the toolchain is staged.
+          pendingRun = true;
+          renderRunButtons();
+          renderPreviewEmpty();
+          void warmTier2();
+          return;
+        }
+        if (tier2 === "loading") {
+          // Queue the run so it starts automatically as soon as Tier 2 finishes loading.
+          pendingRun = true;
+          renderRunButtons();
+          renderPreviewEmpty();
+          return;
+        }
+        if (tier2 !== "ready") return;
+      }
+    }
+
+    const initialFrame = project.usesFrame();
+    let frame = initialFrame || (build?.providers?.includes("cui") ?? false);
     const terms = frame ? [terminal, previewConsole] : [terminal];
     runTerminals = terms;
     runtimeFault = null;
@@ -874,6 +977,7 @@ export function startPlayground(app: HTMLElement): void {
     terminal.clear();
     previewConsole.clear();
     receipt.hidden = true;
+    previewCached.hidden = true;
     bindingsList.replaceChildren();
     bindingsRow.hidden = true;
     const headers = terms.map((term) => term.line(copy.output.header("main")));
@@ -881,53 +985,71 @@ export function startPlayground(app: HTMLElement): void {
     selectTab(frame ? "preview" : "output");
     // On phones a console run peeks from the sheet; a preview needs its own segment.
     if (frame && app.dataset.compact === "true") setSegment("preview");
-    setLamp("check", "active", "");
-    renderRunButtons();
-    renderPreviewEmpty();
-    renderOutputIdle();
-    renderStatus(copy.output.chipStage(copy.pipeline.stagesActive.check.toLowerCase()), "run");
 
-    let build: Build;
-    let revision = project.revision;
-    try {
-      revision = await ensureSynced();
-      build = await engine.request("build", null, revision);
-    } catch (error) {
+    if (!build) {
+      building = true;
+      buildStage = "check";
+      setLamp("check", "active", "");
+      renderRunButtons();
+      renderPreviewEmpty();
+      renderOutputIdle();
+      renderStatus(copy.output.chipStage(copy.pipeline.stagesActive.check.toLowerCase()), "run");
+      try {
+        revision = await ensureSynced();
+        build = await engine.request("build", null, revision);
+      } catch (error) {
+        if (epoch !== runEpoch) return;
+        building = false;
+        buildStage = null;
+        clearIncompleteCuiProgress();
+        const stale = (isRequestError(error) && error.code === "stale") || revision !== project.revision;
+        // Reconcile any active stage lamp without overwriting newer-revision diagnostics (`PG-7`).
+        for (const stage of STAGES) {
+          if (lamps[stage].state === "active") {
+            const note = stage === "check" && stale
+              ? (checkMs === null ? copy.pipeline.live : `${checkMs} ms`)
+              : "";
+            setLamp(stage, stale ? "ready" : "error", note);
+          }
+        }
+        renderToolchain();
+        renderPreviewEmpty();
+        if (isRequestError(error) && error.code === "diagnostics") {
+          if (revision === project.revision) applyDiagnostics(error.diagnostics ?? diagnostics);
+          for (const term of terms) term.exit(copy.output.chipFailed, false);
+          renderStatus(copy.output.chipFailed, "err");
+          selectTab("problems");
+        } else if (!stale) {
+          for (const term of terms) term.line(errorMessage(error), "pg-stderr");
+          renderStatus(copy.output.chipFailed, "err");
+        } else {
+          renderStatus();
+        }
+        return;
+      }
       if (epoch !== runEpoch) return;
       building = false;
       buildStage = null;
-      const stale = (isRequestError(error) && error.code === "stale") || revision !== project.revision;
-      // Reconcile any active stage lamp without overwriting newer-revision diagnostics (`PG-7`).
-      for (const stage of STAGES) {
-        if (lamps[stage].state === "active") {
-          const note = stage === "check" && stale
-            ? (checkMs === null ? copy.pipeline.live : `${checkMs} ms`)
-            : "";
-          setLamp(stage, stale ? "ready" : "error", note);
-        }
+      // Post-build preview promotion (`P4D-9`): an ad-hoc `import "cui"` in a `console`
+      // project runs in the preview frame and needs the visible Preview tab + console.
+      if (!frame && build.providers?.includes("cui")) {
+        frame = true;
+        terms.push(previewConsole);
+        headers.push(previewConsole.line(copy.output.header("main")));
+        selectTab("preview");
+        if (app.dataset.compact === "true") setSegment("preview");
       }
-      renderRunButtons();
-      renderPreviewEmpty();
-      if (isRequestError(error) && error.code === "diagnostics") {
-        if (revision === project.revision) applyDiagnostics(error.diagnostics ?? diagnostics);
-        for (const term of terms) term.exit(copy.output.chipFailed, false);
-        renderStatus(copy.output.chipFailed, "err");
-        selectTab("problems");
-      } else if (!stale) {
-        for (const term of terms) term.line(errorMessage(error), "pg-stderr");
-        renderStatus(copy.output.chipFailed, "err");
-      } else {
-        renderStatus();
-      }
-      return;
     }
-    if (epoch !== runEpoch) return;
-    building = false;
-    buildStage = null;
+
     lastBuilt = { revision, project: snapshot, build };
     const cachedBuild = build.ms.check === 0 && build.ms.compile === 0 && build.ms.link === 0;
     const cold = !toolchainWarm;
     if (!cachedBuild) toolchainWarm = true;
+    if (cachedBuild) {
+      // Report warm IDB cache reuse immediately on admission, even while an interactive preview stays live (`P4C-9`).
+      renderReceipt(receipt, build, null, cold);
+      previewCached.hidden = !frame;
+    }
     inspect.showBuild(build);
     renderInspectStale();
     if (lamps.check.state === "active") {
@@ -936,13 +1058,16 @@ export function startPlayground(app: HTMLElement): void {
         : `${Math.round(build.ms.check)} ms`;
       setLamp("check", "ready", checkNote);
     }
-    setLamp("compile", "ready", `${Math.round(build.ms.compile)} ms`);
-    setLamp("link", "ready", `${Math.round(build.ms.link)} ms`);
+    if (tier2 !== "loading") {
+      setLamp("compile", "ready", `${Math.round(build.ms.compile)} ms`);
+      setLamp("link", "ready", `${Math.round(build.ms.link)} ms`);
+    }
     runStarted = performance.now();
-    lastRun = { revision, at: runStarted, headers };
+    lastRun = { revision, runtimeRevision, at: runStarted, headers };
     previewHost.replaceChildren();
     previewLive = frame;
     renderPreviewEmpty();
+    renderOutputIdle();
     running = engine.run({
       build,
       project: snapshot,
@@ -950,7 +1075,7 @@ export function startPlayground(app: HTMLElement): void {
       preview: previewHost,
       stdin,
       onEvent: (event) => {
-        if (epoch === runEpoch) onRunEvent(event, build, revision, cold);
+        if (epoch === runEpoch) onRunEvent(event, build, revision, runtimeRevision, cold);
       },
     });
     markStale();
@@ -971,7 +1096,7 @@ export function startPlayground(app: HTMLElement): void {
     renderPreviewEmpty();
   }
 
-  function onRunEvent(event: RunEvent, build: Build, revision: number, cold: boolean) {
+  function onRunEvent(event: RunEvent, build: Build, revision: number, runtimeRevision: number, cold: boolean) {
     switch (event.type) {
       case "stream":
         for (const term of runTerminals) term.stream(event.channel, event.bytes);
@@ -1002,12 +1127,12 @@ export function startPlayground(app: HTMLElement): void {
         renderStatus(copy.output.chipFailed, "err");
         return;
       case "result":
-        void showResult(event, build, revision, cold);
+        void showResult(event, build, revision, runtimeRevision, cold);
         return;
     }
   }
 
-  async function showResult(event: Extract<RunEvent, { type: "result" }>, build: Build, revision: number, cold: boolean) {
+  async function showResult(event: Extract<RunEvent, { type: "result" }>, build: Build, revision: number, runtimeRevision: number, cold: boolean) {
     const epoch = runEpoch;
     const runMs = performance.now() - runStarted;
     const frame = runTerminals.includes(previewConsole);
@@ -1034,7 +1159,7 @@ export function startPlayground(app: HTMLElement): void {
     renderReceipt(receipt, build, runMs, cold);
     if (event.kind === "failed") {
       const location = faultLocation(message, trace, traceHooks.sources());
-      runtimeFault = { message, frame: location, revision };
+      runtimeFault = { message, frame: location, revision, runtimeRevision };
       if (location?.line != null) editor.setRuntimeMark(location.path, location.line, message);
       renderStatus(copy.output.chipFailed, "err");
     } else {
@@ -1118,7 +1243,7 @@ export function startPlayground(app: HTMLElement): void {
     }
     if (runtimeFault) {
       const fault = runtimeFault;
-      const stale = fault.revision !== project.revision;
+      const stale = fault.runtimeRevision !== project.runtimeRevision;
       const where = fault.frame ? (fault.frame.line === null ? fault.frame.path : `${fault.frame.path}:${fault.frame.line}`) : "";
       const row = el(
         "li",
@@ -1168,8 +1293,13 @@ export function startPlayground(app: HTMLElement): void {
     previewEmpty.hidden = previewLive;
     if (!previewLive) {
       if (building) {
-        const stageText = copy.pipeline.stagesActive[buildStage ?? "check"];
-        previewEmpty.textContent = copy.preview.building(stageText);
+        const cuiFetch = cuiFetchProgress();
+        if (cuiFetch && cuiFetch.total > 0) {
+          previewEmpty.textContent = copy.preview.fetchingCui(formatMiB(cuiFetch.loaded), formatMiB(cuiFetch.total));
+        } else {
+          const stageText = copy.pipeline.stagesActive[buildStage ?? "check"];
+          previewEmpty.textContent = copy.preview.building(stageText);
+        }
       } else if (pendingRun) {
         previewEmpty.textContent = copy.preview.building("Warming");
       } else {
@@ -1223,7 +1353,8 @@ export function startPlayground(app: HTMLElement): void {
 
   async function share() {
     try {
-      const fragment = await encodeShare(project.project());
+      const shareable: Project = { v: 1, files: { ...project.files }, previewMode: project.previewMode };
+      const fragment = await encodeShare(shareable);
       const compressed = Math.floor(((fragment.length - "#v1=".length) * 3) / 4);
       if (compressed > SHARE_WARN_BYTES) {
         const button = el("button", { type: "button", class: "pg-link-button" }, copy.toolbar.download);
@@ -1242,28 +1373,51 @@ export function startPlayground(app: HTMLElement): void {
   async function download() {
     if (!engine) return;
     try {
-      // The zip pairs an image with the exact sources it was built from.
-      let built = lastBuilt?.revision === project.revision ? lastBuilt : null;
+      // The zip pairs an image with the current sources matching its compiled revision.
+      const snapshot = project.project();
+      let built = lastBuilt?.revision === project.revision
+        ? { revision: lastBuilt.revision, project: snapshot, build: lastBuilt.build }
+        : null;
       if (!built) {
-        if (tier2 === "deferred" || tier2 === "failed") void warmTier2();
-        if (tier2 !== "ready") return;
-        showToast(copy.download.building);
-        const snapshot = project.project();
+        if (tier1 !== "ready") return;
         const revision = await ensureSynced();
-        built = { revision, project: snapshot, build: await engine.request("build", null, revision) };
-        toolchainWarm = true;
-        if (revision === project.revision) {
-          lastBuilt = built;
-          inspect.showBuild(built.build);
-          renderInspectStale();
+        const cached = await engine.request("cachedBuild", null, revision).catch(() => null);
+        if (cached) {
+          built = { revision, project: snapshot, build: cached };
+          if (revision === project.revision) {
+            lastBuilt = built;
+            inspect.showBuild(built.build);
+            renderInspectStale();
+          }
+        } else {
+          if (tier2 === "deferred" || tier2 === "failed") void warmTier2();
+          if (tier2 !== "ready") return;
+          showToast(copy.download.building);
+          const build = await engine.request("build", null, revision);
+          built = { revision, project: snapshot, build };
+          if (!(build.ms.check === 0 && build.ms.compile === 0 && build.ms.link === 0)) {
+            toolchainWarm = true;
+          }
+          if (revision === project.revision) {
+            lastBuilt = built;
+            inspect.showBuild(built.build);
+            renderInspectStale();
+          }
         }
       }
-      const blob = await exportBundle(built.project, built.build.image, built.build.generatedBindings);
+      const blob = await exportBundle(
+        built.project,
+        built.build.image,
+        built.build.generatedBindings ?? null,
+        { providers: built.build.providers, cuiHud: built.build.cuiHud },
+      );
       const url = URL.createObjectURL(blob);
       el("a", { href: url, download: "titan-playground.zip" }).click();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
       showToast(copy.download.done);
     } catch (error) {
+      clearIncompleteCuiProgress();
+      renderToolchain();
       showToast(copy.download.failed(errorMessage(error)));
     }
   }
@@ -1373,7 +1527,7 @@ export function startPlayground(app: HTMLElement): void {
 
   setDrawer(false);
   selectTab("output");
-  panel.render({ tier1: tierView(tier1, 1), tier2: tierView(tier2, 2), sessionOnly });
+  panel.render({ tier1: tierView(tier1, 1), tier2: tierView(tier2, 2), cui: cuiView(), sessionOnly });
   loadProject(project);
   void loadShare().then(() => boot());
 }

@@ -260,15 +260,16 @@ export class Terminal {
   }
 }
 
-/** Run receipt: measured stage timings and reused objects; `cold` marks the session's first build. */
-export function renderReceipt(target: HTMLElement, build: Build, runMs: number, cold: boolean): void {
-  const segments = [
+/** Run receipt: measured stage timings and reused objects; `runMs === null` renders build-admission reuse while running. */
+export function renderReceipt(target: HTMLElement, build: Build, runMs: number | null, cold: boolean): void {
+  const segments: Array<readonly ["check" | "compile" | "link" | "run", number, string]> = [
     ["check", build.ms.check, "var(--pg-seg-check)"],
     ["compile", build.ms.compile, "var(--pg-seg-compile)"],
     ["link", build.ms.link, "var(--pg-seg-link)"],
-    ["run", runMs, "var(--pg-seg-run)"],
-  ] as const;
+    ...(runMs === null ? [] : [["run", runMs, "var(--pg-seg-run)"] as const]),
+  ];
   const total = Math.round(segments.reduce((sum, [, ms]) => sum + ms, 0));
+  const cachedBuild = build.ms.check === 0 && build.ms.compile === 0 && build.ms.link === 0;
   target.hidden = false;
   target.replaceChildren(
     el(
@@ -279,11 +280,7 @@ export function renderReceipt(target: HTMLElement, build: Build, runMs: number, 
       el(
         "span",
         { class: "pg-receipt-note" },
-        build.ms.check === 0 && build.ms.compile === 0 && build.ms.link === 0
-          ? copy.output.receiptNoteCached
-          : cold
-            ? copy.output.receiptNoteCold
-            : copy.output.receiptNote,
+        cachedBuild ? copy.output.receiptNoteCached : cold ? copy.output.receiptNoteCold : copy.output.receiptNote,
       ),
     ),
     el(
