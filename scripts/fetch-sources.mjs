@@ -35,11 +35,24 @@ async function syncPlaygroundManifest(sources) {
   if ((process.env.CI === "true" || process.env.PUBLIC_PLAYGROUND_CDN_BASE) && fs.existsSync(PLAYGROUND_MANIFEST_PATH)) {
     return;
   }
+  const matchesPinnedManifest = (parsed) => {
+    if (parsed?.schema !== 2 || parsed.titanRevision !== sources.titan.sha) return false;
+    if (sources.titanCui) {
+      const cui = parsed.providers?.cui;
+      if (!cui || cui.repo !== sources.titanCui.repo || cui.revision !== sources.titanCui.sha) return false;
+      if (typeof parsed.sdkArchiveSha256 !== "string" ||
+          typeof parsed.sdkSqliteSha256 !== "string" ||
+          typeof parsed.sdkStorageWorkerSha256 !== "string") {
+        return false;
+      }
+    }
+    return true;
+  };
   if (fs.existsSync(PLAYGROUND_MANIFEST_PATH)) {
     try {
       const existing = JSON.parse(fs.readFileSync(PLAYGROUND_MANIFEST_PATH, "utf8"));
       const matchesVersion = existing?.version === baseVersion || existing?.version?.startsWith(`${baseVersion}-`);
-      if (existing?.schema === 2 && matchesVersion && existing.titanRevision === sources.titan.sha) {
+      if (matchesVersion && matchesPinnedManifest(existing)) {
         return;
       }
     } catch {
@@ -58,11 +71,10 @@ async function syncPlaygroundManifest(sources) {
     }
     const body = Buffer.from(await res.arrayBuffer());
     const parsed = JSON.parse(body.toString("utf8"));
-    if (parsed?.schema !== 2 || parsed.version !== baseVersion || parsed.titanRevision !== sources.titan.sha) {
+    if (parsed?.version !== baseVersion || !matchesPinnedManifest(parsed)) {
       console.warn(`[fetch-sources] Ignoring unexpected playground manifest from ${url}.`);
       return;
     }
-    fs.mkdirSync(path.dirname(PLAYGROUND_MANIFEST_PATH), { recursive: true });
     fs.writeFileSync(PLAYGROUND_MANIFEST_PATH, body);
     console.log(`[fetch-sources] Synced public/play/playground-assets.json (${baseVersion})`);
   } catch (error) {

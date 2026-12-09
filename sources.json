@@ -1,18 +1,24 @@
 {
   "playground": {
-    "version": "0.6.4-1"
+    "version": "0.6.5-1"
   },
   "titan": {
     "repo": "mascarenhas/titan",
-    "ref": "v0.6.4",
-    "sha": "96f83c085fe05cf3250a6898fe652d296cb97084",
-    "docsSha": "96f83c085fe05cf3250a6898fe652d296cb97084",
-    "version": "0.6.4",
+    "ref": "v0.6.5",
+    "sha": "537af67ec8385610c014d2b4ae4ca65a1bdc2b5f",
+    "docsSha": "537af67ec8385610c014d2b4ae4ca65a1bdc2b5f",
+    "version": "0.6.5",
     "paths": [
       "doc/language",
       "doc/style-guide.md",
       "doc/images/titan-logo.svg"
     ]
+  },
+  "titanCui": {
+    "repo": "mascarenhas/titan-cui",
+    "ref": "main",
+    "sha": "e3fc0528e8831d3a3088fe7a42aabf7dad859c62",
+    "version": "0.1.0"
   },
   "vscodeTitan": {
     "repo": "mascarenhas/vscode-titan",

@@ -17,21 +17,68 @@ const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 const REV = "9649f852e9e21046fc574e5c11d81f68b6393e24";
 const VERSION = "0.6.3-1";
 
-function stage(dir, { pretty = true, schema = 2, version = VERSION, extraRow = null } = {}) {
+const CUI_REV = "ae135c3c01f864eef05028fee7c66e180b5f367d";
+
+function stage(dir, { pretty = true, schema = 2, version = VERSION, extraRow = null, withCui = false, badCuiDigest = false } = {}) {
   const files = {
     "a.wasm": [Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]), "application/wasm", 1, "gzip"],
     "b.mjs": [Buffer.from("export default 1;\n"), "text/javascript", 1, "identity"],
     "vendor/c.json": [Buffer.from('{"ok":true}\n'), "application/json", 2, "identity"],
   };
+  let extraMeta = {};
+  if (withCui) {
+    const titanArchive = Buffer.from("!<arch>\n");
+    const sqliteWasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0, 2]);
+    const workerJs = Buffer.from("// storage worker\n");
+    const cuiArchive = Buffer.from("!<arch>\ncui");
+    const cuiCatalog = Buffer.from("TITAN-CAT");
+    files["titan.a"] = [titanArchive, "application/octet-stream", 2, "gzip"];
+    files["titan-sqlite3-service.wasm"] = [sqliteWasm, "application/wasm", 2, "gzip"];
+    files["titan-storage-worker.mjs"] = [workerJs, "text/javascript", 2, "identity"];
+    files["providers/cui/cui.lock.json"] = [Buffer.from('{"format":2,"lock":{}}\n'), "application/json", 1, "identity"];
+    files["providers/cui/cui_catalog.bin"] = [cuiCatalog, "application/octet-stream", 1, "gzip"];
+    files["providers/cui/cui.a"] = [cuiArchive, "application/octet-stream", 2, "gzip"];
+    files["providers/cui/cui.bindings.mjs"] = [Buffer.from("export {};\n"), "text/javascript", 2, "identity"];
+    files["providers/cui/cui-panel.bindings.mjs"] = [Buffer.from("export {};\n"), "text/javascript", 2, "identity"];
+    files["providers/cui/cui-webgl.bindings.mjs"] = [Buffer.from("export {};\n"), "text/javascript", 2, "identity"];
+    files["providers/cui/cui-hud.bindings.mjs"] = [Buffer.from("export {};\n"), "text/javascript", 2, "identity"];
+    files["licenses/cui-NOTICES.txt"] = [Buffer.from("MIT\n"), "text/plain; charset=utf-8", 2, "identity"];
+    extraMeta = {
+      sdkArchiveSha256: sha(titanArchive),
+      sdkSqliteSha256: sha(sqliteWasm),
+      sdkStorageWorkerSha256: sha(workerJs),
+      providers: {
+        cui: {
+          id: "cui",
+          repo: "mascarenhas/titan-cui",
+          revision: CUI_REV,
+          version: "0.1.0",
+          archiveName: "cui.a",
+          lockPath: "providers/cui/cui.lock.json",
+          catalogPath: "providers/cui/cui_catalog.bin",
+          archivePath: "providers/cui/cui.a",
+          archiveSha256: badCuiDigest ? "0".repeat(64) : sha(cuiArchive),
+          catalogSha256: sha(cuiCatalog),
+          bindings: {
+            base: "providers/cui/cui.bindings.mjs",
+            panel: "providers/cui/cui-panel.bindings.mjs",
+            webgl: "providers/cui/cui-webgl.bindings.mjs",
+            hud: "providers/cui/cui-hud.bindings.mjs",
+          },
+          noticesPath: "licenses/cui-NOTICES.txt",
+        },
+      },
+    };
+  }
   const wires = new Map();
-  const assets = Object.keys(files).sort().map((p) => {
+  const assets = Object.keys(files).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map((p) => {
     const [raw, mime, tier, encoding] = files[p];
     const wire = encoding === "gzip" ? zlib.gzipSync(raw, { level: 9 }) : raw;
     wires.set(p, { wire, encoding });
     return { path: p, tier, bytes: raw.length, mime, encoding, wireBytes: wire.length };
   });
   if (extraRow) assets.push(extraRow);
-  const body = { schema, version, titanRevision: REV, profile: "validation", assets };
+  const body = { schema, version, titanRevision: REV, profile: "validation", ...extraMeta, assets };
   const manifest = Buffer.from(pretty ? `${JSON.stringify(body, null, 2)}\n` : JSON.stringify(body));
   fs.rmSync(dir, { recursive: true, force: true });
   for (const p of Object.keys(files)) {
@@ -379,6 +426,27 @@ await check("verify-live cancels oversized chunked CDN stream early without buff
     clearInterval(activeTimer);
     if (activeRes && !activeRes.destroyed) activeRes.destroy();
   }
+});
+
+await check("verify-live enforces pinned cuiRevision, cuiRepo, and top-level SDK/CUI digests", async () => {
+  const { version } = stage(dir, { version: "0.6.5-1", withCui: true });
+  assert.equal((await cli("--dir", dir)).status, 0);
+  const ok = await cli("--verify-live", "--version", version, "--titan-revision", REV,
+    "--cui-revision", CUI_REV, "--cui-repo", "mascarenhas/titan-cui", "--base", cdnBase);
+  assert.equal(ok.status, 0, ok.out);
+  const movedCui = await cli("--verify-live", "--version", version, "--titan-revision", REV,
+    "--cui-revision", "2".repeat(40), "--base", cdnBase);
+  assert.equal(movedCui.status, 1, movedCui.out);
+  assert.match(movedCui.out, /was built from titan-cui/);
+  const badRepo = await cli("--verify-live", "--version", version, "--titan-revision", REV,
+    "--cui-revision", CUI_REV, "--cui-repo", "other/titan-cui", "--base", cdnBase);
+  assert.equal(badRepo.status, 1, badRepo.out);
+  assert.match(badRepo.out, /--cui-repo must be mascarenhas\/titan-cui/);
+  // Tampered cui.a digest fails publish before upload.
+  stage(dir, { version: "0.6.5-bad", withCui: true, badCuiDigest: true });
+  const badPub = await cli("--dir", dir);
+  assert.equal(badPub.status, 1, badPub.out);
+  assert.match(badPub.out, /decoded SHA-256.*does not match manifest/);
 });
 
 s3.close();

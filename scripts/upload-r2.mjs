@@ -60,10 +60,12 @@ const MAX_WIRE_BYTES = 25 * 1024 * 1024;
 const MAX_DECODED_BYTES = 128 * 1024 * 1024;
 const CONCURRENCY = 4;
 const EXIT_NOT_PUBLISHED = 3;
+const HEX40 = /^[0-9a-f]{40}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const ALLOWED_CUI_REPO = "mascarenhas/titan-cui";
 // Verification sends a cross-origin request so the CORS and CORP policies are exercised.
 const VERIFY_ORIGIN = "https://titan-lang.dev";
 class NotPublished extends Error {}
-
 function sha256(bytes) {
   return crypto.createHash("sha256").update(bytes).digest("hex");
 }
@@ -90,6 +92,7 @@ function parseManifest(bytes, source) {
   if (!isValidVersionId(manifest.version)) bad("invalid playground manifest version");
   if (!Array.isArray(manifest.assets) || manifest.assets.length === 0) bad("assets must be a non-empty array");
   const physicalKeys = new Set([MANIFEST_NAME]);
+  const byPath = new Map();
   let previous = null;
   for (const row of manifest.assets) {
     const { path: p, tier, bytes: size, mime, encoding, wireBytes } = row ?? {};
@@ -111,22 +114,87 @@ function parseManifest(bytes, source) {
     const physical = physicalPath(row);
     if (physicalKeys.has(physical)) bad(`physical key collision at ${physical}`);
     physicalKeys.add(physical);
+    byPath.set(p, row);
     previous = p;
+  }
+  for (const field of ["sdkArchiveSha256", "sdkSqliteSha256", "sdkStorageWorkerSha256"]) {
+    if (manifest[field] !== undefined && (typeof manifest[field] !== "string" || !HEX64.test(manifest[field]))) {
+      bad(`${field} must be a 64-hex lowercase SHA-256`);
+    }
+  }
+  if (manifest.providers !== undefined) {
+    if (!manifest.providers || typeof manifest.providers !== "object" || Array.isArray(manifest.providers)) {
+      bad("providers must be an object");
+    }
+    for (const [id, desc] of Object.entries(manifest.providers)) {
+      if (id !== "cui") bad(`unsupported provider ${JSON.stringify(id)}`);
+      if (!desc || typeof desc !== "object" || Array.isArray(desc)) bad(`provider ${id} must be an object`);
+      if (desc.id !== "cui" || desc.repo !== ALLOWED_CUI_REPO || desc.archiveName !== "cui.a") {
+        bad("provider cui has invalid identity or repo");
+      }
+      if (typeof desc.revision !== "string" || !HEX40.test(desc.revision)) {
+        bad("provider cui revision must be a 40-hex lowercase commit SHA");
+      }
+      if (typeof desc.archiveSha256 !== "string" || !HEX64.test(desc.archiveSha256) ||
+          typeof desc.catalogSha256 !== "string" || !HEX64.test(desc.catalogSha256)) {
+        bad("provider cui digests must be 64-hex lowercase SHA-256");
+      }
+      if (typeof manifest.sdkArchiveSha256 !== "string" || !HEX64.test(manifest.sdkArchiveSha256)) {
+        bad("manifest with providers.cui must declare sdkArchiveSha256");
+      }
+      const expected = [
+        [desc.lockPath, 1, "identity", "providers/cui/cui.lock.json"],
+        [desc.catalogPath, 1, "gzip", "providers/cui/cui_catalog.bin"],
+        [desc.archivePath, 2, "gzip", "providers/cui/cui.a"],
+        [desc.bindings?.base, 2, "identity", "providers/cui/cui.bindings.mjs"],
+        [desc.bindings?.panel, 2, "identity", "providers/cui/cui-panel.bindings.mjs"],
+        [desc.bindings?.webgl, 2, "identity", "providers/cui/cui-webgl.bindings.mjs"],
+        [desc.bindings?.hud, 2, "identity", "providers/cui/cui-hud.bindings.mjs"],
+        [desc.noticesPath, 2, "identity", "licenses/cui-NOTICES.txt"],
+      ];
+      for (const [assetPath, tier, encoding, expectedPath] of expected) {
+        if (assetPath !== expectedPath) bad(`provider cui path ${String(assetPath)} != ${expectedPath}`);
+        const row = byPath.get(expectedPath);
+        if (!row) bad(`provider cui asset ${expectedPath} is missing from assets`);
+        if (row.tier !== tier || row.encoding !== encoding) {
+          bad(`provider cui asset ${expectedPath} must have tier ${tier} and encoding ${encoding}`);
+        }
+      }
+    }
   }
   return manifest;
 }
 
-function checkPayload(row, bytes, where) {
+function expectedTopLevelDigests(manifest) {
+  const map = new Map();
+  if (manifest.sdkArchiveSha256) map.set("titan.a", manifest.sdkArchiveSha256);
+  if (manifest.sdkSqliteSha256) map.set("titan-sqlite3-service.wasm", manifest.sdkSqliteSha256);
+  if (manifest.sdkStorageWorkerSha256) map.set("titan-storage-worker.mjs", manifest.sdkStorageWorkerSha256);
+  const cui = manifest.providers?.cui;
+  if (cui) {
+    map.set(cui.archivePath, cui.archiveSha256);
+    map.set(cui.catalogPath, cui.catalogSha256);
+  }
+  return map;
+}
+
+function checkPayload(row, bytes, where, expectedDigest = null) {
   if (bytes.length >= MAX_WIRE_BYTES) fail(`${where}: ${bytes.length} bytes reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
   if (bytes.length !== row.wireBytes) fail(`${where}: ${bytes.length} bytes, manifest says ${row.wireBytes}`);
+  let decoded = bytes;
   if (row.encoding === "gzip") {
-    let decoded;
     try {
       decoded = zlib.gunzipSync(bytes, { maxOutputLength: Math.max(row.bytes, 1) });
     } catch (error) {
       fail(`${where}: invalid or oversized gzip payload (${error.message})`);
     }
     if (decoded.length !== row.bytes) fail(`${where}: decoded ${decoded.length} bytes, manifest says ${row.bytes}`);
+  }
+  if (expectedDigest !== null) {
+    const actual = sha256(decoded);
+    if (actual !== expectedDigest) {
+      fail(`${where}: decoded SHA-256 ${actual} does not match manifest ${expectedDigest}`);
+    }
   }
 }
 
@@ -237,10 +305,11 @@ async function publish({ dir, dryRun }) {
   }
 
   // Every staged row is checked before anything is uploaded.
+  const expectedDigests = expectedTopLevelDigests(manifest);
   const rows = manifest.assets.map((row) => {
     const physical = physicalPath(row);
     const file = path.join(versionDir, ...physical.split("/"));
-    checkPayload(row, fs.readFileSync(file), file);
+    checkPayload(row, fs.readFileSync(file), file, expectedDigests.get(row.path) ?? null);
     return { ...row, file, key: `${KEY_PREFIX}${manifest.version}/${physical}`, uploadMime: physicalMime(row) };
   });
   const totalWire = rows.reduce((sum, row) => sum + row.wireBytes, 0);
@@ -378,9 +447,15 @@ async function readStreamExact(response, url, expectedBytes) {
   return bytes;
 }
 
-async function verifyLive({ version, titanRevision, base, download }) {
+async function verifyLive({ version, titanRevision, cuiRevision, cuiRepo, base, download }) {
   if (!isValidVersionId(version)) fail(`invalid --version: ${version}`);
-  if (!/^[0-9a-f]{40}$/.test(titanRevision)) fail(`--titan-revision must be a full lowercase commit ID: ${titanRevision}`);
+  if (!HEX40.test(titanRevision)) fail(`--titan-revision must be a full lowercase commit ID: ${titanRevision}`);
+  if (cuiRevision !== undefined) {
+    if (!HEX40.test(cuiRevision)) fail(`--cui-revision must be a full lowercase commit ID: ${cuiRevision}`);
+    if (cuiRepo !== undefined && cuiRepo !== ALLOWED_CUI_REPO) {
+      fail(`--cui-repo must be ${ALLOWED_CUI_REPO}: ${cuiRepo}`);
+    }
+  }
   const versionUrl = new URL(`${version}/`, normalizeBase(base)).href;
   const manifestUrl = `${versionUrl}${MANIFEST_NAME}`;
   console.log(`[upload-r2] checking ${manifestUrl}`);
@@ -407,8 +482,23 @@ async function verifyLive({ version, titanRevision, base, download }) {
   if (manifest.titanRevision !== titanRevision) {
     fail(`${manifestUrl} was built from Titan ${manifest.titanRevision}, but the pinned Titan revision is ${titanRevision}`);
   }
+  if (cuiRevision !== undefined) {
+    const cui = manifest.providers?.cui;
+    const expectedRepo = cuiRepo ?? ALLOWED_CUI_REPO;
+    if (!cui) fail(`${manifestUrl} has no providers.cui descriptor, but --cui-revision ${cuiRevision} is pinned`);
+    if (cui.repo !== expectedRepo) {
+      fail(`${manifestUrl} providers.cui repo is ${cui.repo}, expected ${expectedRepo}`);
+    }
+    if (cui.revision !== cuiRevision) {
+      fail(`${manifestUrl} was built from titan-cui ${cui.revision}, but the pinned titan-cui revision is ${cuiRevision}`);
+    }
+    if (!manifest.sdkArchiveSha256 || !manifest.sdkSqliteSha256 || !manifest.sdkStorageWorkerSha256) {
+      fail(`${manifestUrl} is missing top-level SDK digests required for 0.6.5+ CUI/SQLite verification`);
+    }
+  }
   console.log(`[upload-r2] verifying ${versionUrl} (${manifest.assets.length} assets)`);
 
+  const expectedDigests = expectedTopLevelDigests(manifest);
   const target = download ? path.join(download, version) : null;
   await eachLimited(manifest.assets, async (row) => {
     const physical = physicalPath(row);
@@ -424,7 +514,7 @@ async function verifyLive({ version, titanRevision, base, download }) {
       fail(`${url}: ${problems.join("; ")}`);
     }
     const bytes = await readStreamExact(response, url, row.wireBytes);
-    checkPayload(row, bytes, url);
+    checkPayload(row, bytes, url, expectedDigests.get(row.path) ?? null);
     if (target) {
       const file = path.join(target, ...physical.split("/"));
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -449,6 +539,8 @@ async function main() {
       "verify-live": { type: "boolean", default: false },
       version: { type: "string" },
       "titan-revision": { type: "string" },
+      "cui-revision": { type: "string" },
+      "cui-repo": { type: "string" },
       base: { type: "string", default: DEFAULT_BASE },
       download: { type: "string" },
     },
@@ -456,11 +548,20 @@ async function main() {
   });
   if (values["verify-live"]) {
     if (!values.version || !values["titan-revision"] || values.dir || values["dry-run"]) {
-      fail("usage: --verify-live --version <id> --titan-revision <commit> [--base <url>] [--download <dir>]");
+      fail("usage: --verify-live --version <id> --titan-revision <commit> [--cui-revision <commit>] [--cui-repo <owner/repo>] [--base <url>] [--download <dir>]");
     }
-    await verifyLive({ version: values.version, titanRevision: values["titan-revision"], base: values.base, download: values.download });
+    await verifyLive({
+      version: values.version,
+      titanRevision: values["titan-revision"],
+      cuiRevision: values["cui-revision"],
+      cuiRepo: values["cui-repo"],
+      base: values.base,
+      download: values.download,
+    });
   } else {
-    if (!values.dir || values.version || values["titan-revision"] || values.download) fail("usage: --dir <staged-dir> [--dry-run]");
+    if (!values.dir || values.version || values["titan-revision"] || values["cui-revision"] || values["cui-repo"] || values.download) {
+      fail("usage: --dir <staged-dir> [--dry-run]");
+    }
     await publish({ dir: values.dir, dryRun: values["dry-run"] });
   }
 }

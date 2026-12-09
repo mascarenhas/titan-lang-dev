@@ -16,6 +16,7 @@
 // serves a staged set at `http://127.0.0.1:<port>/playground/` with the CORS
 // and media types of the CDN, for `PUBLIC_PLAYGROUND_CDN_BASE` in local work.
 
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -25,7 +26,9 @@ import { parseArgs } from 'node:util';
 import zlib from 'node:zlib';
 import { gzipSync } from 'fflate';
 import { readTar, writeTar } from '../src/playground/engine/tar.ts';
-import { Toolchain } from '../src/playground/engine/toolchain.ts';
+import {
+  Builder, loadProviderCatalog, openCompiler, Toolchain, ToolchainError, verifyEmittedProviders,
+} from '../src/playground/engine/toolchain.ts';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 // The pinned YoWASP release and the exact passages its bundle carries
@@ -235,7 +238,7 @@ export function mimeOf(name) {
 }
 
 function encodingOf(name) {
-  if (name.endsWith('.wasm') || name.endsWith('.a') || name.endsWith('.tar') || name === 'stdlib_catalog.bin') {
+  if (name.endsWith('.wasm') || name.endsWith('.a') || name.endsWith('.tar') || name.endsWith('_catalog.bin')) {
     return 'gzip';
   }
   return 'identity';
@@ -452,13 +455,13 @@ async function expandRecipe(llvm, plan) {
     '-I', UNIT_DIRECTORY, '-c', UNIT_SOURCE, '-o', UNIT_OBJECT], { work: { 'PLAYGROUND_UNIT.c': '' } }), 'clang');
   if (cc1[1] !== '-cc1') fail('clang -### did not expand to an in-process -cc1 command');
   for (const value of [UNIT_SOURCE, UNIT_DIRECTORY, UNIT_OBJECT, 'PLAYGROUND_UNIT.c']) exactlyOnce(cc1, value, 'cc1');
-
+  if (!cc1.includes('-O1')) fail('cc1: expected -O1 optimization flag for playground user C compilation');
   const placeholders = { 'PLAYGROUND_ENTRY.o': '', 'PLAYGROUND_UNITS.o': '' };
   const archives = Object.fromEntries(SDK_ARCHIVES.map(name => [name, '']));
   const ld = driverCommand(await run(['--target=wasm32-wasip1', ...plan.link_flags, '-o', LINK_OUTPUT, LINK_ENTRY,
     LINK_UNITS, ...SDK_ARCHIVES.map(name => `${ARCHIVES_MOUNT}/${name}`)],
   { ...placeholders, titan: { lib: archives } }), 'wasm-ld');
-  for (const value of [LINK_OUTPUT, LINK_ENTRY, LINK_UNITS]) exactlyOnce(ld, value, 'wasm-ld');
+  for (const value of [LINK_OUTPUT, LINK_ENTRY, LINK_UNITS, `${ARCHIVES_MOUNT}/titan.a`]) exactlyOnce(ld, value, 'wasm-ld');
   const memory = ld.findIndex(arg => arg.startsWith('--max-memory='));
   if (memory === -1 || ld.findLastIndex(arg => arg.startsWith('--max-memory=')) !== memory) {
     fail('wasm-ld: expected exactly one --max-memory');
@@ -482,7 +485,7 @@ async function expandRecipe(llvm, plan) {
     wasmLd: ld,
     wasmOpt,
     headers: { mount: HEADERS_MOUNT, roots: plan.include_roots },
-    archives: { mount: ARCHIVES_MOUNT, names: SDK_ARCHIVES },
+    archives: { mount: ARCHIVES_MOUNT, names: SDK_ARCHIVES, sdkAnchor: `${ARCHIVES_MOUNT}/titan.a` },
     placeholders: {
       unitSource: UNIT_SOURCE, unitDirectory: UNIT_DIRECTORY, unitObject: UNIT_OBJECT,
       unitMainFile: 'PLAYGROUND_UNIT.c', linkOutput: LINK_OUTPUT, linkEntry: LINK_ENTRY, linkUnits: LINK_UNITS,
@@ -513,13 +516,50 @@ const PROBES = [
   }],
 ];
 
-async function probeToolchain(staging, assets) {
-  const toolchain = await Toolchain.open({
+const CUI_BINDING_FILES = [
+  ['cui.bindings.mjs', 'providers/cui/cui.bindings.mjs'],
+  ['cui-panel.bindings.mjs', 'providers/cui/cui-panel.bindings.mjs'],
+  ['cui-webgl.bindings.mjs', 'providers/cui/cui-webgl.bindings.mjs'],
+  ['cui-hud.bindings.mjs', 'providers/cui/cui-hud.bindings.mjs'],
+];
+const CUI_NOTICE_FILES = [
+  ['LICENSE', 'titan-cui-LICENSE.txt'],
+  ['THIRD_PARTY_NOTICES.md', 'titan-cui-THIRD_PARTY_NOTICES.md'],
+  ['vendor/cui/LICENSE', 'cui-LICENSE.txt'],
+  ['vendor/cui/assets/fonts/LICENSE-Geist.txt', 'cui-LICENSE-Geist.txt'],
+  ['vendor/cui/assets/fonts/LICENSE-Inter.txt', 'cui-LICENSE-Inter.txt'],
+  ['vendor/cui/assets/fonts/LICENSE-Lucide.txt', 'cui-LICENSE-Lucide.txt'],
+  ['vendor/cui/third_party/LICENSE-Unicode.txt', 'cui-LICENSE-Unicode.txt'],
+];
+const ALLOWED_CUI_REPO = 'mascarenhas/titan-cui';
+const HEX40 = /^[0-9a-f]{40}$/;
+
+function verifyCleanCuiCheckout(cuiDir, expectedSha) {
+  let head;
+  try {
+    head = execFileSync('git', ['-C', cuiDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  } catch (error) {
+    fail(`--cui-dir ${cuiDir} is not a readable git checkout: ${error.message}`);
+  }
+  if (head !== expectedSha) {
+    fail(`--cui-dir ${cuiDir} HEAD is ${head}, expected --cui-revision ${expectedSha}`);
+  }
+  const tracked = ['src/cui', 'vendor/cui', 'gen/browser', 'scripts/cui_sources.lua', ':(glob)LICENSE*', 'THIRD_PARTY_NOTICES.md'];
+  const dirty = execFileSync('git', ['-C', cuiDir, 'status', '--porcelain', '--', ...tracked], { encoding: 'utf8' }).trim();
+  if (dirty) {
+    fail(`--cui-dir ${cuiDir} has uncommitted tracked provider changes:\n${dirty}`);
+  }
+}
+
+async function probeToolchain(staging, assets, probeManifest) {
+  const assetSource = {
     version: 'pack-probe',
+    manifest: probeManifest,
     bytes: async name => assets.get(name).bytes,
     wasmModule: async name => WebAssembly.compile(assets.get(name).bytes),
     importModule: async name => import(pathToFileURL(path.join(staging, name)).href),
-  });
+  };
+  const toolchain = await Toolchain.open(assetSource);
   for (const [key, files] of PROBES) {
     try {
       const object = await toolchain.compile(files, key);
@@ -531,10 +571,61 @@ async function probeToolchain(staging, assets) {
       fail(`probe ${key}: ${error.message}`);
     }
   }
+  if (probeManifest.providers?.cui) {
+    const cuiDesc = probeManifest.providers.cui;
+    // Negative pre-lld probes (P4D-1): wrong CUI digest, wrong SDK digest, and missing SDK anchor must fail closed.
+    const badHex = '0'.repeat(64);
+    const badCases = [
+      ['wrong cui.a digest', [{ name: 'cui.a', archiveSha256: badHex }, { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 }]],
+      ['wrong titan.a digest', [{ name: 'cui.a', archiveSha256: cuiDesc.archiveSha256 }, { name: 'titan.a', archiveSha256: badHex }]],
+      ['missing titan.a anchor', [{ name: 'cui.a', archiveSha256: cuiDesc.archiveSha256 }]],
+      ['duplicate titan.a anchor', [
+        { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 },
+        { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 },
+      ]],
+    ];
+    for (const [label, emitted] of badCases) {
+      let threw = false;
+      try {
+        verifyEmittedProviders(emitted, toolchain.sdkArchiveSha256, probeManifest);
+      } catch (error) {
+        threw = error instanceof ToolchainError;
+      }
+      if (!threw) fail(`negative link-digest probe (${label}) did not fail closed with ToolchainError`);
+    }
+    // Positive pack-time CUI compile + link probe through real titanc.wasm + YoWASP clang/lld + wasm-opt.
+    const cuiCat = await loadProviderCatalog(assetSource, 'cui');
+    const compiler = await openCompiler(assetSource, { providers: [cuiCat] });
+    try {
+      const builder = new Builder(compiler, 'pack-probe-cui', null, probeManifest);
+      const probeFiles = {
+        'main.titan': 'local cui = import "cui"\nfunction main(_args: {string}): integer\n  const c = cui.rgb(0x112233)\n  if c ~= 0 and #cui.VERSION > 0 then return 0 end\n  return 1\nend\n',
+      };
+      const built = await builder.build(probeFiles, toolchain);
+      if (!built.providers?.includes('cui') || built.image.wasm.length === 0) {
+        fail('pack-time CUI positive probe did not link cui.a cleanly');
+      }
+      // Verify link() rejects a tampered extra archive before invoking wasm-ld.
+      const emitted = compiler.emit_c(probeFiles, '0'.repeat(64));
+      let linkThrew = false;
+      try {
+        await toolchain.link(new Uint8Array(0), [], emitted.providers, [
+          { id: 'cui', name: 'cui.a', bytes: new Uint8Array(4), sha256: badHex },
+        ]);
+      } catch (error) {
+        linkThrew = error instanceof ToolchainError;
+      }
+      if (!linkThrew) fail('negative mounted-archive digest probe did not fail closed before wasm-ld');
+    } finally {
+      compiler.dispose();
+    }
+  }
 }
 
 async function loadAdaptedLlvm(staging, assets) {
-  for (const name of ['llvm.mjs', 'wasm-opt.mjs']) fs.writeFileSync(path.join(staging, name), assets.get(name).bytes);
+  for (const name of ['llvm.mjs', 'wasm-opt.mjs', 'titanc.mjs']) {
+    if (assets.has(name)) fs.writeFileSync(path.join(staging, name), assets.get(name).bytes);
+  }
   const llvm = await import(pathToFileURL(path.join(staging, 'llvm.mjs')).href);
   llvm.provideResources({
     modules: async () => Object.fromEntries(await Promise.all(LLVM_CORE_MODULES.map(async name =>
@@ -647,6 +738,97 @@ async function pack(options) {
   add('vendor/three.module.js', 2, threeModule);
   add('vendor/three.core.js', 2, read(path.join(three, 'build', 'three.core.js')));
   add('vendor/three.LICENSE.txt', 2, read(path.join(three, 'LICENSE')));
+  const sdkSqliteSha256 = sha256(assets.get('titan-sqlite3-service.wasm').bytes);
+  const sdkStorageWorkerSha256 = sha256(assets.get('titan-storage-worker.mjs').bytes);
+  const sourcesJson = readJson(path.join(ROOT, 'sources.json'));
+
+  let providers;
+  const cuiProviderDir = options['cui-provider'] ? path.resolve(options['cui-provider']) : null;
+  const cuiCheckoutDir = (options['cui-dir'] ?? process.env.TITAN_CUI_DIR)
+    ? path.resolve(options['cui-dir'] ?? process.env.TITAN_CUI_DIR)
+    : null;
+  if (cuiProviderDir || options['cui-dir']) {
+    if (!cuiProviderDir || !cuiCheckoutDir) {
+      fail('--cui-provider and --cui-dir (or TITAN_CUI_DIR) must be provided together');
+    }
+    const cuiRepo = options['cui-repo'] ?? sourcesJson.titanCui?.repo ?? ALLOWED_CUI_REPO;
+    if (cuiRepo !== ALLOWED_CUI_REPO) fail(`unsupported --cui-repo ${cuiRepo} (only ${ALLOWED_CUI_REPO} allowed)`);
+    const cuiRevision = options['cui-revision'] ?? sourcesJson.titanCui?.sha;
+    if (typeof cuiRevision !== 'string' || !HEX40.test(cuiRevision)) {
+      fail(`--cui-revision must be a 40-hex lowercase commit SHA (got ${String(cuiRevision)})`);
+    }
+    const cuiVersion = sourcesJson.titanCui?.version ?? '0.1.0';
+    verifyCleanCuiCheckout(cuiCheckoutDir, cuiRevision);
+    const cuiLockRaw = read(path.join(cuiProviderDir, 'cui.lock.json'));
+    const cuiLockWrapper = JSON.parse(new TextDecoder().decode(cuiLockRaw));
+    if (!cuiLockWrapper || typeof cuiLockWrapper !== 'object' || Array.isArray(cuiLockWrapper) ||
+        !cuiLockWrapper.lock || typeof cuiLockWrapper.lock !== 'object' || Array.isArray(cuiLockWrapper.lock)) {
+      fail('cui.lock.json must contain a nested lock object');
+    }
+    const lock = cuiLockWrapper.lock;
+    if (lock.name !== 'cui.a' || lock.build_profile !== 'validation' || lock.abi !== '2' || lock.series !== '0.6') {
+      fail(`unexpected cui.lock.json identity (${lock.name}/${lock.build_profile}/abi=${lock.abi}/series=${lock.series})`);
+    }
+    const cuiCatalogRaw = read(path.join(cuiProviderDir, 'cui_catalog.bin'));
+    const cuiCatalogSha = sha256(cuiCatalogRaw);
+    if (cuiLockWrapper.catalog && (cuiLockWrapper.catalog.path !== 'cui_catalog.bin' || cuiLockWrapper.catalog.bytes !== cuiCatalogRaw.length)) {
+      fail(`cui_catalog.bin (${cuiCatalogRaw.length} B) does not match cui.lock.json catalog metadata`);
+    }
+    if (cuiCatalogSha !== lock.catalog_sha256) {
+      fail(`cui_catalog.bin (${cuiCatalogSha}) does not match cui.lock.json (${lock.catalog_sha256})`);
+    }
+    const cuiArchiveGz = read(path.join(cuiProviderDir, 'cui.a.gz'));
+    let cuiArchiveRaw;
+    try {
+      cuiArchiveRaw = new Uint8Array(zlib.gunzipSync(cuiArchiveGz, { maxOutputLength: MAX_DECODED_BYTES }));
+    } catch (error) {
+      fail(`cannot gunzip cui.a.gz: ${error.message}`);
+    }
+    if (cuiLockWrapper.archive && (cuiLockWrapper.archive.path !== 'cui.a.gz' || cuiLockWrapper.archive.encoding !== 'gzip' ||
+        cuiLockWrapper.archive.bytes !== cuiArchiveRaw.length)) {
+      fail(`cui.a.gz decoded (${cuiArchiveRaw.length} B) does not match cui.lock.json archive metadata`);
+    }
+    const cuiArchiveSha = sha256(cuiArchiveRaw);
+    if (cuiArchiveSha !== lock.archive_sha256) {
+      fail(`cui.a.gz decoded payload (${cuiArchiveSha}) does not match cui.lock.json (${lock.archive_sha256})`);
+    }
+    add('providers/cui/cui.lock.json', 1, cuiLockRaw);
+    add('providers/cui/cui_catalog.bin', 1, cuiCatalogRaw);
+    add('providers/cui/cui.a', 2, cuiArchiveRaw);
+    for (const [srcName, assetPath] of CUI_BINDING_FILES) {
+      add(assetPath, 2, read(path.join(cuiCheckoutDir, 'gen', 'browser', srcName)));
+    }
+    const cuiNoticesText = CUI_NOTICE_FILES.map(([rel, label]) => {
+      const body = new TextDecoder().decode(read(path.join(cuiCheckoutDir, rel))).trimEnd();
+      return `${'='.repeat(78)}\n${label}\n${'='.repeat(78)}\n\n${body}\n`;
+    }).join('\n');
+    add('licenses/cui-NOTICES.txt', 2, text.encode(cuiNoticesText));
+    providers = {
+      cui: {
+        id: 'cui',
+        repo: cuiRepo,
+        revision: cuiRevision,
+        version: cuiVersion,
+        archiveName: 'cui.a',
+        lockPath: 'providers/cui/cui.lock.json',
+        catalogPath: 'providers/cui/cui_catalog.bin',
+        archivePath: 'providers/cui/cui.a',
+        archiveSha256: cuiArchiveSha,
+        catalogSha256: cuiCatalogSha,
+        bindings: {
+          base: 'providers/cui/cui.bindings.mjs',
+          panel: 'providers/cui/cui-panel.bindings.mjs',
+          webgl: 'providers/cui/cui-webgl.bindings.mjs',
+          hud: 'providers/cui/cui-hud.bindings.mjs',
+        },
+        noticesPath: 'licenses/cui-NOTICES.txt',
+      },
+    };
+  }
+
+  const baseVersion = options.version ?? sourcesJson.playground?.version;
+  const versionId = options.preview ? `${baseVersion}-preview-${randomBytes(4).toString('hex')}` : baseVersion;
+  if (!isValidVersionId(versionId)) fail(`invalid playground version ${JSON.stringify(versionId)}`);
 
   fs.mkdirSync(out, { recursive: true });
   const staging = fs.mkdtempSync(path.join(out, '.staging-'));
@@ -654,7 +836,17 @@ async function pack(options) {
     const llvm = await loadAdaptedLlvm(staging, assets);
     const recipe = await expandRecipe(llvm, linkPlan);
     add('llvm-recipe.json', 2, text.encode(JSON.stringify(recipe, null, 2) + '\n'));
-    await probeToolchain(staging, assets);
+    await probeToolchain(staging, assets, {
+      schema: 2,
+      version: versionId,
+      titanRevision: options['titan-revision'],
+      profile: 'validation',
+      sdkArchiveSha256: providerSha,
+      sdkSqliteSha256,
+      sdkStorageWorkerSha256,
+      ...(providers ? { providers } : {}),
+      assets: [],
+    });
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
@@ -677,13 +869,22 @@ async function pack(options) {
       wireBytes: wire.length,
     };
   });
-  const baseVersion = options.version ?? readJson(path.join(ROOT, 'sources.json')).playground?.version;
-  const versionId = options.preview ? `${baseVersion}-preview-${randomBytes(4).toString('hex')}` : baseVersion;
-  if (!isValidVersionId(versionId)) fail(`invalid playground version ${JSON.stringify(versionId)}`);
-  const manifest = text.encode(JSON.stringify({ schema: 2, version: versionId, titanRevision: options['titan-revision'],
-    profile: 'validation', assets: rows }, null, 2) + '\n');
+  const manifestObj = {
+    schema: 2,
+    version: versionId,
+    titanRevision: options['titan-revision'],
+    profile: 'validation',
+    sdkArchiveSha256: providerSha,
+    sdkSqliteSha256,
+    sdkStorageWorkerSha256,
+    ...(providers ? { providers } : {}),
+    assets: rows,
+  };
+  const manifest = text.encode(JSON.stringify(manifestObj, null, 2) + '\n');
   if (manifest.length >= MAX_WIRE_BYTES) fail(`playground-assets.json reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
   const versionDir = path.join(out, versionId);
+  fs.rmSync(versionDir, { recursive: true, force: true });
+  fs.mkdirSync(versionDir, { recursive: true });
   for (const row of rows) {
     const physical = row.encoding === 'gzip' ? `${row.path}.gz` : row.path;
     const file = path.join(versionDir, physical);
@@ -744,7 +945,9 @@ if (import.meta.main) {
     allowPositionals: true,
     options: {
       'titan-bundle': { type: 'string' }, 'titan-revision': { type: 'string' }, 'wasm-opt': { type: 'string' },
-      'wasi-sdk': { type: 'string' }, out: { type: 'string' }, version: { type: 'string' },
+      'wasi-sdk': { type: 'string' }, 'cui-provider': { type: 'string' }, 'cui-dir': { type: 'string' },
+      'cui-revision': { type: 'string' }, 'cui-repo': { type: 'string' },
+      out: { type: 'string' }, version: { type: 'string' },
       preview: { type: 'boolean' }, 'site-manifest': { type: 'string' }, measure: { type: 'boolean' },
       dir: { type: 'string' }, port: { type: 'string' },
     },
