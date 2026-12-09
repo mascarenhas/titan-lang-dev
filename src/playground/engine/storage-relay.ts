@@ -80,11 +80,11 @@ export async function loadAuthenticatedStorageAssets(assets: AssetSource): Promi
     sha256Hex(sqliteBytes),
   ]);
   if (workerSha256 !== sdkStorageWorkerSha256) {
-    await assets.evict?.(STORAGE_WORKER_ASSET);
+    await assets.evict?.(STORAGE_WORKER_ASSET, workerBytes);
     throw new Error(`${STORAGE_WORKER_ASSET} digest mismatch (${workerSha256} != ${sdkStorageWorkerSha256})`);
   }
   if (sqliteSha256 !== sdkSqliteSha256) {
-    await assets.evict?.(STORAGE_SQLITE_ASSET);
+    await assets.evict?.(STORAGE_SQLITE_ASSET, sqliteBytes);
     throw new Error(`${STORAGE_SQLITE_ASSET} digest mismatch (${sqliteSha256} != ${sdkSqliteSha256})`);
   }
   return { workerBytes, workerSha256, sqliteBytes, sqliteSha256 };
@@ -101,21 +101,36 @@ function isValidFilename(value: unknown): value is string {
     !value.includes('/') && !value.includes('\0') && value !== '.' && value !== '..';
 }
 
-function isValidTimestamp(value: unknown): boolean {
-  if (value === null || value === undefined || typeof value === 'bigint') return true;
-  return typeof value === 'number' && Number.isFinite(value);
+const MAX_UINT64 = 0xffffffffffffffffn;
+
+function stringWireBytes(value: string): number {
+  // Conservative bound covering both UTF-8 (<= 3 B/UTF-16 unit) and UTF-16 (2 B/unit) serialization.
+  return value.length * 3;
+}
+
+function normalizeTimestamp(value: unknown): { ok: true; value: bigint | null } | { ok: false } {
+  if (value === null || value === undefined) return { ok: true, value: null };
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > MAX_UINT64) return { ok: false };
+    return { ok: true, value };
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return { ok: true, value: BigInt(value) };
+  }
+  return { ok: false };
 }
 
 type CanonicalOpResult =
   | { ok: true; op: unknown[]; bytes: number; writeBuffer?: ArrayBuffer }
-  | { ok: false; error: string };
+  | { ok: false; error: string; budgetExceeded?: boolean };
 
 /**
  * Validates one guest op tuple against the released `titan-storage-worker.mjs`
- * schema and canonicalizes it into a clean plain array with exact `.slice()`
- * byte views so oversized backing `ArrayBuffer`s never cross to the worker (`P4C-2`).
+ * schema, checks `remainingBytes` BEFORE copying any byte view, normalizes
+ * timestamps to uint64 bigints, and canonicalizes byte views via exact `.slice()`
+ * so oversized backing `ArrayBuffer`s never cross to the worker (`P4C-2`).
  */
-function validateAndCanonicalizeOp(entry: unknown, maxFileBytes: number): CanonicalOpResult {
+function validateAndCanonicalizeOp(entry: unknown, maxFileBytes: number, remainingBytes: number): CanonicalOpResult {
   if (!Array.isArray(entry) || entry.length < 2) return { ok: false, error: 'storage op must be a tuple' };
   const kind = entry[0];
   if (typeof kind !== 'number' || !Number.isInteger(kind)) {
@@ -141,11 +156,14 @@ function validateAndCanonicalizeOp(entry: unknown, maxFileBytes: number): Canoni
       } else if (target !== null && target !== undefined) {
         return { ok: false, error: 'create op non-symlink target must be null' };
       }
-      if (!isValidTimestamp(mtim)) return { ok: false, error: 'create op timestamp is invalid' };
+      const normMtim = normalizeTimestamp(mtim);
+      if (!normMtim.ok) return { ok: false, error: 'create op timestamp must be a uint64 or null' };
+      const bytes = OP_OVERHEAD_BYTES + stringWireBytes(name) + (canonicalTarget ? stringWireBytes(canonicalTarget) : 0);
+      if (bytes > remainingBytes) return { ok: false, error: 'op exceeds remaining byte budget', budgetExceeded: true };
       return {
         ok: true,
-        op: [OP_CREATE, parentId, name, nodeId, nodeType, canonicalTarget, mtim ?? null],
-        bytes: OP_OVERHEAD_BYTES + name.length + (canonicalTarget?.length ?? 0),
+        op: [OP_CREATE, parentId, name, nodeId, nodeType, canonicalTarget, normMtim.value],
+        bytes,
       };
     }
 
@@ -155,11 +173,9 @@ function validateAndCanonicalizeOp(entry: unknown, maxFileBytes: number): Canoni
       if (!isValidNodeId(parentId) || !isValidFilename(name) || !isValidNodeId(nodeId)) {
         return { ok: false, error: 'link op has invalid node id or filename' };
       }
-      return {
-        ok: true,
-        op: [OP_LINK, parentId, name, nodeId],
-        bytes: OP_OVERHEAD_BYTES + name.length,
-      };
+      const bytes = OP_OVERHEAD_BYTES + stringWireBytes(name);
+      if (bytes > remainingBytes) return { ok: false, error: 'op exceeds remaining byte budget', budgetExceeded: true };
+      return { ok: true, op: [OP_LINK, parentId, name, nodeId], bytes };
     }
 
     case OP_UNLINK: {
@@ -168,11 +184,9 @@ function validateAndCanonicalizeOp(entry: unknown, maxFileBytes: number): Canoni
       if (!isValidNodeId(parentId) || !isValidFilename(name) || !isValidNodeId(nodeId)) {
         return { ok: false, error: 'unlink op has invalid node id or filename' };
       }
-      return {
-        ok: true,
-        op: [OP_UNLINK, parentId, name, nodeId],
-        bytes: OP_OVERHEAD_BYTES + name.length,
-      };
+      const bytes = OP_OVERHEAD_BYTES + stringWireBytes(name);
+      if (bytes > remainingBytes) return { ok: false, error: 'op exceeds remaining byte budget', budgetExceeded: true };
+      return { ok: true, op: [OP_UNLINK, parentId, name, nodeId], bytes };
     }
 
     case OP_RENAME: {
@@ -182,11 +196,9 @@ function validateAndCanonicalizeOp(entry: unknown, maxFileBytes: number): Canoni
           !isValidNodeId(toId) || !isValidFilename(toName) || !isValidNodeId(nodeId)) {
         return { ok: false, error: 'rename op has invalid node id or filename' };
       }
-      return {
-        ok: true,
-        op: [OP_RENAME, fromId, fromName, toId, toName, nodeId],
-        bytes: OP_OVERHEAD_BYTES + fromName.length + toName.length,
-      };
+      const bytes = OP_OVERHEAD_BYTES + stringWireBytes(fromName) + stringWireBytes(toName);
+      if (bytes > remainingBytes) return { ok: false, error: 'op exceeds remaining byte budget', budgetExceeded: true };
+      return { ok: true, op: [OP_RENAME, fromId, fromName, toId, toName, nodeId], bytes };
     }
 
     case OP_WRITE: {
@@ -200,11 +212,14 @@ function validateAndCanonicalizeOp(entry: unknown, maxFileBytes: number): Canoni
       if (data.byteLength > maxFileBytes || offset > maxFileBytes - data.byteLength) {
         return { ok: false, error: `write op extent exceeds per-file limit (${maxFileBytes} bytes)` };
       }
+      const bytes = OP_OVERHEAD_BYTES + data.byteLength;
+      // Check remaining message/in-flight capacity BEFORE allocating `.slice()` (`P4C-2`).
+      if (bytes > remainingBytes) return { ok: false, error: 'op exceeds remaining byte budget', budgetExceeded: true };
       const exact = data.slice();
       return {
         ok: true,
         op: [OP_WRITE, nodeId, offset, exact],
-        bytes: OP_OVERHEAD_BYTES + exact.byteLength,
+        bytes,
         writeBuffer: exact.buffer,
       };
     }
@@ -216,38 +231,38 @@ function validateAndCanonicalizeOp(entry: unknown, maxFileBytes: number): Canoni
       if (typeof newSize !== 'number' || !Number.isSafeInteger(newSize) || newSize < 0 || newSize > maxFileBytes) {
         return { ok: false, error: `resize op size exceeds per-file limit (${maxFileBytes} bytes)` };
       }
-      return {
-        ok: true,
-        op: [OP_RESIZE, nodeId, newSize],
-        bytes: OP_OVERHEAD_BYTES,
-      };
+      if (OP_OVERHEAD_BYTES > remainingBytes) return { ok: false, error: 'op exceeds remaining byte budget', budgetExceeded: true };
+      return { ok: true, op: [OP_RESIZE, nodeId, newSize], bytes: OP_OVERHEAD_BYTES };
     }
 
     case OP_TIMES: {
       if (entry.length !== 4) return { ok: false, error: 'times op must have 4 elements' };
       const [, nodeId, atim, mtim] = entry;
-      if (!isValidNodeId(nodeId) || !isValidTimestamp(atim) || !isValidTimestamp(mtim)) {
-        return { ok: false, error: 'times op has invalid node id or timestamp' };
+      if (!isValidNodeId(nodeId)) return { ok: false, error: 'times op has invalid node id' };
+      const normAtim = normalizeTimestamp(atim);
+      const normMtim = normalizeTimestamp(mtim);
+      if (!normAtim.ok || !normMtim.ok) {
+        return { ok: false, error: 'times op timestamps must be uint64 or null' };
       }
-      return {
-        ok: true,
-        op: [OP_TIMES, nodeId, atim ?? null, mtim ?? null],
-        bytes: OP_OVERHEAD_BYTES,
-      };
+      if (OP_OVERHEAD_BYTES > remainingBytes) return { ok: false, error: 'op exceeds remaining byte budget', budgetExceeded: true };
+      return { ok: true, op: [OP_TIMES, nodeId, normAtim.value, normMtim.value], bytes: OP_OVERHEAD_BYTES };
     }
 
     case OP_SYNC: {
       if (entry.length !== 2 || !isValidNodeId(entry[1])) return { ok: false, error: 'sync op must be [8, nodeId]' };
+      if (OP_OVERHEAD_BYTES > remainingBytes) return { ok: false, error: 'op exceeds remaining byte budget', budgetExceeded: true };
       return { ok: true, op: [OP_SYNC, entry[1]], bytes: OP_OVERHEAD_BYTES };
     }
 
     case OP_HOLD: {
       if (entry.length !== 2 || !isValidNodeId(entry[1])) return { ok: false, error: 'hold op must be [9, nodeId]' };
+      if (OP_OVERHEAD_BYTES > remainingBytes) return { ok: false, error: 'op exceeds remaining byte budget', budgetExceeded: true };
       return { ok: true, op: [OP_HOLD, entry[1]], bytes: OP_OVERHEAD_BYTES };
     }
 
     case OP_RELEASE: {
       if (entry.length !== 2 || !isValidNodeId(entry[1])) return { ok: false, error: 'release op must be [10, nodeId]' };
+      if (OP_OVERHEAD_BYTES > remainingBytes) return { ok: false, error: 'op exceeds remaining byte budget', budgetExceeded: true };
       return { ok: true, op: [OP_RELEASE, entry[1]], bytes: OP_OVERHEAD_BYTES };
     }
 
@@ -517,12 +532,12 @@ export class StorageRelay {
           this.failFatal('init requires a positive integer RPC id');
           return;
         }
-        if (this._phase !== 'IDLE') {
-          this.rejectRpc(msg.id, 'InvalidStateError', `storage init rejected in phase ${this._phase}`);
-          return;
-        }
         if (this.pending.has(msg.id)) {
           this.failFatal(`duplicate in-flight RPC id ${msg.id}`);
+          return;
+        }
+        if (this._phase !== 'IDLE') {
+          this.rejectRpc(msg.id, 'InvalidStateError', `storage init rejected in phase ${this._phase}`);
           return;
         }
         if (!isValidNodeId(msg.root)) {
@@ -550,16 +565,17 @@ export class StorageRelay {
         const transferBuffers: ArrayBuffer[] = [];
         let baseBytes = 0;
         for (const entry of msg.base) {
-          const res = validateAndCanonicalizeOp(entry, this.limits.maxFileBytes);
+          const remaining = this.limits.maxMessageBytes - baseBytes;
+          const res = validateAndCanonicalizeOp(entry, this.limits.maxFileBytes, remaining);
           if (!res.ok) {
-            this.rejectRpc(msg.id, 'TypeError', `invalid init base op: ${res.error}`);
+            this.rejectRpc(
+              msg.id,
+              res.budgetExceeded ? 'RangeError' : 'TypeError',
+              res.budgetExceeded ? `init base exceeds ${this.limits.maxMessageBytes} bytes` : `invalid init base op: ${res.error}`,
+            );
             return;
           }
           baseBytes += res.bytes;
-          if (baseBytes > this.limits.maxMessageBytes) {
-            this.rejectRpc(msg.id, 'RangeError', `init base exceeds ${this.limits.maxMessageBytes} bytes`);
-            return;
-          }
           canonicalBase.push(res.op);
           if (res.writeBuffer) transferBuffers.push(res.writeBuffer);
         }
@@ -602,6 +618,10 @@ export class StorageRelay {
           this.failFatal(`storage ops rejected in phase ${this._phase}`);
           return;
         }
+        if (this.pendingOps.length >= this.limits.maxInFlightOpsBatches) {
+          this.failFatal(`in-flight storage ops batch limit (${this.limits.maxInFlightOpsBatches}) exceeded`);
+          return;
+        }
         if (!Array.isArray(msg.ops) || msg.ops.length > this.limits.maxOpsPerBatch) {
           this.failFatal(`ops batch must contain at most ${this.limits.maxOpsPerBatch} entries`);
           return;
@@ -610,26 +630,23 @@ export class StorageRelay {
         const transferBuffers: ArrayBuffer[] = [];
         let batchBytes = 0;
         for (const entry of msg.ops) {
-          const res = validateAndCanonicalizeOp(entry, this.limits.maxFileBytes);
+          const msgRemaining = this.limits.maxMessageBytes - batchBytes;
+          const inFlightRemaining = this.limits.maxInFlightOpsBytes - this.pendingOpsBytes - batchBytes;
+          const remaining = Math.min(msgRemaining, inFlightRemaining);
+          const res = validateAndCanonicalizeOp(entry, this.limits.maxFileBytes, remaining);
           if (!res.ok) {
-            this.failFatal(`storage ops rejected: ${res.error}`);
+            this.failFatal(
+              res.budgetExceeded
+                ? (inFlightRemaining < msgRemaining
+                  ? `in-flight storage ops byte limit (${this.limits.maxInFlightOpsBytes} bytes) exceeded`
+                  : `ops batch exceeds ${this.limits.maxMessageBytes} bytes`)
+                : `storage ops rejected: ${res.error}`,
+            );
             return;
           }
           batchBytes += res.bytes;
-          if (batchBytes > this.limits.maxMessageBytes) {
-            this.failFatal(`ops batch exceeds ${this.limits.maxMessageBytes} bytes`);
-            return;
-          }
           canonicalOps.push(res.op);
           if (res.writeBuffer) transferBuffers.push(res.writeBuffer);
-        }
-        if (this.pendingOps.length >= this.limits.maxInFlightOpsBatches) {
-          this.failFatal(`in-flight storage ops batch limit (${this.limits.maxInFlightOpsBatches}) exceeded`);
-          return;
-        }
-        if (this.pendingOpsBytes + batchBytes > this.limits.maxInFlightOpsBytes) {
-          this.failFatal(`in-flight storage ops byte limit (${this.limits.maxInFlightOpsBytes} bytes) exceeded`);
-          return;
         }
         this.nextOpSeq += canonicalOps.length;
         this.pendingOps.push({ endSeq: this.nextOpSeq, bytes: batchBytes });
@@ -647,12 +664,12 @@ export class StorageRelay {
           this.failFatal('sync requires a positive integer RPC id');
           return;
         }
-        if (this._phase !== 'READY' || !this.worker) {
-          this.rejectRpc(msg.id, 'InvalidStateError', `storage sync rejected in phase ${this._phase}`);
-          return;
-        }
         if (this.pending.has(msg.id)) {
           this.failFatal(`duplicate in-flight RPC id ${msg.id}`);
+          return;
+        }
+        if (this._phase !== 'READY' || !this.worker) {
+          this.rejectRpc(msg.id, 'InvalidStateError', `storage sync rejected in phase ${this._phase}`);
           return;
         }
         if (this.pending.size >= this.limits.maxInflightRpcs) {
@@ -677,12 +694,12 @@ export class StorageRelay {
           this.failFatal('sql requires a positive integer RPC id');
           return;
         }
-        if (this._phase !== 'READY' || !this.worker) {
-          this.rejectRpc(msg.id, 'InvalidStateError', `storage sql rejected in phase ${this._phase}`);
-          return;
-        }
         if (this.pending.has(msg.id)) {
           this.failFatal(`duplicate in-flight RPC id ${msg.id}`);
+          return;
+        }
+        if (this._phase !== 'READY' || !this.worker) {
+          this.rejectRpc(msg.id, 'InvalidStateError', `storage sql rejected in phase ${this._phase}`);
           return;
         }
         if (this.pending.size >= this.limits.maxInflightRpcs) {
@@ -723,13 +740,13 @@ export class StorageRelay {
           this.failFatal('dispose requires a positive integer RPC id');
           return;
         }
+        if (this.pending.has(msg.id)) {
+          this.failFatal(`duplicate in-flight RPC id ${msg.id}`);
+          return;
+        }
         // Addendum A3.3: admit `dispose` at most once (only in STARTING or READY).
         if (this.disposeId !== null || (this._phase !== 'STARTING' && this._phase !== 'READY') || !this.worker) {
           this.rejectRpc(msg.id, 'InvalidStateError', `storage dispose rejected in phase ${this._phase}`);
-          return;
-        }
-        if (this.pending.has(msg.id)) {
-          this.failFatal(`duplicate in-flight RPC id ${msg.id}`);
           return;
         }
         this._phase = 'DISPOSING';

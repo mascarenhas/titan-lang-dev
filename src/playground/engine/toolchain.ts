@@ -25,7 +25,7 @@ export interface AssetSource {
   readonly manifest?: PlaygroundManifest;
   bytes(path: string): Promise<Uint8Array>;
   sha256?(path: string): Promise<string>;
-  evict?(path: string): Promise<void>;
+  evict?(path: string, expectedBytes?: Uint8Array): Promise<void>;
   wasmModule(path: string): Promise<WebAssembly.Module>;
   importModule(path: string): Promise<Record<string, unknown>>;
 }
@@ -67,11 +67,11 @@ export interface ProviderCatalogInput {
   catalog: Uint8Array;
 }
 
-export interface ProviderArchiveInput {
-  id: ProviderId;
-  name: string;
-  bytes: Uint8Array;
-  sha256: string;
+/** Opaque frozen handle to a provider archive authenticated and privately owned by one `Toolchain` (`P4C-5`). */
+export interface VerifiedProviderArchive {
+  readonly id: ProviderId;
+  readonly name: string;
+  readonly sha256: string;
 }
 
 export interface Tier1Assets {
@@ -158,20 +158,20 @@ export async function loadProviderCatalog(assets: AssetSource, id: ProviderId): 
   ]);
   const catalogSha = await hashPayload(catalog);
   if (catalogSha !== desc.catalogSha256) {
-    await assets.evict?.(desc.catalogPath);
+    await assets.evict?.(desc.catalogPath, catalog);
     throw new ToolchainError(`${desc.catalogPath} digest mismatch (${catalogSha} != ${desc.catalogSha256})`);
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(new TextDecoder().decode(lockBytes));
   } catch (error) {
-    await assets.evict?.(desc.lockPath);
+    await assets.evict?.(desc.lockPath, lockBytes);
     throw new ToolchainError(`${desc.lockPath} is not valid JSON (${error instanceof Error ? error.message : String(error)})`);
   }
   const wrapper = parsed as { lock?: unknown } | null;
   if (!wrapper || typeof wrapper !== 'object' || Array.isArray(wrapper) ||
       !wrapper.lock || typeof wrapper.lock !== 'object' || Array.isArray(wrapper.lock)) {
-    await assets.evict?.(desc.lockPath);
+    await assets.evict?.(desc.lockPath, lockBytes);
     throw new ToolchainError(`${desc.lockPath} must contain a nested lock object`);
   }
   const rawLock = wrapper.lock as Record<string, unknown>;
@@ -179,14 +179,14 @@ export async function loadProviderCatalog(assets: AssetSource, id: ProviderId): 
   for (const key of LOCK_FIELDS) {
     const val = rawLock[key];
     if (typeof val !== 'string' || !val) {
-      await assets.evict?.(desc.lockPath);
+      await assets.evict?.(desc.lockPath, lockBytes);
       throw new ToolchainError(`${desc.lockPath} lock.${key} must be a non-empty string`);
     }
     lock[key] = val;
   }
   if (lock.name !== desc.archiveName || lock.archive_sha256 !== desc.archiveSha256 ||
       lock.catalog_sha256 !== desc.catalogSha256) {
-    await assets.evict?.(desc.lockPath);
+    await assets.evict?.(desc.lockPath, lockBytes);
     throw new ToolchainError(`${desc.lockPath} does not match manifest provider descriptor for '${id}'`);
   }
   return { lock, catalog };
@@ -498,10 +498,12 @@ export class Toolchain {
   private sqlSources: Promise<{ sql: string; sqlite: Uint8Array }> | null = null;
   private processSource: Promise<string> | null = null;
   private threadsSource: Promise<string> | null = null;
-  private readonly providerArchives = new Map<ProviderId, Promise<ProviderArchiveInput>>();
-  /** Authenticated byte-identity bindings for extra provider archives (`P4C-5`). */
-  private readonly verifiedArchiveBytes = new WeakMap<Uint8Array, string>();
-  /** Text of the SDK's `titan-wasm-factory.mjs` and `titan-browser.mjs`, for embedding. */
+  private readonly providerArchives = new Map<ProviderId, Promise<VerifiedProviderArchive>>();
+  /** Private verified archive records keyed strictly by opaque handles issued by this `Toolchain` (`P4C-5`). */
+  private readonly verifiedArchiveRecords = new WeakMap<
+    VerifiedProviderArchive,
+    { id: ProviderId; name: string; sha256: string; bytes: Uint8Array }
+  >();
   readonly factory: string;
   readonly loader: string;
   /** Memoized SHA-256 of the mounted SDK `titan.a` archive (computed once per open, A1). */
@@ -549,11 +551,12 @@ export class Toolchain {
     if (typeof createWasmOpt !== 'function') throw new ToolchainError('wasm-opt.mjs exports no module factory');
     // The entry points of the two packed modules, checked above.
     const llvm = { runLLVM, provideResources } as Llvm;
+    const privateArchives = archives.map(buf => buf.slice());
     const archiveTree: Tree = Object.create(null);
-    recipe.archives.names.forEach((name, index) => { archiveTree[name] = archives[index]; });
-    const sdkArchiveSha256 = await hashPayload(archives[0]);
+    recipe.archives.names.forEach((name, index) => { archiveTree[name] = privateArchives[index]; });
+    const sdkArchiveSha256 = await hashPayload(privateArchives[0]);
     if (assets.manifest?.sdkArchiveSha256 && sdkArchiveSha256 !== assets.manifest.sdkArchiveSha256) {
-      await assets.evict?.('titan.a');
+      await assets.evict?.('titan.a', archives[0]);
       throw new ToolchainError(`titan.a digest mismatch (${sdkArchiveSha256} != ${assets.manifest.sdkArchiveSha256})`);
     }
     const sdkAnchor = recipe.archives.sdkAnchor ?? `${recipe.archives.mount}/titan.a`;
@@ -583,20 +586,25 @@ export class Toolchain {
     }, assets, factory, loader, sdkArchiveSha256);
   }
 
-  /** Lazily loads, authenticates, and memoizes one extra provider archive by byte identity (A1, `P4C-5`). */
-  loadProviderArchive(id: ProviderId): Promise<ProviderArchiveInput> {
+  /**
+   * Lazily loads, snapshots privately, authenticates, and memoizes one extra provider archive (A1, `P4C-5`).
+   * Returns an opaque frozen handle; the verified archive bytes remain private to this `Toolchain`.
+   */
+  loadProviderArchive(id: ProviderId): Promise<VerifiedProviderArchive> {
     let cached = this.providerArchives.get(id);
     if (!cached) {
       const desc = this.assets.manifest?.providers?.[id];
       if (!desc) return Promise.reject(new ToolchainError(`playground manifest does not declare provider '${id}'`));
-      const pending = this.assets.bytes(desc.archivePath).then(async bytes => {
-        const digest = await hashPayload(bytes);
+      const pending = this.assets.bytes(desc.archivePath).then(async loaded => {
+        const privateBytes = loaded.slice();
+        const digest = await hashPayload(privateBytes);
         if (digest !== desc.archiveSha256) {
-          await this.assets.evict?.(desc.archivePath);
+          await this.assets.evict?.(desc.archivePath, loaded);
           throw new ToolchainError(`${desc.archivePath} digest mismatch (${digest} != ${desc.archiveSha256})`);
         }
-        this.verifiedArchiveBytes.set(bytes, digest);
-        return Object.freeze({ id, name: desc.archiveName, bytes, sha256: digest });
+        const handle: VerifiedProviderArchive = Object.freeze({ id, name: desc.archiveName, sha256: digest });
+        this.verifiedArchiveRecords.set(handle, { id, name: desc.archiveName, sha256: digest, bytes: privateBytes });
+        return handle;
       });
       this.providerArchives.set(id, pending);
       pending.catch(() => {
@@ -638,36 +646,40 @@ export class Toolchain {
   /**
    * Links the entry and unit objects with the SDK archives and any toolchain-authenticated
    * extra provider archives spliced in exact emitted dependency order (`P4D-1`, `P4C-5`).
-   * `emittedProviders` is mandatory and mounted extra archive bytes must carry this
-   * Toolchain's byte-identity verification (caller-supplied digest labels are never trusted).
+   * `emittedProviders` is mandatory and mounted extra archives must be opaque handles
+   * issued by this `Toolchain`; only the internal private verified bytes are mounted.
    */
   async link(
     entry: Uint8Array,
     units: Uint8Array[],
     emittedProviders: readonly EmittedProvider[],
-    extraArchives: readonly ProviderArchiveInput[] = [],
+    extraArchives: readonly VerifiedProviderArchive[] = [],
   ): Promise<Uint8Array> {
     const { recipe, archives, sdkAnchor } = this.parts;
     const p = recipe.placeholders;
     const plan = verifyEmittedProviders(emittedProviders, this.sdkArchiveSha256, this.assets.manifest);
-    const extraByName = new Map<string, ProviderArchiveInput>();
-    for (const extra of extraArchives) extraByName.set(extra.name, extra);
+    const extraByName = new Map<string, { id: ProviderId; name: string; sha256: string; bytes: Uint8Array }>();
+    for (const handle of extraArchives) {
+      const record = this.verifiedArchiveRecords.get(handle);
+      if (!record) {
+        throw new ToolchainError(
+          `mounted provider archive '${handle?.name ?? 'unknown'}' handle was not authenticated by this Toolchain`,
+        );
+      }
+      extraByName.set(record.name, record);
+    }
     const mountedArchives: Tree = plan.extraIds.length > 0
       ? (Object.assign(Object.create(null), archives) as Tree)
       : archives;
     for (const name of plan.orderedNames) {
       if (name === 'titan.a') continue;
-      const mounted = extraByName.get(name);
-      if (!mounted) throw new ToolchainError(`missing mounted provider archive '${name}' before wasm-ld`);
+      const record = extraByName.get(name);
+      if (!record) throw new ToolchainError(`missing mounted provider archive '${name}' before wasm-ld`);
       const expected = plan.expectedByName.get(name);
-      const authenticatedDigest = this.verifiedArchiveBytes.get(mounted.bytes);
-      if (!authenticatedDigest) {
-        throw new ToolchainError(`mounted provider archive '${name}' bytes were not authenticated by this Toolchain`);
+      if (record.sha256 !== expected) {
+        throw new ToolchainError(`mounted ${name} authenticated digest ${record.sha256} does not match emitted ${expected}`);
       }
-      if (authenticatedDigest !== expected) {
-        throw new ToolchainError(`mounted ${name} authenticated digest ${authenticatedDigest} does not match emitted ${expected}`);
-      }
-      mountedArchives[name] = mounted.bytes;
+      mountedArchives[name] = record.bytes;
     }
     const archiveOrder = plan.orderedNames.map(name => `${recipe.archives.mount}/${name}`);
     const objects: Tree = Object.create(null);
@@ -960,7 +972,7 @@ export class Builder {
         : Promise.resolve(new Map<string, Uint8Array>());
       const archiveTask = linkPlan.extraIds.length > 0
         ? Promise.all(linkPlan.extraIds.map(id => toolchain.loadProviderArchive(id)))
-        : Promise.resolve<ProviderArchiveInput[]>([]);
+        : Promise.resolve<VerifiedProviderArchive[]>([]);
       const [compileSettled, archiveSettled] = await Promise.allSettled([compileTask, archiveTask]);
       checkCancelled();
       if (compileSettled.status === 'rejected') throw compileSettled.reason;

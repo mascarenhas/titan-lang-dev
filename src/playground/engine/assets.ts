@@ -243,6 +243,7 @@ export class AssetManager implements AssetSource {
   private readonly digests = new Map<string, Promise<string>>();
   private generation = 0;
   private readonly pathEpoch = new Map<string, number>();
+  private readonly payloadOwners = new WeakMap<Uint8Array, { path: string; generation: number; pathEpoch: number }>();
   private cache: Promise<Cache | null>;
   private readonly base: string;
   private onProgress: (event: Progress) => void;
@@ -337,6 +338,7 @@ export class AssetManager implements AssetSource {
         stored = new Uint8Array(0);
       }
       if (stored && stored.length === row.bytes) {
+        this.payloadOwners.set(stored, { path: row.path, generation: startGen, pathEpoch: startPathEpoch });
         if (isCurrent()) {
           this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
         }
@@ -378,6 +380,7 @@ export class AssetManager implements AssetSource {
         return cache.put(cacheKey, new Response(decoded as Uint8Array<ArrayBuffer>, { headers: { 'Content-Type': row.mime } }));
       });
     }
+    this.payloadOwners.set(decoded, { path: row.path, generation: startGen, pathEpoch: startPathEpoch });
     return decoded;
   }
 
@@ -467,9 +470,23 @@ export class AssetManager implements AssetSource {
     }
   }
 
-  /** Evicts one corrupt or mismatched entry from memory and Cache Storage without wiping healthy assets. */
-  async evict(path: string): Promise<void> {
-    this.pathEpoch.set(path, (this.pathEpoch.get(path) ?? 0) + 1);
+  /**
+   * Evicts one corrupt or mismatched entry from memory and Cache Storage without wiping healthy assets.
+   * When `expectedBytes` is provided (`P4C-4`), eviction proceeds ONLY if those bytes belong to the
+   * current `(generation, pathEpoch)` of `path`, so a late verifier from an older generation can
+   * never evict a healthy replacement.
+   */
+  async evict(path: string, expectedBytes?: Uint8Array): Promise<void> {
+    if (expectedBytes !== undefined) {
+      const owner = this.payloadOwners.get(expectedBytes);
+      if (!owner || owner.path !== path || owner.generation !== this.generation ||
+          owner.pathEpoch !== (this.pathEpoch.get(path) ?? 0)) {
+        return;
+      }
+    }
+    const evictGen = this.generation;
+    const nextEpoch = (this.pathEpoch.get(path) ?? 0) + 1;
+    this.pathEpoch.set(path, nextEpoch);
     this.payloads.delete(path);
     this.settledPayloads.delete(path);
     this.modules.delete(path);
@@ -477,7 +494,12 @@ export class AssetManager implements AssetSource {
     this.digests.delete(path);
     if (!this.rows.has(path)) return;
     const cacheKey = this.cacheUrl(path);
-    await this.cached(cache => cache.delete(cacheKey));
+    await this.cached(cache => {
+      if (this.generation !== evictGen || (this.pathEpoch.get(path) ?? 0) !== nextEpoch || this.settledPayloads.has(path)) {
+        return Promise.resolve(false);
+      }
+      return cache.delete(cacheKey);
+    });
   }
 
   /** Drops the playground's own Cache Storage buckets and the in-memory copies. */

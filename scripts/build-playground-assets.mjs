@@ -227,7 +227,8 @@ const PLAYGROUND_RELAY_STORAGE_HEAD = `class StorageBackend {
     this.undoable = false;
     this.undos = new WeakMap();
     this.current = undefined;
-    this.index(fileSystem.lookup('/'));
+    this.rootNode = fileSystem.lookup('/');
+    this.index(this.rootNode);
   }
 
   // Adds \`node\` and its subtree, as part of \`mount\` ({root, backend, durable}).
@@ -422,11 +423,30 @@ const PLAYGROUND_RELAY_ADMIT_TO_RENAME = `  // Titan playground relay: enforce p
     this.note([op.create, idOf(parent), name, idOf(node), node.type, node.target ?? null, node.mtim], restore);
   }
 
+  dirContains(root, target) {
+    if (!root || root.type !== 'dir') return false;
+    const pending = [root];
+    const seen = new Set();
+    while (pending.length > 0) {
+      const current = pending.pop();
+      if (current === target) return true;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      for (const name in current.entries) {
+        const child = current.entries[name];
+        if (child?.type === 'dir') pending.push(child);
+      }
+    }
+    return false;
+  }
+
   // A durable mount keeps one name per file, as the OPFS store does.
   linkChild(parent, name, node) {
     this.reap();
     this.check(undefined, parent, node);
     if (this.durable(parent)) throw new FSError(fsErrno.notsup);
+    if (node?.type === 'dir') throw new FSError(fsErrno.perm);
+    if (parent.entries[name]?.type === 'dir') throw new FSError(fsErrno.exist);
     const addsDirEntry = !Object.hasOwn(parent.entries, name);
     this.admitNamespace(0, addsDirEntry ? 1 : 0);
     const restore = this.saved([[parent, name]], [node]);
@@ -451,6 +471,16 @@ const PLAYGROUND_RELAY_ADMIT_TO_RENAME = `  // Titan playground relay: enforce p
   renameChild(from, fromName, to, toName) {
     this.reap();
     const node = from.entries[fromName], replaced = to.entries[toName];
+    if (replaced === node) return;
+    if (node?.type === 'dir' && this.dirContains(node, to)) throw new FSError(fsErrno.inval);
+    if (replaced) {
+      if (node?.type === 'dir') {
+        if (replaced.type !== 'dir') throw new FSError(fsErrno.notdir);
+        if (Object.keys(replaced.entries).length > 0) throw new FSError(fsErrno.notempty);
+      } else if (replaced.type === 'dir') {
+        throw new FSError(fsErrno.isdir);
+      }
+    }
     const size = replaced && replaced !== node ? this.bytes(replaced) : 0;
     this.check(node, from, to);
     if (replaced !== node) this.check(replaced, to);
@@ -517,6 +547,7 @@ const PLAYGROUND_RELAY_INIT_CMD = `  async init({root, base, mounts, limit: boun
         typeof bound === 'number' && Number.isFinite(bound) && bound >= 0 ? bound : relayLimits.maxTotalBytes,
         relayLimits.maxTotalBytes,
       );
+      if (!Array.isArray(base)) throw new TypeError('playground storage relay init.base must be an array');
       storage = new StorageBackend(fileSystem, limit = effectiveLimit, relayLimits);
       storage.unflushed = new Set();
       for (const entry of base) applyOp(storage, entry);
@@ -531,6 +562,201 @@ const RELAY_WORKER_SQL_LIMIT = `    const deltas = storage.journal = [];
     storage.limit = cap;`;
 const PLAYGROUND_RELAY_SQL_LIMIT = `    const deltas = storage.journal = [];
     storage.limit = Math.min(limit, typeof cap === 'number' && Number.isFinite(cap) && cap >= 0 ? cap : limit);`;
+const RELAY_WORKER_APPLY_OP = `function applyOp(storage, entry) {
+  const {nodes} = storage, [kind, a, b, c] = entry;
+  if (kind === op.create || kind === op.link) {
+    // A create names a new node, or one that lost every name (a guest op
+    // redone after a statement replaced it); a node still named elsewhere
+    // was created already. A link names a known node once more.
+    const parent = nodes.get(a), known = nodes.get(c);
+    const fresh = !known || storage.dead.has(known) && !(known.nlink > 0);
+    const node = kind === op.create ? fresh && (known ?? materialize(entry)) : known;
+    if (parent?.type !== 'dir' || !node || parent.entries[b] === node) return;
+    if (parent.entries[b]) unlink(storage, parent, b, parent.entries[b]);
+    if (kind === op.create) storage.createChild(parent, b, node);
+    else storage.linkChild(parent, b, node);
+    parent.entries[b] = node;
+    if (node.type !== 'dir') node.nlink = kind === op.create ? 1 : node.nlink + 1;
+  } else if (kind === op.unlink) {
+    const parent = nodes.get(a), node = nodes.get(c);
+    if (node && parent?.entries[b] === node) unlink(storage, parent, b, node);
+  } else if (kind === op.rename) {
+    const [, , , , toName, id] = entry, from = nodes.get(a), to = nodes.get(c), node = nodes.get(id);
+    if (!node || to?.type !== 'dir' || from?.entries[b] !== node) return;
+    const replaced = to.entries[toName];
+    storage.renameChild(from, b, to, toName);
+    delete from.entries[b];
+    to.entries[toName] = node;
+    if (replaced && replaced !== node && replaced.type !== 'dir') replaced.nlink--;
+  } else if (kind === op.hold || kind === op.release) {
+    // This side's own handle keeps the file's stored bytes while the other
+    // side holds it.
+    const node = nodes.get(a), held = node && storage.remote.get(node);
+    if (kind === op.hold && node?.type === 'file' && !held) {
+      storage.remote.set(node, storage.backend(node).openFile(node, {read: true, write: false}));
+    } else if (kind === op.release && held) {
+      storage.remote.delete(node);
+      held.close();
+      storage.prune(node);
+    }
+  } else if (kind === op.times) {
+    const node = nodes.get(a);
+    if (!node) return;
+    if (b != null) node.atim = b;
+    if (c != null) node.mtim = c;
+  } else if (kind !== op.sync && nodes.get(a)?.type === 'file') {
+    const handle = storage.openFile(nodes.get(a), {read: false, write: true});
+    try {
+      if (kind === op.resize && b !== storage.fileSize(nodes.get(a))) handle.resize(b);
+      // A short write (a full store) fails the op rather than truncating it.
+      for (let at = 0; kind === op.write && at < c.byteLength;) {
+        const written = handle.writeAt(c.subarray(at), b + at);
+        if (written <= 0) throw new FSError(fsErrno.nospc);
+        at += written;
+      }
+    } finally { handle.close(); }
+  }
+}`;
+const PLAYGROUND_RELAY_APPLY_OP = `const RELAY_MAX_UINT64 = 0xffffffffffffffffn;
+function relayValidName(name) {
+  return typeof name === 'string' && name.length > 0 && name.length <= 255 &&
+    !name.includes('/') && !name.includes('\\0') && name !== '.' && name !== '..';
+}
+function relayCheckTimestamp(val, label) {
+  if (val === null || val === undefined) return;
+  if (typeof val !== 'bigint' || val < 0n || val > RELAY_MAX_UINT64) {
+    throw new TypeError(\`playground storage relay \${label} must be a uint64 bigint or null\`);
+  }
+}
+function applyOp(storage, entry) {
+  if (!Array.isArray(entry) || entry.length < 2) {
+    throw new TypeError('playground storage relay op must be an array');
+  }
+  const {nodes, rootNode} = storage, [kind, a, b, c] = entry;
+  if (kind === op.create) {
+    if (entry[4] !== 'dir' && entry[4] !== 'file' && entry[4] !== 'symlink' && entry[4] !== 'character') {
+      throw new TypeError(\`playground storage relay invalid node type \${String(entry[4])}\`);
+    }
+    if (!relayValidName(b)) throw new TypeError('playground storage relay create requires a valid filename');
+    relayCheckTimestamp(entry[6], 'create mtim');
+    const parent = nodes.get(a), known = nodes.get(c);
+    if (!parent || parent.type !== 'dir' || storage.dead.has(parent)) {
+      throw new TypeError('playground storage relay create requires a live directory parent');
+    }
+    if (known === rootNode) {
+      throw new TypeError('playground storage relay forbids re-creating root directory');
+    }
+    if (known && known.type !== entry[4]) {
+      throw new TypeError('playground storage relay forbids changing an existing node type');
+    }
+    if (known && known.type === 'dir') {
+      if (!storage.dead.has(known)) {
+        if (parent.entries[b] === known) return;
+        throw new TypeError('playground storage relay forbids aliasing a live directory');
+      }
+      if (storage.dirContains(known, parent)) {
+        throw new TypeError('playground storage relay forbids creating a directory cycle');
+      }
+    }
+    const fresh = !known || storage.dead.has(known) && !(known.nlink > 0);
+    const node = fresh && (known ?? materialize(entry));
+    if (!node || parent.entries[b] === node) return;
+    if (parent.entries[b]?.type === 'dir') {
+      throw new TypeError('playground storage relay forbids create replacing a directory');
+    }
+    if (parent.entries[b]) unlink(storage, parent, b, parent.entries[b]);
+    storage.createChild(parent, b, node);
+    parent.entries[b] = node;
+    if (node.type !== 'dir') node.nlink = 1;
+  } else if (kind === op.link) {
+    if (!relayValidName(b)) throw new TypeError('playground storage relay link requires a valid filename');
+    const parent = nodes.get(a), node = nodes.get(c);
+    if (!parent || parent.type !== 'dir' || storage.dead.has(parent)) {
+      throw new TypeError('playground storage relay link requires a live directory parent');
+    }
+    if (!node) return;
+    if (node === rootNode || node.type === 'dir') {
+      throw new TypeError('playground storage relay forbids hard-linking directories');
+    }
+    if (parent.entries[b] === node) return;
+    if (parent.entries[b]?.type === 'dir') {
+      throw new TypeError('playground storage relay forbids link replacing a directory');
+    }
+    if (parent.entries[b]) unlink(storage, parent, b, parent.entries[b]);
+    storage.linkChild(parent, b, node);
+    parent.entries[b] = node;
+    node.nlink++;
+  } else if (kind === op.unlink) {
+    if (!relayValidName(b)) throw new TypeError('playground storage relay unlink requires a valid filename');
+    const parent = nodes.get(a), node = nodes.get(c);
+    if (node === rootNode) {
+      throw new TypeError('playground storage relay forbids unlinking root directory');
+    }
+    if (node && parent?.entries[b] === node) unlink(storage, parent, b, node);
+  } else if (kind === op.rename) {
+    const [, , , , toName, id] = entry, from = nodes.get(a), to = nodes.get(c), node = nodes.get(id);
+    if (!relayValidName(b) || !relayValidName(toName)) {
+      throw new TypeError('playground storage relay rename requires valid filenames');
+    }
+    if (node === rootNode) {
+      throw new TypeError('playground storage relay forbids renaming root directory');
+    }
+    if ((from && from.type !== 'dir') || (to && to.type !== 'dir')) {
+      throw new TypeError('playground storage relay rename requires directory parents');
+    }
+    if (!node || !from || !to || from.entries[b] !== node) return;
+    if (storage.dead.has(from) || storage.dead.has(to)) {
+      throw new TypeError('playground storage relay forbids renaming with a dead directory parent');
+    }
+    const replaced = to.entries[toName];
+    if (replaced === node) return;
+    if (node.type === 'dir' && storage.dirContains(node, to)) {
+      throw new TypeError('playground storage relay forbids moving a directory into its own subtree');
+    }
+    if (replaced) {
+      if (node.type === 'dir') {
+        if (replaced.type !== 'dir') {
+          throw new TypeError('playground storage relay forbids replacing a non-directory with a directory');
+        }
+        if (Object.keys(replaced.entries).length > 0) {
+          throw new TypeError('playground storage relay forbids replacing a non-empty directory');
+        }
+      } else if (replaced.type === 'dir') {
+        throw new TypeError('playground storage relay forbids replacing a directory with a non-directory');
+      }
+    }
+    storage.renameChild(from, b, to, toName);
+    delete from.entries[b];
+    to.entries[toName] = node;
+    if (replaced && replaced !== node && replaced.type !== 'dir') replaced.nlink--;
+  } else if (kind === op.hold || kind === op.release) {
+    const node = nodes.get(a), held = node && storage.remote.get(node);
+    if (kind === op.hold && node?.type === 'file' && !held) {
+      storage.remote.set(node, storage.backend(node).openFile(node, {read: true, write: false}));
+    } else if (kind === op.release && held) {
+      storage.remote.delete(node);
+      held.close();
+      storage.prune(node);
+    }
+  } else if (kind === op.times) {
+    relayCheckTimestamp(b, 'times atim');
+    relayCheckTimestamp(c, 'times mtim');
+    const node = nodes.get(a);
+    if (!node) return;
+    if (b != null) node.atim = b;
+    if (c != null) node.mtim = c;
+  } else if (kind !== op.sync && nodes.get(a)?.type === 'file') {
+    const handle = storage.openFile(nodes.get(a), {read: false, write: true});
+    try {
+      if (kind === op.resize && b !== storage.fileSize(nodes.get(a))) handle.resize(b);
+      for (let at = 0; kind === op.write && at < c.byteLength;) {
+        const written = handle.writeAt(c.subarray(at), b + at);
+        if (written <= 0) throw new FSError(fsErrno.nospc);
+        at += written;
+      }
+    } finally { handle.close(); }
+  }
+}`;
 const OWNER_MARKER = '.titan-playground-assets-owner';
 const LLVM_CORE_MODULES = ['llvm.core.wasm', 'llvm.core2.wasm', 'llvm.core3.wasm', 'llvm.core4.wasm'];
 const THREE_VERSION = '0.187.0';
@@ -755,9 +981,97 @@ export function adaptStorageRelayWorker(rawWorkerBytes) {
   let patched = replaceExact(source, RELAY_WORKER_STORAGE_HEAD, PLAYGROUND_RELAY_STORAGE_HEAD, 'StorageBackend constructor/index');
   patched = replaceExact(patched, RELAY_WORKER_BYTES, PLAYGROUND_RELAY_BYTES, 'StorageBackend.bytes');
   patched = replaceExact(patched, RELAY_WORKER_ADMIT_TO_RENAME, PLAYGROUND_RELAY_ADMIT_TO_RENAME, 'StorageBackend quota/namespace methods');
+  patched = replaceExact(patched, RELAY_WORKER_APPLY_OP, PLAYGROUND_RELAY_APPLY_OP, 'applyOp');
   patched = replaceExact(patched, RELAY_WORKER_INIT_CMD, PLAYGROUND_RELAY_INIT_CMD, 'commands.init');
   patched = replaceExact(patched, RELAY_WORKER_SQL_LIMIT, PLAYGROUND_RELAY_SQL_LIMIT, 'commands.sql limit clamp');
   return text.encode(patched);
+}
+
+function writeAtomicFile(targetPath, content, ops = fs) {
+  ops.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpFile = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.${randomBytes(4).toString('hex')}.tmp`);
+  try {
+    ops.writeFileSync(tmpFile, content);
+    ops.renameSync(tmpFile, targetPath);
+  } catch (error) {
+    try { ops.rmSync(tmpFile, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+/**
+ * Atomically publishes a pre-staged version directory and its outer/site manifests (`P4C-3`).
+ * All read-only preconditions (unmanaged-dir guard, existing outer manifest read) run BEFORE
+ * any destructive rename, and the very first rename through the last write executes inside
+ * one rollback scope that preserves and surfaces any unrecoverable backup directory.
+ */
+export function publishStagedVersion({ out, versionId, publishStage, manifest, siteManifestPath = null, fsOps = fs }) {
+  const versionDir = path.join(out, versionId);
+  const outerManifestPath = path.join(out, 'playground-assets.json');
+  const hadVersionDir = fsOps.existsSync(versionDir);
+  if (hadVersionDir && !fsOps.existsSync(path.join(versionDir, OWNER_MARKER))) {
+    throw new Error(`refusing to replace unmanaged directory ${versionDir} (missing ${OWNER_MARKER})`);
+  }
+  const prevOuterManifest = fsOps.existsSync(outerManifestPath) ? fsOps.readFileSync(outerManifestPath) : null;
+  let backupDir = null;
+  let movedToBackup = false;
+  let swappedVersion = false;
+  let wroteOuterManifest = false;
+  try {
+    if (hadVersionDir) {
+      backupDir = path.join(out, `.backup-${versionId}-${randomBytes(4).toString('hex')}`);
+      fsOps.renameSync(versionDir, backupDir);
+      movedToBackup = true;
+    }
+    fsOps.renameSync(publishStage, versionDir);
+    swappedVersion = true;
+    writeAtomicFile(outerManifestPath, manifest, fsOps);
+    wroteOuterManifest = true;
+    if (siteManifestPath) {
+      writeAtomicFile(path.resolve(siteManifestPath), manifest, fsOps);
+    }
+  } catch (error) {
+    const rollbackErrors = [];
+    if (wroteOuterManifest) {
+      try {
+        if (prevOuterManifest !== null) writeAtomicFile(outerManifestPath, prevOuterManifest, fsOps);
+        else if (fsOps.existsSync(outerManifestPath)) fsOps.rmSync(outerManifestPath, { force: true });
+      } catch (rbErr) {
+        rollbackErrors.push(`outer manifest rollback failed: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+      }
+    }
+    if (swappedVersion && fsOps.existsSync(versionDir)) {
+      try {
+        fsOps.renameSync(versionDir, publishStage);
+        swappedVersion = false;
+      } catch (rbErr) {
+        rollbackErrors.push(`staged version rollback failed: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+      }
+    }
+    if (movedToBackup && backupDir && fsOps.existsSync(backupDir)) {
+      if (!fsOps.existsSync(versionDir)) {
+        try {
+          fsOps.renameSync(backupDir, versionDir);
+          backupDir = null;
+          movedToBackup = false;
+        } catch (rbErr) {
+          rollbackErrors.push(
+            `restoring previous version from ${backupDir} failed: ${rbErr instanceof Error ? rbErr.message : String(rbErr)} ` +
+            `(recovery backup preserved at ${backupDir})`,
+          );
+        }
+      } else {
+        rollbackErrors.push(`previous version could not be restored because ${versionDir} still exists (recovery backup preserved at ${backupDir})`);
+      }
+    }
+    if (rollbackErrors.length > 0) {
+      throw new Error(`${error instanceof Error ? error.message : String(error)}; ${rollbackErrors.join('; ')}`, { cause: error });
+    }
+    throw error;
+  }
+  if (backupDir) {
+    fsOps.rmSync(backupDir, { recursive: true, force: true });
+  }
 }
 
 function pathsOverlap(a, b) {
@@ -1007,18 +1321,21 @@ async function probeToolchain(staging, assets, probeManifest) {
         fail('pack-time CUI positive probe did not link cui.a cleanly');
       }
       if (lldCalls !== 1) fail(`expected positive CUI probe to invoke wasm-ld once, observed ${lldCalls}`);
-      // P4C-5: verify link() rejects mismatched bytes even with an UNCHANGED valid digest label BEFORE wasm-ld runs.
+      // P4C-5: verify loadProviderArchive returns an opaque handle with no exposed writable bytes,
+      // and link() rejects forged handles carrying an UNCHANGED valid digest label BEFORE wasm-ld runs.
+      const authHandle = await toolchain.loadProviderArchive('cui');
+      if ('bytes' in authHandle) fail('loadProviderArchive leaked writable archive bytes on its public handle');
       const emitted = compiler.emit_c(probeFiles, '0'.repeat(64));
       lldCalls = 0;
       let linkThrew = false;
       try {
         await toolchain.link(new Uint8Array(0), [], emitted.providers, [
-          { id: 'cui', name: 'cui.a', bytes: new Uint8Array([1, 2, 3, 4]), sha256: cuiDesc.archiveSha256 },
+          { id: 'cui', name: 'cui.a', sha256: cuiDesc.archiveSha256 },
         ]);
       } catch (error) {
         linkThrew = error instanceof ToolchainError && /not authenticated by this Toolchain/.test(error.message);
       }
-      if (!linkThrew) fail('negative mismatched-byte/unchanged-label link probe did not fail closed by byte identity');
+      if (!linkThrew) fail('negative forged-handle/unchanged-label link probe did not fail closed');
       if (lldCalls !== 0) fail(`negative link probe invoked wasm-ld ${lldCalls} time(s) instead of 0`);
     } finally {
       compiler.dispose();
@@ -1302,18 +1619,6 @@ async function pack(options) {
   if (manifest.length >= MAX_WIRE_BYTES) fail(`playground-assets.json reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
   // Stage the complete validated payload into an owned private sibling dir, then swap atomically (`P4C-3`).
   const publishStage = fs.mkdtempSync(path.join(out, `.publish-${versionId}-`));
-  let backupDir = null;
-  const writeAtomicFile = (targetPath, content) => {
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-    const tmpFile = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.${randomBytes(4).toString('hex')}.tmp`);
-    try {
-      fs.writeFileSync(tmpFile, content);
-      fs.renameSync(tmpFile, targetPath);
-    } catch (error) {
-      fs.rmSync(tmpFile, { force: true });
-      throw error;
-    }
-  };
   try {
     for (const row of rows) {
       const physical = row.encoding === 'gzip' ? `${row.path}.gz` : row.path;
@@ -1328,41 +1633,13 @@ async function pack(options) {
       path.join(publishStage, OWNER_MARKER),
       JSON.stringify({ owner: 'titan-build-playground-assets', version: versionId }) + '\n',
     );
-    if (fs.existsSync(versionDir)) {
-      if (!fs.existsSync(path.join(versionDir, OWNER_MARKER))) {
-        fail(`refusing to replace unmanaged directory ${versionDir} (missing ${OWNER_MARKER})`);
-      }
-      backupDir = path.join(out, `.backup-${versionId}-${randomBytes(4).toString('hex')}`);
-      fs.renameSync(versionDir, backupDir);
-    }
-    const outerManifestPath = path.join(out, 'playground-assets.json');
-    const prevOuterManifest = fs.existsSync(outerManifestPath) ? fs.readFileSync(outerManifestPath) : null;
-    let swappedVersion = false;
-    try {
-      fs.renameSync(publishStage, versionDir);
-      swappedVersion = true;
-      writeAtomicFile(outerManifestPath, manifest);
-      if (options['site-manifest']) {
-        writeAtomicFile(path.resolve(options['site-manifest']), manifest);
-      }
-    } catch (error) {
-      if (swappedVersion && fs.existsSync(versionDir)) {
-        try { fs.renameSync(versionDir, publishStage); } catch { /* ignore */ }
-      }
-      if (backupDir && fs.existsSync(backupDir) && !fs.existsSync(versionDir)) {
-        try { fs.renameSync(backupDir, versionDir); backupDir = null; } catch { /* ignore */ }
-      }
-      if (prevOuterManifest !== null) {
-        try { writeAtomicFile(outerManifestPath, prevOuterManifest); } catch { /* ignore */ }
-      } else if (fs.existsSync(outerManifestPath)) {
-        try { fs.rmSync(outerManifestPath, { force: true }); } catch { /* ignore */ }
-      }
-      throw error;
-    }
-    if (backupDir) {
-      fs.rmSync(backupDir, { recursive: true, force: true });
-      backupDir = null;
-    }
+    publishStagedVersion({
+      out,
+      versionId,
+      publishStage,
+      manifest,
+      siteManifestPath: options['site-manifest'] ?? null,
+    });
   } finally {
     if (fs.existsSync(publishStage)) fs.rmSync(publishStage, { recursive: true, force: true });
   }
