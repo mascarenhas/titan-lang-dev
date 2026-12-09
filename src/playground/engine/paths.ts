@@ -1,5 +1,5 @@
 // Project file-name rules, enforced on create, rename, share decode and zip.
-import type { Files, GeneratedBindings } from '../types.ts';
+import type { BundleStorageProfile, Files, GeneratedBindings, PreviewMode, ProviderId } from '../types.ts';
 
 export const MAX_PROJECT_FILES = 128;
 export const MAX_PROJECT_BYTES = 2 * 1024 * 1024;
@@ -7,6 +7,37 @@ const MAX_PATH_LENGTH = 255;
 // A Set, not a Record: a Record lookup of "__proto__" would read the prototype.
 const MAGIC_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
+
+/** Canonical preview modes shared across UI, share links, drafts, engine, and ZIP export. */
+export const PREVIEW_MODES: readonly PreviewMode[] = ['console', 'canvas2d', 'dom', 'three', 'cui'];
+
+export function isPreviewMode(value: unknown): value is PreviewMode {
+  return typeof value === 'string' && (PREVIEW_MODES as readonly string[]).includes(value);
+}
+
+export function isValidBuildProviders(value: unknown): value is ProviderId[] | undefined {
+  if (value === undefined) return true;
+  if (!Array.isArray(value)) return false;
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (item !== 'cui' || seen.has(item)) return false;
+    seen.add(item);
+  }
+  return true;
+}
+
+/** Validates an explicit opt-in standalone ZIP OPFS storage profile. */
+export function isValidBundleStorage(value: unknown): value is BundleStorageProfile {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  const { mountPath, directory, args } = candidate;
+  if (typeof mountPath !== 'string' || !/^\/[A-Za-z0-9._-]+$/.test(mountPath) || mountPath === '/dev') return false;
+  if (typeof directory !== 'string' || !/^[A-Za-z0-9._-]+$/.test(directory) || directory === '.' || directory === '..') {
+    return false;
+  }
+  if (!Array.isArray(args) || args.length > 32) return false;
+  return args.every(item => typeof item === 'string' && item.length <= 256 && !item.includes('\0'));
+}
 
 export function isTitanPath(path: string): boolean {
   return path.endsWith('.titan');

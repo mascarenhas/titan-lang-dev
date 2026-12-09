@@ -6,15 +6,29 @@
 /** Project files keyed by relative POSIX path (see `engine/paths.ts`). */
 export type Files = Record<string, string>;
 
-export type PreviewMode = 'console' | 'canvas2d' | 'dom' | 'three';
+export type PreviewMode = 'console' | 'canvas2d' | 'dom' | 'three' | 'cui';
+
+export type ProviderId = 'cui';
+
+export type ProfileKey = 'base' | 'cui';
+
+/** Explicit opt-in host OPFS storage profile for standalone ZIP exports (never inferred). */
+export interface BundleStorageProfile {
+  mountPath: string;
+  directory: string;
+  args: readonly string[];
+}
 
 export interface ExampleDefinition {
   slug: string;
   title: string;
-  category: 'Language' | 'Runtime' | 'Browser';
+  category: 'Language' | 'Runtime' | 'Browser' | 'CUI';
   summary: string;
   bookLink: string;
+  bookLabel?: string;
   previewMode: PreviewMode;
+  providers?: readonly ProviderId[];
+  bundleStorage?: BundleStorageProfile;
   files: Files;
 }
 
@@ -22,6 +36,7 @@ export interface Project {
   v: 1;
   files: Files;
   previewMode: PreviewMode;
+  bundleStorage?: BundleStorageProfile;
 }
 
 export interface Snapshot {
@@ -81,11 +96,18 @@ export interface Completion {
   items: Candidate[];
 }
 
+/** Archive entry emitted by `titanc.wasm` `emit_c` in dependency link order. */
+export interface EmittedProvider {
+  name: string;
+  archiveSha256: string;
+}
+
 /** Generated C and headers keyed by logical path; `units` excludes `entry`. */
 export interface Emit {
   files: Files;
   units: string[];
   entry: string;
+  providers: EmittedProvider[];
   diagnostics: Diagnostic[];
 }
 
@@ -136,6 +158,10 @@ export interface Build {
   ms: { check: number; compile: number; link: number };
   /** Generated `.bindings.mjs` bundle when the project includes `.d.ts` files. */
   generatedBindings?: GeneratedBindings | null;
+  /** Linked extra provider IDs reached by `emit_c` (e.g. `['cui']`). */
+  providers?: ProviderId[];
+  /** Whether any reached emitted module imports `cui.web` (activates optional HUD bindings). */
+  cuiHud?: boolean;
 }
 
 export interface Cursor {
@@ -157,11 +183,36 @@ export interface PlaygroundAsset {
   wireBytes: number;
 }
 
+export interface PlaygroundProviderDescriptor {
+  id: 'cui';
+  repo: 'mascarenhas/titan-cui';
+  revision: string;
+  version: string;
+  archiveName: 'cui.a';
+  lockPath: 'providers/cui/cui.lock.json';
+  catalogPath: 'providers/cui/cui_catalog.bin';
+  archivePath: 'providers/cui/cui.a';
+  archiveSha256: string;
+  catalogSha256: string;
+  bindings: {
+    base: 'providers/cui/cui.bindings.mjs';
+    panel: 'providers/cui/cui-panel.bindings.mjs';
+    webgl: 'providers/cui/cui-webgl.bindings.mjs';
+    hud: 'providers/cui/cui-hud.bindings.mjs';
+  };
+  noticesPath: 'licenses/cui-NOTICES.txt';
+}
+
 export interface PlaygroundManifest {
   schema: 2;
   version: string;
   titanRevision: string;
   profile: 'validation';
+  /** Top-level SDK digests for link/relay authentication (asset rows stay digest-free). */
+  sdkArchiveSha256?: string;
+  sdkSqliteSha256?: string;
+  sdkStorageWorkerSha256?: string;
+  providers?: Partial<Record<ProviderId, PlaygroundProviderDescriptor>>;
   assets: PlaygroundAsset[];
 }
 
@@ -175,6 +226,7 @@ export interface Operations {
   complete: [Cursor, Completion | null];
   emit_c: [null, Emit];
   generate_dts: [null, GeneratedDts];
+  cachedBuild: [null, Build | null];
   build: [null, Build];
   stdlib: [null, Files];
   clearCache: [null, null];

@@ -2,22 +2,34 @@
 // the compiler Worker, the console runner Workers and the preview frames.
 
 import type {
-  Engine, EngineRequestError, GeneratedBindings, Image, Op, Operations, PlaygroundManifest, Progress, Project, Reply,
-  Request, RunEvent, RunOptions,
+  Engine, EngineRequestError, GeneratedBindings, Image, Op, Operations, PlaygroundManifest, PreviewMode, Progress,
+  Project, ProviderId, Reply, Request, RunEvent, RunOptions,
 } from '../types.ts';
-import { AssetManager, MAX_WIRE_BYTES, readBoundedMax, validateManifestStructure } from './assets.ts';
-import { buildBundle } from './bundle.ts';
-import { startPreview, type ThreeSources } from './preview.ts';
+import { AssetManager, manifestCacheScope, MAX_WIRE_BYTES, readBoundedMax, validateManifestStructure } from './assets.ts';
+import { buildBundle, type BundleOptions } from './bundle.ts';
+import {
+  hasDtsFiles, isPreviewMode, isValidBuildProviders, isValidGeneratedBindings, PREVIEW_MODES,
+} from './paths.ts';
+import { startPreview, type CuiBindingsSources, type ThreeSources } from './preview.ts';
 import type { RunnerEvent, RunnerStart } from './runner-worker.ts';
 import { decodeShare, encodeShare, SHARE_WARN_BYTES } from './share.ts';
+import { loadAuthenticatedStorageAssets, type AuthenticatedStorageAssets } from './storage-relay.ts';
 import virtualProcessSource from './virtual-process.js?raw';
-import { isValidGeneratedBindings } from './paths.ts';
 
-export { decodeShare, encodeShare, SHARE_WARN_BYTES };
-export { hasDtsFiles, isCompilerSourcePath, isDtsPath, isTitanPath, isValidGeneratedBindings, pathProblem, projectProblem, unsupportedDtsImports } from './paths.ts';
+export { decodeShare, encodeShare, manifestCacheScope, PREVIEW_MODES, SHARE_WARN_BYTES };
+export {
+  hasDtsFiles, isCompilerSourcePath, isDtsPath, isPreviewMode, isTitanPath, isValidBuildProviders, isValidBundleStorage,
+  isValidGeneratedBindings, pathProblem, projectProblem, unsupportedDtsImports,
+} from './paths.ts';
+export {
+  analysisProfile, browserSelectedTitanFiles, classifySourceFilename, detectLocalCuiShadow, detectReachedCuiHud,
+  scanTitanImports,
+} from './providers.ts';
+export { loadAuthenticatedStorageAssets, StorageRelay } from './storage-relay.ts';
 /** The assets each tier loads eagerly, for progress denominators (byte totals come from the manifest). */
 export { compilerSources, TIER1_PATHS, TIER2_PATHS } from './toolchain.ts';
 
+export type ExportBundleOptions = BundleOptions;
 export const MANIFEST_URL = '/play/playground-assets.json';
 const PRODUCTION_BASE = 'https://cdn.titan-lang.dev/playground/';
 
@@ -54,11 +66,14 @@ export function loadManifest(): Promise<PlaygroundManifest> {
 }
 
 // The page's own verified, cached view of the assets it hands to previews and
-// downloads (Three and the image notices); the compiler Worker owns the rest.
+// downloads (Three, CUI bindings/notices, host SQLite storage, and image notices);
+// the compiler Worker owns the rest.
 let pageAssetsPromise: Promise<AssetManager> | null = null;
+let pageProgressListener: (event: Progress) => void = () => {};
 
-function pageAssets(onProgress: (event: Progress) => void = () => {}): Promise<AssetManager> {
-  pageAssetsPromise ??= loadManifest().then(manifest => new AssetManager(manifest, assetBase(), onProgress));
+function pageAssets(onProgress?: (event: Progress) => void): Promise<AssetManager> {
+  if (onProgress) pageProgressListener = onProgress;
+  pageAssetsPromise ??= loadManifest().then(manifest => new AssetManager(manifest, assetBase(), event => pageProgressListener(event)));
   pageAssetsPromise.catch(() => { pageAssetsPromise = null; });
   return pageAssetsPromise;
 }
@@ -66,6 +81,8 @@ function pageAssets(onProgress: (event: Progress) => void = () => {}): Promise<A
 const text = new TextDecoder();
 
 let threeSourcesPromise: Promise<ThreeSources> | null = null;
+const cuiBindingTextCache = new Map<string, Promise<string>>();
+let storageAssetsPromise: Promise<AuthenticatedStorageAssets> | null = null;
 
 function threeSources(): Promise<ThreeSources> {
   threeSourcesPromise ??= pageAssets().then(async assets => {
@@ -76,11 +93,55 @@ function threeSources(): Promise<ThreeSources> {
   return threeSourcesPromise;
 }
 
+function hasWebGl2Support(): boolean {
+  if (typeof globalThis.WebGL2RenderingContext !== 'function') return false;
+  if (typeof document === 'undefined') return true;
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2');
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function loadCuiBindingText(path: string): Promise<string> {
+  let cached = cuiBindingTextCache.get(path);
+  if (!cached) {
+    cached = pageAssets().then(async assets => text.decode(await assets.bytes(path)));
+    cached.catch(() => cuiBindingTextCache.delete(path));
+    cuiBindingTextCache.set(path, cached);
+  }
+  return cached;
+}
+
+async function cuiBindingsSources(options: { includeWebgl: boolean; includeHud: boolean }): Promise<CuiBindingsSources> {
+  const assets = await pageAssets();
+  const desc = assets.manifest.providers?.cui;
+  if (!desc) throw new Error('playground manifest does not include the CUI provider');
+  const [base, panel, webgl, hud] = await Promise.all([
+    loadCuiBindingText(desc.bindings.base),
+    loadCuiBindingText(desc.bindings.panel),
+    options.includeWebgl ? loadCuiBindingText(desc.bindings.webgl) : Promise.resolve(null),
+    options.includeHud ? loadCuiBindingText(desc.bindings.hud) : Promise.resolve(null),
+  ]);
+  return { base, panel, webgl, hud };
+}
+
+function hostStorageSources(): Promise<AuthenticatedStorageAssets> {
+  storageAssetsPromise ??= pageAssets().then(assets => loadAuthenticatedStorageAssets(assets));
+  storageAssetsPromise.catch(() => { storageAssetsPromise = null; });
+  return storageAssetsPromise;
+}
+
 /** The deployable zip of `image`, the exact build of `project`. */
 export async function exportBundle(
   project: Project,
   image: Image,
   generatedBindings: GeneratedBindings | null = null,
+  options: ExportBundleOptions = {},
 ): Promise<Blob> {
   const assets = await pageAssets();
   return buildBundle(project, image, {
@@ -90,6 +151,22 @@ export async function exportBundle(
       return { module, core, license };
     },
     notices: () => assets.bytes('licenses/image-NOTICES.txt'),
+    cuiBindings: async ({ includeHud }) => {
+      const desc = assets.manifest.providers?.cui;
+      if (!desc) throw new Error('playground manifest does not include the CUI provider');
+      const [base, panel, webgl, hud] = await Promise.all([
+        assets.bytes(desc.bindings.base),
+        assets.bytes(desc.bindings.panel),
+        assets.bytes(desc.bindings.webgl),
+        includeHud ? assets.bytes(desc.bindings.hud) : Promise.resolve(undefined),
+      ]);
+      return { base, panel, webgl, ...(hud ? { hud } : {}) };
+    },
+    cuiNotices: () => {
+      const desc = assets.manifest.providers?.cui;
+      if (!desc) throw new Error('playground manifest does not include the CUI provider');
+      return assets.bytes(desc.noticesPath);
+    },
     fixture: async name => {
       const response = await fetch(new URL(`/play/data/${encodeURIComponent(name)}`, location.origin));
       if (!response.ok) {
@@ -98,9 +175,8 @@ export async function exportBundle(
       }
       return readBoundedMax(response, MAX_WIRE_BYTES, `/play/data/${name}`);
     },
-  }, generatedBindings);
+  }, generatedBindings, options);
 }
-
 function requestError(reply: Extract<Reply, { ok: false }>): EngineRequestError {
   const error = new Error(reply.message) as EngineRequestError;
   error.code = reply.code;
@@ -232,7 +308,7 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
     failAll(broken);
   };
 
-  function request<K extends Op>(op: K, args: Operations[K][0], revision: number): Promise<Operations[K][1]> {
+  function sendRequest<K extends Op>(op: K, args: Operations[K][0], revision: number): Promise<Operations[K][1]> {
     if (disposed) return Promise.reject(new Error('the playground engine is disposed'));
     if (broken) return Promise.reject(broken);
     const id = ++nextId;
@@ -241,6 +317,28 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
     pending.set(id, { resolve: value => resolve(value as Operations[K][1]), reject });
     compiler.postMessage({ id, revision, op, args } as Request);
     return promise;
+  }
+
+  function resetPageDerivedCaches(): void {
+    threeSourcesPromise = null;
+    cuiBindingTextCache.clear();
+    storageAssetsPromise = null;
+  }
+
+  function request<K extends Op>(op: K, args: Operations[K][0], revision: number): Promise<Operations[K][1]> {
+    if (op === 'clearCache') {
+      resetPageDerivedCaches();
+      // Serialize: let the worker delete Cache Storage buckets first, then reset
+      // the page AssetManager's in-memory maps and reopen a fresh live Cache handle.
+      return sendRequest(op, args, revision).then(async result => {
+        resetPageDerivedCaches();
+        if (pageAssetsPromise) {
+          await pageAssetsPromise.then(a => a.resetMemoryAndCache(), () => {});
+        }
+        return result;
+      });
+    }
+    return sendRequest(op, args, revision);
   }
 
   function runConsole(options: RunOptions, env: Record<string, string>, stdin: Uint8Array | undefined): { stop(): void } {
@@ -258,18 +356,27 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
     return handle;
   }
 
-  /** A preview frame; loads the verified Three graph when custom bindings or `.d.ts` imports need it. */
+  /** A preview frame; lazily loads only Three, CUI bindings, and host SQLite storage needed by this run. */
   function runPreview(options: RunOptions, env: Record<string, string>, stdin: Uint8Array | undefined): { stop(): void } {
     const bindings = options.project.files['bindings.js'] ?? null;
-    const requiresDts = Object.keys(options.project.files).some(path => path.endsWith('.d.ts'));
+    const requiresDts = hasDtsFiles(options.project.files);
     const rawGen = options.build.generatedBindings ?? null;
     if (!isValidGeneratedBindings(rawGen, requiresDts)) {
       options.onEvent({ type: 'error', message: 'build generatedBindings does not match project .d.ts policy' });
       options.onEvent({ type: 'stopped' });
       return { stop() {} };
     }
+    if (!isValidBuildProviders(options.build.providers)) {
+      options.onEvent({ type: 'error', message: 'build providers list is invalid' });
+      options.onEvent({ type: 'stopped' });
+      return { stop() {} };
+    }
     const generatedBindings = requiresDts && rawGen ? rawGen.combined : null;
+    const usesCui = options.build.providers?.includes('cui') === true;
+    const cuiHud = usesCui && options.build.cuiHud === true;
     const needsThree = bindings !== null || (requiresDts && (rawGen?.imports.includes('three') ?? false));
+    const needsSqlRelay = options.build.image.capabilities?.storage === 'sql';
+    const effectiveMode: PreviewMode = usesCui ? 'cui' : options.project.previewMode;
     let inner: { stop(): void } | null = null;
     let stopped = false;
     const handle = {
@@ -280,11 +387,24 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
         else options.onEvent({ type: 'stopped' });
       },
     };
-    (needsThree ? threeSources() : Promise.resolve(null)).then(three => {
+    const includeWebgl = usesCui && hasWebGl2Support();
+    Promise.all([
+      needsThree ? threeSources() : Promise.resolve(null),
+      usesCui ? cuiBindingsSources({ includeWebgl, includeHud: cuiHud }) : Promise.resolve(null),
+      needsSqlRelay ? hostStorageSources() : Promise.resolve(null),
+    ]).then(([three, cuiBindings, storageAssets]) => {
       if (stopped) return;
       inner = startPreview({
-        mount: options.preview, image: options.build.image, bindings, generatedBindings, three,
-        mode: options.project.previewMode, env, stdin,
+        mount: options.preview,
+        image: options.build.image,
+        bindings,
+        generatedBindings,
+        three,
+        cuiBindings,
+        storageAssets,
+        mode: effectiveMode,
+        env,
+        stdin,
         onEvent: event => {
           if (event.type === 'stopped') stopped = true;
           options.onEvent(event);
@@ -293,7 +413,7 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
     }, error => {
       if (stopped) return;
       try {
-        options.onEvent({ type: 'error', message: `the preview could not load Three.js: ${error instanceof Error ? error.message : String(error)}` });
+        options.onEvent({ type: 'error', message: `the preview could not load runtime assets: ${error instanceof Error ? error.message : String(error)}` });
       } finally {
         handle.stop();
       }
@@ -311,10 +431,11 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
         if (event.type === 'stopped' && handle) live.delete(handle);
         if (!disposed) options.onEvent(event);
       };
-      // A project with bindings.js, generated `.d.ts` bindings, or non-console mode runs in the opaque frame.
+      // A project with bindings.js, generated `.d.ts` bindings, CUI provider, or non-console mode runs in the opaque frame.
       const usesFrame = 'bindings.js' in options.project.files ||
         Boolean(options.build.generatedBindings?.combined) ||
-        Object.keys(options.project.files).some(path => path.endsWith('.d.ts')) ||
+        hasDtsFiles(options.project.files) ||
+        Boolean(options.build.providers?.includes('cui')) ||
         options.project.previewMode !== 'console';
       handle = usesFrame ?
         runPreview({ ...options, onEvent }, env, stdin) : runConsole({ ...options, onEvent }, env, stdin);

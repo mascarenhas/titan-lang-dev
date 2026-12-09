@@ -9,18 +9,23 @@
 // loader. No DOM, no network: assets arrive through `AssetSource`.
 
 import type {
-  Build, Completion, Cursor, Diagnostic, Emit, Files, GeneratedBindings, GeneratedDts, Hover, Image,
-  ImageCapabilities, Stage,
+  Build, Completion, Cursor, Diagnostic, Emit, EmittedProvider, Files, GeneratedBindings, GeneratedDts, Hover, Image,
+  ImageCapabilities, PlaygroundManifest, PlaygroundProviderDescriptor, ProfileKey, ProviderId, Stage,
 } from '../types.ts';
 import type { BuildStore } from './build-cache.ts';
-import { hasDtsFiles, isCompilerSourcePath, isValidGeneratedBindings, unsupportedDtsImports } from './paths.ts';
+import { hasDtsFiles, isCompilerSourcePath, isValidBuildProviders, isValidGeneratedBindings, unsupportedDtsImports } from './paths.ts';
+import { analysisProfile, detectReachedCuiHud } from './providers.ts';
 import { tarTree, type Tree } from './tar.ts';
 import { wasmSections } from './wasm-sections.ts';
 
 /** Playground manifest assets, however the host stores and loads them. */
 export interface AssetSource {
   readonly version: string;
+  readonly scope?: string;
+  readonly manifest?: PlaygroundManifest;
   bytes(path: string): Promise<Uint8Array>;
+  sha256?(path: string): Promise<string>;
+  evict?(path: string): Promise<void>;
   wasmModule(path: string): Promise<WebAssembly.Module>;
   importModule(path: string): Promise<Record<string, unknown>>;
 }
@@ -57,11 +62,39 @@ export interface Compiler {
   dispose(): void;
 }
 
-type OpenCompiler = (input: {
-  wasm: Uint8Array; catalog: Uint8Array; analysisTarget: Uint8Array; absentModules: Uint8Array;
-}) => Promise<Compiler>;
+export interface ProviderCatalogInput {
+  lock: Record<string, string>;
+  catalog: Uint8Array;
+}
 
-/** Every asset `openCompiler` loads; `stdlib-sources.json` loads lazily for navigation. */
+export interface ProviderArchiveInput {
+  id: ProviderId;
+  name: string;
+  bytes: Uint8Array;
+  sha256: string;
+}
+
+export interface Tier1Assets {
+  adapter: Record<string, unknown>;
+  wasm: Uint8Array;
+  catalog: Uint8Array;
+  analysisTarget: Uint8Array;
+  absentModules: Uint8Array;
+}
+
+export interface OpenCompilerOptions {
+  providers?: readonly ProviderCatalogInput[];
+  /** Pre-loaded Tier 1 bytes (`Uint8Array`, never `WebAssembly.Module`, per Addendum A2). */
+  tier1?: Tier1Assets;
+}
+
+type OpenCompiler = (input: {
+  wasm: Uint8Array;
+  catalog: Uint8Array;
+  analysisTarget: Uint8Array;
+  absentModules: Uint8Array;
+  providers?: readonly ProviderCatalogInput[];
+}) => Promise<Compiler>;
 export const TIER1_PATHS: readonly string[] = ['titanc.mjs', 'titanc.wasm', 'stdlib_catalog.bin', 'analysis-target',
   'absent-modules'];
 
@@ -81,15 +114,166 @@ export class DiagnosticsError extends Error {
   }
 }
 
-export async function openCompiler(assets: AssetSource): Promise<Compiler> {
+const HEX64 = /^[0-9a-f]{64}$/;
+const LOCK_FIELDS = ['abi', 'archive_sha256', 'build_profile', 'catalog_sha256', 'name', 'release', 'series',
+  'target_fingerprint_sha256'] as const;
+const bufferDigestCache = new WeakMap<Uint8Array, Promise<string>>();
+
+/** Computes SHA-256 hex once per immutable `Uint8Array` buffer or via `assets.sha256` (Addendum A1). */
+export function hashPayload(assets: AssetSource, path: string, bytes: Uint8Array): Promise<string> {
+  if (assets.sha256) return assets.sha256(path);
+  let cached = bufferDigestCache.get(bytes);
+  if (!cached) {
+    cached = Promise.resolve(crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>)).then(buf =>
+      Array.from(new Uint8Array(buf), byte => byte.toString(16).padStart(2, '0')).join(''));
+    bufferDigestCache.set(bytes, cached);
+  }
+  return cached;
+}
+
+/** Loads Tier 1 compiler adapter and immutable `Uint8Array` payloads once (Addendum A2). */
+export async function loadTier1Assets(assets: AssetSource): Promise<Tier1Assets> {
   const [adapter, wasm, catalog, analysisTarget, absentModules] = await Promise.all([
     assets.importModule('titanc.mjs'),
     ...TIER1_PATHS.slice(1).map(path => assets.bytes(path)),
   ]) as [Record<string, unknown>, Uint8Array, Uint8Array, Uint8Array, Uint8Array];
-  // titanc.mjs is the matched adapter of titanc.wasm; its signature is the contract.
-  const open: unknown = adapter.openCompiler;
+  if (typeof adapter.openCompiler !== 'function') throw new ToolchainError('titanc.mjs does not export openCompiler');
+  return { adapter, wasm, catalog, analysisTarget, absentModules };
+}
+
+/**
+ * Loads and authenticates an extra provider's format-2 lock and semantic catalog.
+ * Passes the nested `lockWrapper.lock` (never the outer wrapper) to `titanc.mjs` (`P4D-1`),
+ * evicting ONLY the offending path on mismatch (`P4D-5`).
+ */
+export async function loadProviderCatalog(assets: AssetSource, id: ProviderId): Promise<ProviderCatalogInput> {
+  const desc = assets.manifest?.providers?.[id];
+  if (!desc) throw new ToolchainError(`playground manifest does not declare provider '${id}'`);
+  const [lockBytes, catalog] = await Promise.all([
+    assets.bytes(desc.lockPath),
+    assets.bytes(desc.catalogPath),
+  ]);
+  const catalogSha = await hashPayload(assets, desc.catalogPath, catalog);
+  if (catalogSha !== desc.catalogSha256) {
+    await assets.evict?.(desc.catalogPath);
+    throw new ToolchainError(`${desc.catalogPath} digest mismatch (${catalogSha} != ${desc.catalogSha256})`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(lockBytes));
+  } catch (error) {
+    await assets.evict?.(desc.lockPath);
+    throw new ToolchainError(`${desc.lockPath} is not valid JSON (${error instanceof Error ? error.message : String(error)})`);
+  }
+  const wrapper = parsed as { lock?: unknown } | null;
+  if (!wrapper || typeof wrapper !== 'object' || Array.isArray(wrapper) ||
+      !wrapper.lock || typeof wrapper.lock !== 'object' || Array.isArray(wrapper.lock)) {
+    await assets.evict?.(desc.lockPath);
+    throw new ToolchainError(`${desc.lockPath} must contain a nested lock object`);
+  }
+  const rawLock = wrapper.lock as Record<string, unknown>;
+  const lock: Record<string, string> = {};
+  for (const key of LOCK_FIELDS) {
+    const val = rawLock[key];
+    if (typeof val !== 'string' || !val) {
+      await assets.evict?.(desc.lockPath);
+      throw new ToolchainError(`${desc.lockPath} lock.${key} must be a non-empty string`);
+    }
+    lock[key] = val;
+  }
+  if (lock.name !== desc.archiveName || lock.archive_sha256 !== desc.archiveSha256 ||
+      lock.catalog_sha256 !== desc.catalogSha256) {
+    await assets.evict?.(desc.lockPath);
+    throw new ToolchainError(`${desc.lockPath} does not match manifest provider descriptor for '${id}'`);
+  }
+  return { lock, catalog };
+}
+
+export async function openCompiler(assets: AssetSource, options: OpenCompilerOptions = {}): Promise<Compiler> {
+  const tier1 = options.tier1 ?? await loadTier1Assets(assets);
+  // titanc.mjs is the matched adapter of titanc.wasm; pass cached Uint8Array bytes (A2).
+  const open: unknown = tier1.adapter.openCompiler;
   if (typeof open !== 'function') throw new ToolchainError('titanc.mjs does not export openCompiler');
-  return (open as OpenCompiler)({ wasm, catalog, analysisTarget, absentModules });
+  const providers = options.providers ?? [];
+  return (open as OpenCompiler)({
+    wasm: tier1.wasm,
+    catalog: tier1.catalog,
+    analysisTarget: tier1.analysisTarget,
+    absentModules: tier1.absentModules,
+    ...(providers.length > 0 ? { providers } : {}),
+  });
+}
+
+export interface VerifiedLinkPlan {
+  orderedNames: string[];
+  extraIds: ProviderId[];
+  expectedByName: Map<string, string>;
+}
+
+/**
+ * Fail-closed pre-`lld` verification of `emit.providers` (`P4D-1`):
+ * enforces non-empty `{ name, archiveSha256 }[]`, exactly one `'titan.a'` anchor
+ * matching the mounted SDK archive digest (and manifest `sdkArchiveSha256`),
+ * unique known extra provider archive names matching manifest descriptors, and
+ * exact emitted dependency link order.
+ */
+export function verifyEmittedProviders(
+  emitted: readonly EmittedProvider[] | undefined,
+  sdkArchiveSha256: string,
+  manifest?: PlaygroundManifest | null,
+): VerifiedLinkPlan {
+  if (!Array.isArray(emitted) || emitted.length === 0) {
+    throw new ToolchainError('compiler emit_c returned no provider link list');
+  }
+  if (manifest?.sdkArchiveSha256 && sdkArchiveSha256 !== manifest.sdkArchiveSha256) {
+    throw new ToolchainError(`mounted titan.a digest ${sdkArchiveSha256} does not match manifest ${manifest.sdkArchiveSha256}`);
+  }
+  const byArchiveName = new Map<string, PlaygroundProviderDescriptor>();
+  if (manifest?.providers) {
+    for (const desc of Object.values(manifest.providers)) {
+      if (desc) byArchiveName.set(desc.archiveName, desc);
+    }
+  }
+  const seen = new Set<string>();
+  const orderedNames: string[] = [];
+  const extraIds: ProviderId[] = [];
+  const expectedByName = new Map<string, string>();
+  let sdkCount = 0;
+  for (const item of emitted) {
+    if (!item || typeof item !== 'object' || typeof item.name !== 'string' || !item.name ||
+        typeof item.archiveSha256 !== 'string' || !HEX64.test(item.archiveSha256)) {
+      throw new ToolchainError('compiler emit_c returned a malformed provider entry');
+    }
+    if (seen.has(item.name)) {
+      throw new ToolchainError(`compiler emit_c named duplicate provider archive '${item.name}'`);
+    }
+    seen.add(item.name);
+    orderedNames.push(item.name);
+    expectedByName.set(item.name, item.archiveSha256);
+    if (item.name === 'titan.a') {
+      sdkCount++;
+      if (item.archiveSha256 !== sdkArchiveSha256) {
+        throw new ToolchainError(
+          `emitted titan.a digest ${item.archiveSha256} does not match mounted SDK archive ${sdkArchiveSha256}`,
+        );
+      }
+    } else {
+      const desc = byArchiveName.get(item.name);
+      if (!desc) {
+        throw new ToolchainError(`compiler emit_c requested unknown provider archive '${item.name}'`);
+      }
+      if (item.archiveSha256 !== desc.archiveSha256) {
+        throw new ToolchainError(
+          `emitted ${item.name} digest ${item.archiveSha256} does not match manifest ${desc.archiveSha256}`,
+        );
+      }
+      extraIds.push(desc.id);
+    }
+  }
+  if (sdkCount !== 1) {
+    throw new ToolchainError(`compiler emit_c must anchor titan.a exactly once (found ${sdkCount})`);
+  }
+  return { orderedNames, extraIds, expectedByName };
 }
 
 /**
@@ -122,19 +306,20 @@ async function recipeDigest(fields: string[]): Promise<string> {
 }
 
 // Bump when this file changes how sources become an image or an object.
-const IMAGE_RECIPE = 'titan-playground-image/4';
+const IMAGE_RECIPE = 'titan-playground-image/5';
 const OBJECT_RECIPE = 'titan-playground-object/1';
 
 /**
- * The image identity: the asset version (SDK, tools, packed flags), this
- * pipeline's recipe version, every `.titan` / `.d.ts` path with its exact text,
- * and every non-compiler filename (as an empty sentinel) for `.d.ts` collision
- * preflight without invalidating on `bindings.js` content-only edits.
+ * The image identity: the cache scope (version, Titan revision, SDK/provider
+ * digests), compiler profile (`'base'` or `'cui'`), this pipeline's recipe
+ * version, every `.titan` / `.d.ts` path with its exact text, and every
+ * non-compiler filename (as an empty sentinel) for `.d.ts` collision preflight
+ * without invalidating on `bindings.js` content-only edits.
  */
-export function imageIdentity(version: string, files: Files): Promise<string> {
+export function imageIdentity(scope: string, files: Files, profile: ProfileKey = 'base'): Promise<string> {
   const sources = compilerSources(files);
   const paths = Object.keys(sources).sort();
-  return recipeDigest([IMAGE_RECIPE, version, ...paths.flatMap(path => [path, sources[path]])]);
+  return recipeDigest([IMAGE_RECIPE, scope, profile, ...paths.flatMap(path => [path, sources[path]])]);
 }
 
 export interface Recipe {
@@ -142,7 +327,7 @@ export interface Recipe {
   wasmLd: string[];
   wasmOpt: string[];
   headers: { mount: string; roots: string[] };
-  archives: { mount: string; names: string[] };
+  archives: { mount: string; names: string[]; sdkAnchor?: string };
   placeholders: {
     unitSource: string; unitDirectory: string; unitObject: string; unitMainFile: string;
     linkOutput: string; linkEntry: string; linkUnits: string;
@@ -297,6 +482,7 @@ interface ToolchainParts {
   recipe: Recipe;
   headers: Tree;
   archives: Tree;
+  sdkAnchor: string;
   workerBundle: CompileWorkerBundle | null;
   compileBatch: CompileBatch | null;
 }
@@ -309,15 +495,29 @@ export class Toolchain {
   private sqlSources: Promise<{ sql: string; sqlite: Uint8Array }> | null = null;
   private processSource: Promise<string> | null = null;
   private threadsSource: Promise<string> | null = null;
+  private readonly providerArchives = new Map<ProviderId, Promise<ProviderArchiveInput>>();
   /** Text of the SDK's `titan-wasm-factory.mjs` and `titan-browser.mjs`, for embedding. */
   readonly factory: string;
   readonly loader: string;
+  /** Memoized SHA-256 of the mounted SDK `titan.a` archive (computed once per open, A1). */
+  readonly sdkArchiveSha256: string;
 
-  private constructor(parts: ToolchainParts, assets: AssetSource, factory: string, loader: string) {
+  private constructor(
+    parts: ToolchainParts,
+    assets: AssetSource,
+    factory: string,
+    loader: string,
+    sdkArchiveSha256: string,
+  ) {
     this.parts = parts;
     this.assets = assets;
     this.factory = factory;
     this.loader = loader;
+    this.sdkArchiveSha256 = sdkArchiveSha256;
+  }
+
+  get manifest(): PlaygroundManifest | undefined {
+    return this.assets.manifest;
   }
   static async open(assets: AssetSource, options: ToolchainOptions = {}): Promise<Toolchain> {
     const text = async (path: string) => new TextDecoder().decode(await assets.bytes(path));
@@ -347,6 +547,16 @@ export class Toolchain {
     const llvm = { runLLVM, provideResources } as Llvm;
     const archiveTree: Tree = Object.create(null);
     recipe.archives.names.forEach((name, index) => { archiveTree[name] = archives[index]; });
+    const sdkArchiveSha256 = await hashPayload(assets, 'titan.a', archives[0]);
+    if (assets.manifest?.sdkArchiveSha256 && sdkArchiveSha256 !== assets.manifest.sdkArchiveSha256) {
+      await assets.evict?.('titan.a');
+      throw new ToolchainError(`titan.a digest mismatch (${sdkArchiveSha256} != ${assets.manifest.sdkArchiveSha256})`);
+    }
+    const sdkAnchor = recipe.archives.sdkAnchor ?? `${recipe.archives.mount}/titan.a`;
+    const anchorCount = recipe.wasmLd.filter(arg => arg === sdkAnchor).length;
+    if (anchorCount !== 1) {
+      throw new ToolchainError(`llvm-recipe.json wasmLd must contain sdkAnchor ${sdkAnchor} exactly once (found ${anchorCount})`);
+    }
     llvm.provideResources({
       modules: async () => llvmModules,
       // The tar reader may keep views into this buffer; hand it a private copy.
@@ -363,9 +573,30 @@ export class Toolchain {
       recipe,
       headers: tarTree(headersTar),
       archives: archiveTree,
+      sdkAnchor,
       workerBundle,
       compileBatch: options.compileBatch ?? null,
-    }, assets, factory, loader);
+    }, assets, factory, loader, sdkArchiveSha256);
+  }
+
+  /** Lazily loads, authenticates, and memoizes one extra provider archive (Addendum A1). */
+  loadProviderArchive(id: ProviderId): Promise<ProviderArchiveInput> {
+    let cached = this.providerArchives.get(id);
+    if (!cached) {
+      const desc = this.assets.manifest?.providers?.[id];
+      if (!desc) return Promise.reject(new ToolchainError(`playground manifest does not declare provider '${id}'`));
+      cached = this.assets.bytes(desc.archivePath).then(async bytes => {
+        const digest = await hashPayload(this.assets, desc.archivePath, bytes);
+        if (digest !== desc.archiveSha256) {
+          await this.assets.evict?.(desc.archivePath);
+          throw new ToolchainError(`${desc.archivePath} digest mismatch (${digest} != ${desc.archiveSha256})`);
+        }
+        return { id, name: desc.archiveName, bytes, sha256: digest };
+      });
+      cached.catch(() => this.providerArchives.delete(id));
+      this.providerArchives.set(id, cached);
+    }
+    return cached;
   }
 
   /** Compiles generated unit `key` of `files` to a relocatable object. */
@@ -396,17 +627,47 @@ export class Toolchain {
     for (const key of sorted) out.set(key, await this.compile(files, key));
     return out;
   }
-  /** Links the entry and unit objects with the SDK archives. */
-  async link(entry: Uint8Array, units: Uint8Array[]): Promise<Uint8Array> {
-    const { recipe, archives } = this.parts;
+  /**
+   * Links the entry and unit objects with the SDK archives and any authenticated
+   * extra provider archives spliced in exact emitted dependency order (`P4D-1`).
+   */
+  async link(
+    entry: Uint8Array,
+    units: Uint8Array[],
+    emittedProviders?: readonly EmittedProvider[],
+    extraArchives: readonly ProviderArchiveInput[] = [],
+  ): Promise<Uint8Array> {
+    const { recipe, archives, sdkAnchor } = this.parts;
     const p = recipe.placeholders;
+    let mountedArchives: Tree = archives;
+    let archiveOrder: string[] | null = null;
+    if (emittedProviders !== undefined) {
+      const plan = verifyEmittedProviders(emittedProviders, this.sdkArchiveSha256, this.assets.manifest);
+      const extraByName = new Map<string, ProviderArchiveInput>();
+      for (const extra of extraArchives) extraByName.set(extra.name, extra);
+      if (plan.extraIds.length > 0) {
+        mountedArchives = Object.assign(Object.create(null), archives) as Tree;
+      }
+      for (const name of plan.orderedNames) {
+        if (name === 'titan.a') continue;
+        const mounted = extraByName.get(name);
+        if (!mounted) throw new ToolchainError(`missing mounted provider archive '${name}' before wasm-ld`);
+        const expected = plan.expectedByName.get(name);
+        if (mounted.sha256 !== expected) {
+          throw new ToolchainError(`mounted ${name} digest ${mounted.sha256} does not match emitted ${expected}`);
+        }
+        mountedArchives[name] = mounted.bytes;
+      }
+      archiveOrder = plan.orderedNames.map(name => `${recipe.archives.mount}/${name}`);
+    }
     const objects: Tree = Object.create(null);
     units.forEach((object, index) => { objects[`${index}.o`] = object; });
     const argv = recipe.wasmLd.flatMap(arg =>
       arg === p.linkOutput ? ['/image.wasm'] :
       arg === p.linkEntry ? ['/entry.o'] :
-      arg === p.linkUnits ? units.map((_, index) => `/objects/${index}.o`) : [arg]);
-    const tree = { 'entry.o': entry, objects, ...mountTree(recipe.archives.mount, archives) };
+      arg === p.linkUnits ? units.map((_, index) => `/objects/${index}.o`) :
+      (archiveOrder !== null && arg === sdkAnchor) ? archiveOrder : [arg]);
+    const tree = { 'entry.o': entry, objects, ...mountTree(recipe.archives.mount, mountedArchives) };
     const result = await runLlvmTool(this.parts.llvm, 'wasm-ld', argv, tree);
     const image = result['image.wasm'];
     if (!(image instanceof Uint8Array)) throw new ToolchainError('wasm-ld produced no image');
@@ -524,23 +785,46 @@ class ObjectCache {
 
 export type StageListener = (stage: Stage, state: 'start' | 'end', ms?: number) => void;
 
+export type CompilerResolver = Compiler | ((profile: ProfileKey) => Promise<Compiler>);
+
+export interface BuildOptions {
+  /** Returns true when a newer sync or clearCache has superseded this build. */
+  isCancelled?: () => boolean;
+  /** Optional custom error factory when cancelled (defaults to `ToolchainError('build cancelled')`). */
+  onCancelled?: () => Error;
+}
+
 /** Turns a project snapshot into a deployable image, reusing unchanged objects and persisted builds. */
 export class Builder {
   private readonly objects = new ObjectCache();
-  private readonly compiler: Compiler;
+  private readonly resolver: CompilerResolver;
   private readonly store: BuildStore | null;
+  private readonly manifest: PlaygroundManifest | null;
   /** The last successful build; an unchanged identity (e.g. a bindings-only edit) returns it as is. */
   private last: { identity: string; units: string[]; build: Build } | null = null;
   readonly version: string;
 
-  constructor(compiler: Compiler, version: string, store: BuildStore | null = null) {
-    this.compiler = compiler;
-    this.version = version;
+  constructor(
+    compiler: CompilerResolver,
+    scope: string,
+    store: BuildStore | null = null,
+    manifest: PlaygroundManifest | null = null,
+  ) {
+    this.resolver = compiler;
+    this.version = scope;
     this.store = store;
+    this.manifest = manifest;
+  }
+
+  private async compilerFor(profile: ProfileKey): Promise<Compiler> {
+    return typeof this.resolver === 'function' ? await this.resolver(profile) : this.resolver;
   }
 
   async emit(files: Files): Promise<Emit> {
-    return this.compiler.emit_c(compilerSources(files), await imageIdentity(this.version, files));
+    const sources = compilerSources(files);
+    const profile = analysisProfile(files);
+    const compiler = await this.compilerFor(profile);
+    return compiler.emit_c(sources, await imageIdentity(this.version, sources, profile));
   }
 
   clearObjects(): void {
@@ -548,25 +832,36 @@ export class Builder {
     this.last = null;
   }
 
-  /** Returns a previously built image matching `files` (in-memory or persisted), or `null`. */
+  /** Returns a previously built image matching `files` (in-memory or persisted) without opening extra compilers or Toolchain. */
   async cachedBuild(files: Files): Promise<Build | null> {
     const sources = compilerSources(files);
+    const profile = analysisProfile(files);
     const requiresDts = hasDtsFiles(sources);
-    const identity = await imageIdentity(this.version, sources);
+    const identity = await imageIdentity(this.version, sources, profile);
     if (this.last?.identity === identity) {
-      if (isValidGeneratedBindings(this.last.build.generatedBindings, requiresDts)) {
+      if (isValidGeneratedBindings(this.last.build.generatedBindings, requiresDts) &&
+          isValidBuildProviders(this.last.build.providers)) {
         return { ...this.last.build, reused: this.last.units, ms: { check: 0, compile: 0, link: 0 } };
       }
       this.last = null;
     }
     const persisted = await this.store?.getBuild(identity);
     if (!persisted) return null;
-    if (!isValidGeneratedBindings(persisted.build.generatedBindings, requiresDts)) return null;
+    if (!isValidGeneratedBindings(persisted.build.generatedBindings, requiresDts) ||
+        !isValidBuildProviders(persisted.build.providers)) return null;
     this.last = { identity, units: persisted.units, build: persisted.build };
     return { ...persisted.build, reused: persisted.units, ms: { check: 0, compile: 0, link: 0 } };
   }
 
-  async build(files: Files, toolchain: Toolchain, onStage: StageListener = () => {}): Promise<Build> {
+  async build(
+    files: Files,
+    toolchain: Toolchain,
+    onStage: StageListener = () => {},
+    options: BuildOptions = {},
+  ): Promise<Build> {
+    const checkCancelled = () => {
+      if (options.isCancelled?.()) throw options.onCancelled ? options.onCancelled() : new ToolchainError('build cancelled');
+    };
     const timed = async <T>(stage: Stage, work: () => Promise<T>): Promise<[T, number]> => {
       onStage(stage, 'start');
       const started = performance.now();
@@ -577,12 +872,16 @@ export class Builder {
     };
     const cached = await this.cachedBuild(files);
     if (cached) return cached;
+    checkCancelled();
     const sources = compilerSources(files);
-    const identity = await imageIdentity(this.version, sources);
-    const [[emit, generatedBindings], check] = await timed('check', async () => {
+    const profile = analysisProfile(files);
+    const identity = await imageIdentity(this.version, sources, profile);
+    const compiler = await this.compilerFor(profile);
+    checkCancelled();
+    const [[emit, generatedBindings, linkPlan], check] = await timed('check', async () => {
       let generated: GeneratedBindings | null = null;
       if (hasDtsFiles(sources)) {
-        const dts = this.compiler.generate_dts(sources);
+        const dts = compiler.generate_dts(sources);
         if (dts.diagnostics.some(d => d.severity === 'error')) throw new DiagnosticsError(dts.diagnostics);
         const unsupported = unsupportedDtsImports(dts.imports);
         if (unsupported.length > 0) {
@@ -598,12 +897,15 @@ export class Builder {
           imports: dts.imports,
         };
       }
-      const emitted = this.compiler.emit_c(sources, identity);
+      const emitted = compiler.emit_c(sources, identity);
       if (emitted.diagnostics.some(d => d.severity === 'error')) throw new DiagnosticsError(emitted.diagnostics);
-      return [emitted, generated] as const;
+      // Fail closed on emitted provider/SDK digests BEFORE compiling or fetching archives (`P4D-1`).
+      const plan = verifyEmittedProviders(emitted.providers, toolchain.sdkArchiveSha256, this.manifest ?? toolchain.manifest);
+      return [emitted, generated, plan] as const;
     });
+    checkCancelled();
     const reused: string[] = [];
-    const [[entry, units], compile] = await timed('compile', async () => {
+    const [[entry, units, extraArchives], compile] = await timed('compile', async () => {
       const allKeys = [...emit.units, emit.entry];
       const cacheKeys = await Promise.all(allKeys.map(key => {
         const closure = headerClosure(emit.files, key);
@@ -623,26 +925,42 @@ export class Builder {
         else missing.push({ key, cacheKey });
       }));
       for (const key of emit.units) if (resolved.has(key)) reused.push(key);
-      if (missing.length > 0) {
-        const compiled = await toolchain.compileMany(emit.files, missing.map(item => item.key));
-        for (const { key, cacheKey } of missing) {
-          const object = compiled.get(key);
-          if (!object) throw new ToolchainError(`clang produced no object for ${key}`);
-          resolved.set(key, object);
-          this.objects.set(cacheKey, object);
-          await this.store?.putObject(cacheKey, object);
-        }
+      // Overlap missing TU compilation with lazy provider archive download (`P4D-5`).
+      const compileTask = missing.length > 0
+        ? toolchain.compileMany(emit.files, missing.map(item => item.key))
+        : Promise.resolve(new Map<string, Uint8Array>());
+      const archiveTask = linkPlan.extraIds.length > 0
+        ? Promise.all(linkPlan.extraIds.map(id => toolchain.loadProviderArchive(id)))
+        : Promise.resolve<ProviderArchiveInput[]>([]);
+      const [compileSettled, archiveSettled] = await Promise.allSettled([compileTask, archiveTask]);
+      checkCancelled();
+      if (compileSettled.status === 'rejected') throw compileSettled.reason;
+      if (archiveSettled.status === 'rejected') throw archiveSettled.reason;
+      const compiled = compileSettled.value;
+      for (const { key, cacheKey } of missing) {
+        const object = compiled.get(key);
+        if (!object) throw new ToolchainError(`clang produced no object for ${key}`);
+        resolved.set(key, object);
+        this.objects.set(cacheKey, object);
+        await this.store?.putObject(cacheKey, object);
       }
-      return [resolved.get(emit.entry) as Uint8Array, emit.units.map(key => resolved.get(key) as Uint8Array)] as const;
+      return [
+        resolved.get(emit.entry) as Uint8Array,
+        emit.units.map(key => resolved.get(key) as Uint8Array),
+        archiveSettled.value,
+      ] as const;
     });
+    checkCancelled();
     const [image, link] = await timed('link', async () => {
-      const linked = await toolchain.link(entry, units);
-      const prep = this.compiler.prepare_trace(linked);
+      const linked = await toolchain.link(entry, units, emit.providers, extraArchives);
+      checkCancelled();
+      const prep = compiler.prepare_trace(linked);
       const [optimized, runtimes] = await Promise.all([
         toolchain.optimize(prep.wasm, prep.map),
         toolchain.runtimeSources(prep.capabilities),
       ]);
-      return this.compiler.build_trace({
+      checkCancelled();
+      return compiler.build_trace({
         linked: optimized.wasm,
         map: optimized.map,
         identity,
@@ -651,12 +969,16 @@ export class Builder {
         ...runtimes,
       });
     });
+    checkCancelled();
+    const cuiHud = linkPlan.extraIds.includes('cui') && detectReachedCuiHud(files, emit.units);
     const build: Build = {
       image,
       sections: wasmSections(image.wasm),
       reused,
       ms: { check, compile, link },
       ...(generatedBindings !== null ? { generatedBindings } : {}),
+      ...(linkPlan.extraIds.length > 0 ? { providers: linkPlan.extraIds } : {}),
+      ...(cuiHud ? { cuiHud: true } : {}),
     };
     this.last = { identity, units: emit.units, build };
     await this.store?.putBuild(identity, { units: emit.units, build });
