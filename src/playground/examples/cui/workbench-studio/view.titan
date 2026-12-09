@@ -1,0 +1,154 @@
+--- The workbench window: the project tree (drag files between folders), the editor, diff
+-- and build log, and beside them the assistant's conversation over the task board.
+-- @module view
+
+local cui = import "cui"
+local layout = import "cui.layout"
+local controls = import "cui.controls"
+local data = import "cui.data"
+local ai = import "cui.ai"
+local social = import "cui.social"
+local icons = import "cui.icons"
+local strings = import "string"
+local project = import "project"
+local assistant = import "assistant"
+local workspace = import "workspace"
+local board = import "board"
+
+--- The window's theme and accent (tests draw offscreen with the same).
+const THEME: cui.ThemeMode = cui.THEME_DARK
+const ACCENT: cui.Accent = cui.ACCENT_ORANGE
+
+local const COLUMNS: {data.GridColumn} = { data.GridColumn { title = "Name", width = 196.0 } }
+
+--- What the window shows, and how it asks the assistant something.
+record Screen
+  const p: project.Project
+  const w: workspace.Workspace
+  const a: assistant.Assistant
+  const composer: cui.TextBuffer
+  --- Ask the assistant (main restarts its Task; tests run its steps themselves).
+  const ask: function(string)
+  ratio: float
+  --- The file tree's rectangle in window points, as of the previous frame.
+  tree: cui.Rect
+  --- Each card's title rectangle by card id, as of the previous frame.
+  const cards: {cui.Rect}
+  --- Calls of the tree's label and can_drop callbacks so far.
+  labels: integer
+  drop_checks: integer
+  --- The last drop on the tree: its nodes, and where they went.
+  const dropped: {integer}
+  drop_target: integer
+end
+
+local function clear<|T|>(items: {T})
+  for i = #items, 1, -1 do items[i] = nil end
+end
+
+--- A screen on the project, its workspace and an assistant.
+function Screen.new(p: project.Project, w: workspace.Workspace, a: assistant.Assistant, ask: function(string)): Screen
+  const none = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
+  return { p = p, w = w, a = a, composer = cui.TextBuffer("", 512), ask = ask, ratio = 0.58, tree = none,
+           cards = {}, labels = 0, drop_checks = 0, dropped = {}, drop_target = 0 }
+end
+
+local function icon_of(p: project.Project, n: integer): string
+  if p:is_folder(n) then return icons.FOLDER end
+  return icons.FILE
+end
+
+local function Screen:files(ui: cui.Context)
+  const p = self.p
+  layout.column { ui = ui, id = "files-box", width = cui.px(220.0), height = cui.FILL, pad = 8.0, gap = 6.0,
+                  bg = cui.COLOR_SURFACE, body = function ()
+    controls.text { ui = ui, text = "PROJECT", size = 12.0, color = cui.COLOR_TEXT_MUTED }
+    const events = data.tree_table { ui = ui, id = "files", columns = COLUMNS, nodes = p.nodes, height = cui.FILL,
+                                     draggable = true,
+      label = function (n: integer): string
+        self.labels = self.labels + 1
+        return project.NAMES[n]
+      end,
+      -- The top level holds only what is there: dragged files go into a folder or next to
+      -- a file inside one (CUI itself offers "inside" only on folders).
+      can_drop = function (target: integer, where: integer): boolean
+        self.drop_checks = self.drop_checks + 1
+        return where == cui.TREE_DROP_INSIDE or p.nodes[target].parent ~= 0
+      end,
+      body = function ()
+        while true do
+          const n = data.tree_table_row(ui)
+          if n == 0 then break end
+          data.tree_table_name(ui, project.NAMES[n], icon_of(p, n))
+        end
+      end }
+    if events.activated == project.MAIN or events.activated == project.PLUGIN_LUA then self.w.file = events.activated end
+    if #events.dropped > 0 then
+      clear(self.dropped)
+      for i = 1, #events.dropped do self.dropped[i] = events.dropped[i] end
+      self.drop_target = events.drop_target
+      data.tree_move(p.nodes, 1, events.dropped, events.drop_target, events.drop_where)
+    end
+  end }
+  self.tree = ui:rect_of(ui:make_id("files-box"))
+end
+
+local function plan_steps(a: assistant.Assistant): {ai.PlanStep}
+  const out: {ai.PlanStep} = {}
+  for i = 1, #a.plan do
+    const item = a.plan[i]
+    out[i] = ai.PlanStep { title = item.title, detail = item.detail, status = item.status }
+  end
+  return out
+end
+
+local function Screen:conversation(ui: cui.Context)
+  const a = self.a
+  social.chat_message { ui = ui, text = a.prompt, mine = true, author = "You" }
+  if a.events > 0 then
+    ai.reasoning { ui = ui, id = "reasoning", thinking = a.thinking, title = "Reasoning", body = function ()
+      controls.muted(ui, "greet should take an excited flag, and main should greet the name it is given.")
+    end }
+  end
+  if #a.plan > 0 then ai.agent_plan { ui = ui, id = "plan", steps = plan_steps(a), title = "Plan" } end
+  for i = 1, #a.tools do
+    const t = a.tools[i]
+    ai.tool_call { ui = ui, id = strings.format("tool-%d", i), name = t.name, status = t.status, detail = t.detail,
+                   output = t.output }
+  end
+  if a.answer ~= "" then social.chat_message { ui = ui, text = a.answer, mine = false, author = "Assistant", markdown = true } end
+end
+
+-- The composer under the conversation: sending asks the assistant again.
+local function Screen:build_composer(ui: cui.Context)
+  const action = ai.chat_composer { ui = ui, id = "composer", buffer = self.composer, placeholder = "Ask the assistant",
+                                    busy = not self.a:done() }
+  if action == cui.COMPOSER_SEND and not self.composer:is_empty() then
+    self.ask(self.composer:text())
+    self.composer:clear()
+  end
+end
+
+--- One frame of the window.
+-- @param ui The frame's context.
+function Screen:build(ui: cui.Context)
+  self.w:copy_log(self.a.log, ui:time())
+  layout.row { ui = ui, width = cui.FILL, height = cui.FILL, bg = cui.COLOR_BACKGROUND, body = function ()
+    self:files(ui)
+    self.ratio = layout.split { ui = ui, id = "main", ratio = self.ratio, min_first = 420.0, min_second = 360.0,
+      body_first = function ()
+        layout.column { ui = ui, width = cui.FILL, height = cui.FILL, pad = 12.0, body = function ()
+          self.w:build(ui)
+        end }
+      end,
+      body_second = function ()
+        layout.column { ui = ui, width = cui.FILL, height = cui.FILL, pad = 12.0, gap = 10.0, body = function ()
+          layout.scroll { ui = ui, id = "chat", width = cui.FILL, height = cui.FILL, body = function ()
+            layout.column { ui = ui, width = cui.FILL, gap = 8.0, body = function () self:conversation(ui) end }
+          end }
+          self:build_composer(ui)
+          board.build(ui, self.p, self.cards)
+        end }
+      end }
+  end }
+end

@@ -1,0 +1,156 @@
+--- Caffeine in the bloodstream over a day: each cup absorbed over about 45 minutes and
+-- cleared with a five-hour half-life, the total's peak, what is left at bedtime, and the
+-- latest time the last cup could be drunk to fall asleep under the line.
+-- @module model
+
+local math = import "math"
+local strings = import "string"
+
+--- At most this many cups.
+const MAX_CUPS: integer = 12
+--- Samples of the curve: every ten minutes from 06:00 to 06:00 the next day.
+const SAMPLES: integer = 145
+--- The day the chart spans, in hours since midnight.
+const DAY_START: float = 6.0
+const DAY_END: float = 30.0
+const BEDTIME: float = 23.0
+--- What still lets you fall asleep, in mg (for this example).
+const LIMIT_MG: float = 50.0
+--- One cup of coffee, in mg.
+const CUP_MG: float = 95.0
+--- Elimination half-life, in hours.
+const HALF_LIFE: float = 5.0
+
+local const KE: float = math.log(2.0) / HALF_LIFE
+local const KA: float = math.log(2.0) / 0.25
+
+--- One cup's caffeine (mg) `t` hours after drinking it.
+function cup_level(t: float): float
+  if t <= 0.0 then return 0.0 end
+  return CUP_MG * KA / (KA - KE) * (math.exp(-KE * t) - math.exp(-KA * t))
+end
+
+--- The total caffeine at `at` from the first `n` cups of `cups`.
+function level_at(cups: {float}, n: integer, at: float): float
+  local s = 0.0
+  for i = 1, n do s = s + cup_level(at - cups[i]) end
+  return s
+end
+
+--- The time of sample `s` (1 .. SAMPLES), in hours since midnight.
+function sample_time(s: integer): float
+  return DAY_START + (DAY_END - DAY_START) * (s - 1) / (SAMPLES - 1)
+end
+
+--- `h` hours since midnight as "HH:MM" (the next day wraps to 00:00).
+function clock_text(h: float): string
+  const m = (math.tointeger(math.floor(h * 60.0 + 0.5)) or 0) % (24 * 60)
+  return strings.format("%02d:%02d", m // 60, m % 60)
+end
+
+--- `h` snapped to the nearest quarter hour.
+function snap(h: float): float
+  return math.floor(h * 4.0 + 0.5) / 4.0
+end
+
+--- The bedtime verdict for the day's cups.
+union Verdict
+  empty()
+  cutoff(hour: float)
+  over_limit()
+end
+
+--- The day's cups and what follows from them.
+record Model
+  --- Times of the cups, hours since midnight, kept sorted by the event track.
+  const cups: {float}
+  --- The selected cup (1-based), 0 for none.
+  selected: integer
+  --- Each cup's share of the curve, one array of SAMPLES per cup slot (reused).
+  const curves: {{float}}
+  --- The total's peak (mg) and when it is.
+  peak: float
+  peak_at: float
+  --- What is left at bedtime (mg).
+  at_bed: float
+  verdict: Verdict
+end
+
+--- The example's day: cups at 08:00, 10:45 and 12:15, the last one selected.
+function Model.new(): Model
+  const curves: {{float}} = {}
+  for c = 1, MAX_CUPS do
+    const curve: {float} = {}
+    for s = 1, SAMPLES do curve[s] = 0.0 end
+    curves[c] = curve
+  end
+  const m: Model = { cups = { 8.0, 10.75, 12.25 }, selected = 3, curves = curves, peak = 0.0, peak_at = DAY_START,
+                     at_bed = 0.0, verdict = Verdict.empty() }
+  m:update()
+  return m
+end
+
+-- The latest quarter hour the last cup could be drunk and still be under the line at bed.
+local function Model:find_verdict(): Verdict
+  const n = #self.cups
+  if n == 0 then return Verdict.empty() end
+  const prior = level_at(self.cups, n - 1, BEDTIME)
+  if prior > LIMIT_MG then return Verdict.over_limit() end
+  local lo, hi = DAY_START, BEDTIME
+  for _ = 1, 40 do
+    const mid = (lo + hi) / 2.0
+    if prior + cup_level(BEDTIME - mid) <= LIMIT_MG then lo = mid else hi = mid end
+  end
+  return Verdict.cutoff(math.floor(lo * 4.0) / 4.0)
+end
+
+--- Recompute the curves, the peak, the level at bed and the verdict from the cups.
+function Model:update()
+  const n = #self.cups
+  local peak, peak_at = 0.0, DAY_START
+  for s = 1, SAMPLES do
+    const at = sample_time(s)
+    local total = 0.0
+    for c = 1, n do
+      const v = cup_level(at - self.cups[c])
+      self.curves[c][s] = v
+      total = total + v
+    end
+    if total > peak then peak, peak_at = total, at end
+  end
+  self.peak, self.peak_at = peak, peak_at
+  self.at_bed = level_at(self.cups, n, BEDTIME)
+  self.verdict = self:find_verdict()
+end
+
+--- The verdict formatted for the dot-matrix display.
+function Model:verdict_text(): string
+  case self.verdict
+  when empty() then return "NO CUPS YET"
+  when over_limit() then return "OVER THE LINE EVEN WITHOUT THE LAST CUP"
+  when cutoff(hour) then return "LAST CUP BY " .. clock_text(hour)
+  end
+end
+
+--- Whether the verdict is bad news (drawn in the accent color).
+function Model:is_over(): boolean
+  case self.verdict
+  when over_limit() then return true
+  else return false
+  end
+end
+
+--- Pour a cup at `h` (snapped to the quarter hour) and select it; no-op when full.
+function Model:pour(h: float)
+  const n = #self.cups
+  if n >= MAX_CUPS then return end
+  const at = snap(h)
+  local i = n + 1
+  while i > 1 and self.cups[i - 1] > at do
+    self.cups[i] = self.cups[i - 1]
+    i = i - 1
+  end
+  self.cups[i] = at
+  self.selected = i
+  self:update()
+end

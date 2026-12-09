@@ -1,0 +1,96 @@
+--- SQLite persistence for todo-cui.
+-- Every function and method except `Item` construction runs inside an async Task:
+-- `titan.sqlite3` performs its work on libuv's thread pool and suspends the caller.
+-- @module store
+
+local sqlite3 = import "sqlite3"
+
+--- One todo entry as stored on disk.
+record Item
+  id: integer
+  title: string
+  done: boolean
+end
+
+--- An open todo database (one SQLite connection).
+record Store
+  local const db: sqlite3.Connection
+  local closed: boolean
+end
+
+local function exec(db: sqlite3.Connection, sql: string, ...: value): integer
+  const stmt = db:prepare(sql)
+  defer stmt:close()
+  return stmt:execute(...)
+end
+
+--- Open (creating if needed) the database at `path`.
+-- Uses SQLite's default rollback journal: a single writer needs no WAL.
+-- @param path Database file path; never `":memory:"` for persistence.
+-- @return The open store; close it with `Store:close()`.
+function open(path: string): Store
+  const db = sqlite3.connect(path)
+  local opened = false
+  defer if not opened then db:close() end
+  exec(db, "CREATE TABLE IF NOT EXISTS items("
+    .. "id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)")
+  const s: Store = { db = db, closed = false }
+  opened = true
+  return s
+end
+
+--- Load every item ordered by id.
+-- @return The items currently on disk.
+function Store:load(): {Item}
+  const stmt = self.db:prepare("SELECT id, title, done FROM items ORDER BY id")
+  defer stmt:close()
+  const cursor = stmt:query()
+  defer cursor:close()
+  const items: {Item} = {}
+  for row in cursor:fetch do
+    const id: integer = row:get(1)
+    const title: string = row:get(2)
+    const done: integer = row:get(3)
+    items[#items + 1] = Item(id, title, done ~= 0)
+  end
+  return items
+end
+
+--- Insert a new item with an application-assigned id.
+-- @param id Unique id (the application uses max(id) + 1).
+-- @param title Item text.
+function Store:insert(id: integer, title: string)
+  exec(self.db, "INSERT INTO items(id, title, done) VALUES (?, ?, 0)", id, title)
+end
+
+--- Mark an item done or not done.
+-- @param id Item id.
+-- @param done New state.
+function Store:set_done(id: integer, done: boolean)
+  exec(self.db, "UPDATE items SET done = ? WHERE id = ?", done, id)
+end
+
+--- Delete one item.
+-- @param id Item id.
+function Store:remove(id: integer)
+  exec(self.db, "DELETE FROM items WHERE id = ?", id)
+end
+
+--- Delete every finished item.
+-- @return Number of deleted rows.
+function Store:remove_done(): integer
+  return exec(self.db, "DELETE FROM items WHERE done <> 0")
+end
+
+--- Close the database. Idempotent.
+function Store:close()
+  if self.closed then return end
+  self.closed = true
+  self.db:close()
+end
+
+--- Whether `close()` has run.
+-- @return `true` once closed.
+function Store:is_closed(): boolean
+  return self.closed
+end

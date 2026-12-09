@@ -1,0 +1,114 @@
+--- A scripted coding assistant: it reasons, plans three steps, calls two tools, and
+-- answers. `step` advances it by one event and is pure (no clock, no Tasks): the window
+-- runs it from a Task on a timer, the tests call it directly.
+-- @module assistant
+
+local cui = import "cui"
+
+--- One planned step.
+record PlanItem
+  const title: string
+  detail: string?
+  status: cui.TaskStatus
+end
+
+--- One tool call.
+record ToolCall
+  const name: string
+  const detail: string
+  status: cui.TaskStatus
+  output: string?
+end
+
+--- The conversation so far.
+record Assistant
+  --- What was asked.
+  prompt: string
+  --- Reasoning is in progress.
+  thinking: boolean
+  const plan: {PlanItem}
+  const tools: {ToolCall}
+  --- The answer, as much of it as has streamed in.
+  answer: string
+  --- Lines the assistant wrote to the build log since it started, oldest first.
+  const log: {string}
+  --- Events applied so far.
+  events: integer
+end
+
+local const ANSWER: string = "Done: `greet` now takes `excited`, `main` reads the name from its arguments, "
+  .. "and the tests pass. The diff tab shows the change."
+
+local function clear<|T|>(items: {T})
+  for i = #items, 1, -1 do items[i] = nil end
+end
+
+--- An assistant asked `prompt`, before its first event.
+function Assistant.new(prompt: string): Assistant
+  return { prompt = prompt, thinking = false, plan = {}, tools = {}, answer = "", log = {}, events = 0 }
+end
+
+--- Start over with a new question.
+function Assistant:ask(prompt: string)
+  self.prompt = prompt
+  self.thinking = false
+  clear(self.plan)
+  clear(self.tools)
+  clear(self.log)
+  self.answer = ""
+  self.events = 0
+end
+
+--- Every event of the script has been applied.
+function Assistant:done(): boolean
+  return self.events >= STEPS
+end
+
+--- Events in the script.
+const STEPS: integer = 8
+
+--- Apply the next event; returns what happened, or nil when the script is over.
+function Assistant:step(): string?
+  if self.events >= STEPS then return nil end
+  self.events = self.events + 1
+  const e = self.events
+  if e == 1 then
+    self.thinking = true
+    return "thinking"
+  elseif e == 2 then
+    self.plan[1] = PlanItem { title = "Read main.titan", status = cui.TASK_PENDING }
+    self.plan[2] = PlanItem { title = "Run the tests", status = cui.TASK_PENDING }
+    self.plan[3] = PlanItem { title = "Explain the change", status = cui.TASK_PENDING }
+    return "planned"
+  elseif e == 3 then
+    self.thinking = false
+    self.plan[1].status = cui.TASK_RUNNING
+    self.tools[1] = ToolCall { name = "read_file", detail = "src/main.titan", status = cui.TASK_RUNNING }
+    return "reading"
+  elseif e == 4 then
+    self.tools[1].status = cui.TASK_DONE
+    self.tools[1].output = "12 lines"
+    self.plan[1].status = cui.TASK_DONE
+    self.plan[2].status = cui.TASK_RUNNING
+    self.tools[2] = ToolCall { name = "run_tests", detail = "titanc --test", status = cui.TASK_RUNNING }
+    self.log[#self.log + 1] = "titanc --test --tree . --test-dir tests"
+    return "testing"
+  elseif e == 5 then
+    self.log[#self.log + 1] = "tests.view_test: 3 passed"
+    return "testing"
+  elseif e == 6 then
+    self.tools[2].status = cui.TASK_DONE
+    self.tools[2].output = "3 passed, 0 failed"
+    self.log[#self.log + 1] = "[  PASSED  ] 3 tests."
+    self.plan[2].status = cui.TASK_DONE
+    self.plan[2].detail = "3 passed"
+    self.plan[3].status = cui.TASK_RUNNING
+    return "tested"
+  elseif e == 7 then
+    self.answer = "Done: `greet` now takes `excited`, "
+    return "answering"
+  end
+  self.answer = ANSWER
+  self.plan[3].status = cui.TASK_DONE
+  return "answered"
+end

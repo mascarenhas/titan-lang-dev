@@ -4,11 +4,16 @@ import { copy } from "../content/copy";
 import { el, part } from "./dom";
 import { bindPopover, type Popover } from "./popover";
 
-export type TierView = { state: "ready" | "loading" | "pending" | "failed"; percent: number | null };
+export type TierView = {
+  state: "ready" | "loading" | "pending" | "on-demand" | "failed";
+  percent: number | null;
+  note?: string;
+};
 
 export interface PanelView {
   tier1: TierView;
   tier2: TierView;
+  cui?: TierView;
   sessionOnly: boolean;
 }
 
@@ -23,8 +28,10 @@ export interface PanelController extends Popover {
 }
 
 function tierStatus(tier: TierView): string {
+  if (tier.note) return tier.note;
   if (tier.state === "ready") return copy.pipeline.tierReady;
   if (tier.state === "pending") return copy.pipeline.tierPending;
+  if (tier.state === "on-demand") return copy.pipeline.cuiOnDemand;
   if (tier.state === "loading") return tier.percent === null ? "…" : `${tier.percent}%`;
   return copy.output.chipFailed;
 }
@@ -47,13 +54,13 @@ export function createToolchainPanel(popover: HTMLElement, trigger: HTMLElement,
   return {
     ...disclosure,
     render(view) {
+      const rows: Array<readonly [string, TierView]> = [
+        [copy.pipeline.tier1, view.tier1],
+        [copy.pipeline.tier2, view.tier2],
+        ...(view.cui ? [[copy.pipeline.cui, view.cui] as const] : []),
+      ];
       tiers.replaceChildren(
-        ...(
-          [
-            [copy.pipeline.tier1, view.tier1],
-            [copy.pipeline.tier2, view.tier2],
-          ] as const
-        ).map(([label, tier]) =>
+        ...rows.map(([label, tier]) =>
           el(
             "li",
             { "data-state": tier.state },

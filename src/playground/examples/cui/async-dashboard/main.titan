@@ -1,0 +1,59 @@
+--- async-dashboard: live service telemetry, offline. A seeded source stands in for the
+-- network: a producer Task emits one JSON line every 500 ms into a bounded channel, a
+-- decoder Task parses it into the model and asks the window for a frame. Between samples
+-- the window sleeps; paused, it takes no frames at all. The same file is a native window
+-- and a browser canvas.
+-- Usage: async-dashboard [--snapshot]
+--   --snapshot    no Tasks: 120 samples from seed 2026, paused (screenshots and tests)
+-- @module main
+
+local cui = import "cui"
+local app = import "cui.app"
+local model = import "model"
+local telemetry = import "telemetry"
+local view = import "view"
+
+--- The seed every run starts from.
+const SEED: integer = 2026
+--- Milliseconds between samples.
+const INTERVAL_MS: integer = 500
+--- Samples the model keeps (one minute).
+const HISTORY: integer = 120
+
+--- The model `--snapshot` shows: HISTORY samples from SEED.
+function snapshot_model(): model.Model
+  const m = model.Model(HISTORY)
+  const src = telemetry.Source(SEED)
+  for _ = 1, HISTORY do m:push(src:sample()) end
+  return m
+end
+
+local function has(args: {string}, flag: string): boolean
+  for i = 1, #args do
+    if args[i] == flag then return true end
+  end
+  return false
+end
+
+function main(args: {string}): integer
+  const snapshot = has(args, "--snapshot")
+  const m = snapshot and snapshot_model() or model.Model(HISTORY)
+  const window = app.create { title = "Async dashboard", width = 1100, height = 720, theme = view.THEME,
+                              accent = view.ACCENT }
+  -- Defers run in reverse: the feed's Tasks are all finished before the window closes.
+  defer window:close()
+  if snapshot then
+    const s = view.Screen(m, nil)
+    window:run(function (ui: cui.Context) s:build(ui) end)
+    return 0
+  end
+  const feed = telemetry.Feed(telemetry.Source(SEED), INTERVAL_MS, function (s: telemetry.Sample)
+    m:push(s)
+    if not window:is_closed() then window:request_redraw() end
+  end)
+  defer feed:stop()
+  feed:start()
+  const s = view.Screen(m, feed)
+  window:run(function (ui: cui.Context) s:build(ui) end)
+  return 0
+end

@@ -26,8 +26,14 @@ import zlib from 'node:zlib';
 import { unzipSync } from 'fflate';
 import { chromium } from 'playwright-core';
 import { build as viteBuild } from 'vite';
-import { hasDtsFiles, isCompilerSourcePath } from '../src/playground/engine/paths.ts';
-import { Builder, compilerSources, openCompiler, Toolchain } from '../src/playground/engine/toolchain.ts';
+import { manifestCacheScope, validateManifestStructure } from '../src/playground/engine/assets.ts';
+import { hasDtsFiles, isCompilerSourcePath, isPreviewMode, PREVIEW_MODES } from '../src/playground/engine/paths.ts';
+import { analysisProfile, detectLocalCuiShadow, scanTitanImports } from '../src/playground/engine/providers.ts';
+import { MAX_EPHEMERAL_FILE_BYTES, StorageRelay } from '../src/playground/engine/storage-relay.ts';
+import {
+  Builder, compilerSources, loadProviderCatalog, loadTier1Assets, openCompiler, TIER2_PATHS, Toolchain,
+  verifyEmittedProviders,
+} from '../src/playground/engine/toolchain.ts';
 import { mimeOf, serveAssets } from './build-playground-assets.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -327,7 +333,271 @@ const PREVIEW = {
     const frameImage = await canvas.screenshot();
     expect(frameImage.length > 8000, `${label}: the renderer draws a non-trivial frame (${frameImage.length} B PNG)`);
   },
+  'hello-cui': async (frame, label, expect) => {
+    const canvas = frame.locator('canvas').first();
+    const before = await waitForCanvasDrawn(frame, 25_000);
+    expect(before !== null && pngColorCount(before) > 20, `${label}: hello-cui canvas rendered`);
+    if (!before) return;
+    await canvas.click({ position: { x: 80, y: 172 } });
+    const changed = await waitForCanvasDiff(frame, before, 30, 5_000);
+    expect(changed > 30, `${label}: clicking "Click me" updated counter pixels (${changed} px)`);
+    const taCount = await frame.locator('textarea').count();
+    expect(taCount === 1, `${label}: CUI host mounts single hidden IME textarea (${taCount})`);
+  },
+  'todo-cui': async (frame, label, expect) => {
+    const canvas = frame.locator('canvas').first();
+    const before = await waitForCanvasDrawn(frame, 25_000);
+    expect(before !== null && pngColorCount(before) > 20, `${label}: todo-cui canvas rendered`);
+    if (!before) return;
+    await canvas.click({ position: { x: 200, y: 90 } });
+    await frame.waitForTimeout(200);
+    const focusedTa = await frame.evaluate(() => document.activeElement?.tagName === 'TEXTAREA');
+    expect(focusedTa, `${label}: clicking input focuses IME textarea without #stage stealing focus`);
+    await frame.page().keyboard.insertText('Verify playground task');
+    await frame.page().keyboard.press('Enter');
+    const rowChanged = await waitForCanvasDiff(
+      frame, before, 150, 8_000,
+      { x0: 0, y0: 150, x1: before.width, y1: Math.min(before.height, 480) },
+    );
+    expect(rowChanged > 150, `${label}: adding a task rendered a row (${rowChanged} px)`);
+  },
+  'caffeine-instrument': async (frame, label, expect) => {
+    const canvas = frame.locator('canvas').first();
+    const before = await waitForCanvasDrawn(frame, 25_000);
+    expect(before !== null && pngColorCount(before) > 20, `${label}: caffeine-instrument canvas rendered`);
+    if (!before) return;
+    const box = await canvas.boundingBox();
+    expect(box !== null && box.width >= 300, `${label}: canvas has non-zero layout box`);
+    if (!box) return;
+    const ACCENT = [107, 163, 255];
+    const countAccent = img => {
+      const y0 = Math.max(0, img.height - 70);
+      const y1 = Math.max(y0, img.height - 16);
+      let n = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = 20; x < img.width - 20; x++) {
+          if (rgbNear(pngPixel(img, x, y), ACCENT, 34)) n++;
+        }
+      }
+      return n;
+    };
+    const beforeAccent = countAccent(before);
+    expect(beforeAccent === 0, `${label}: default caffeine verdict is non-warning (${beforeAccent} accent px)`);
+    const colW = Math.min(box.width, 880);
+    const left = (box.width - colW) / 2;
+    const x16 = Math.round(left + 28 + (colW - 56 - 34) * (10 / 24));
+    await canvas.click({ position: { x: x16, y: 260 } });
+    let warned = 0;
+    const deadline = Date.now() + 6_000;
+    while (Date.now() < deadline) {
+      const cur = decodePng(await canvas.screenshot());
+      warned = countAccent(cur);
+      if (warned > 120) break;
+      await frame.waitForTimeout(200);
+    }
+    expect(warned > 120, `${label}: clicking chart at 16:00 poured a cup and lit warning verdict (${warned} accent px)`);
+  },
+  'async-dashboard': async (frame, label, expect) => {
+    const canvas = frame.locator('canvas').first();
+    const a = await waitForCanvasDrawn(frame, 25_000);
+    expect(a !== null && pngColorCount(a) > 20, `${label}: async-dashboard canvas rendered`);
+    if (!a) return;
+    const liveMoved = await waitForCanvasDiff(frame, a, 40, 4_000);
+    expect(liveMoved > 40, `${label}: live telemetry samples redraw canvas (${liveMoved} px)`);
+    const box = await canvas.boundingBox();
+    const sideY = box ? Math.max(120, Math.round(box.height - 100)) : 500;
+    await canvas.click({ position: { x: 100, y: sideY } });
+    await frame.waitForTimeout(150);
+    // Ctrl+K opens command palette; Escape closes it without stopping the app.
+    await frame.page().keyboard.press('Control+k');
+    await frame.waitForTimeout(450);
+    await frame.page().keyboard.press('Escape');
+    await frame.waitForTimeout(350);
+    expect(await canvas.count() === 1, `${label}: Escape inside command palette did not stop preview`);
+    // Reopen palette and run "pause".
+    await frame.page().keyboard.press('Control+k');
+    await frame.waitForTimeout(450);
+    await frame.page().keyboard.insertText('pause');
+    await frame.waitForTimeout(250);
+    await frame.page().keyboard.press('Enter');
+    await frame.waitForTimeout(1_400);
+    const pausedA = decodePng(await canvas.screenshot());
+    await frame.waitForTimeout(1_200);
+    const pausedB = decodePng(await canvas.screenshot());
+    const stillDiff = pngDiff(pausedA, pausedB);
+    expect(stillDiff === 0, `${label}: paused dashboard stays still (${stillDiff} px changed)`);
+  },
+  'orbital-hud': async (frame, label, expect) => {
+    const canvas = frame.locator('canvas').first();
+    const a = await waitForCanvasDrawn(frame, 25_000);
+    expect(a !== null && pngColorCount(a) > 20, `${label}: orbital-hud canvas rendered`);
+    if (!a) return;
+    const moving = await waitForCanvasDiff(frame, a, 1, 2_500);
+    expect(moving > 0, `${label}: orbit animates while playing (${moving} px)`);
+    // Click Play/Pause button (top-left control panel).
+    await canvas.click({ position: { x: 70, y: 88 } });
+    await frame.waitForTimeout(700);
+    const pausedA = decodePng(await canvas.screenshot());
+    await frame.waitForTimeout(600);
+    const pausedB = decodePng(await canvas.screenshot());
+    expect(pngDiff(pausedA, pausedB) === 0, `${label}: Pause freezes orbital animation (${pngDiff(pausedA, pausedB)} px)`);
+    await canvas.click({ position: { x: 70, y: 88 } });
+    const resumed = await waitForCanvasDiff(frame, pausedB, 1, 2_500);
+    expect(resumed > 0, `${label}: clicking Play resumes orbital animation (${resumed} px)`);
+  },
+  'workbench-studio': async (frame, label, expect) => {
+    const canvas = frame.locator('canvas').first();
+    const a0 = await waitForCanvasDrawn(frame, 25_000);
+    expect(a0 !== null && pngColorCount(a0) > 20, `${label}: workbench-studio canvas rendered`);
+    if (!a0) return;
+    // Wait briefly for scripted assistant + highlighted editor pane to settle.
+    await frame.waitForTimeout(2_000);
+    const a = decodePng(await canvas.screenshot());
+    const KEYWORD = [198, 153, 248];
+    let kw = 0;
+    for (let y = 55; y < Math.min(a.height, 360); y++) {
+      for (let x = 230; x < Math.min(a.width, 860); x++) {
+        if (rgbNear(pngPixel(a, x, y), KEYWORD, 16)) kw++;
+      }
+    }
+    expect(kw > 150, `${label}: Titan keywords highlighted in code editor (${kw} px)`);
+    await canvas.click({ position: { x: 313, y: 30 } });
+    const diffChanged = await waitForCanvasDiff(frame, a, 3_000, 4_000);
+    expect(diffChanged > 3_000, `${label}: clicking Diff tab switches view (${diffChanged} px)`);
+  },
 };
+
+function rgbNear(a, b, tol) {
+  return Math.abs(a[0] - b[0]) <= tol && Math.abs(a[1] - b[1]) <= tol && Math.abs(a[2] - b[2]) <= tol;
+}
+
+/** Pure-Node 8-bit RGB/RGBA PNG decoder (filters 0..4) for WebGL2/Canvas2D screenshot pixel oracles. */
+function decodePng(buf) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let width = 0, height = 0, bitDepth = 0, colorType = 0;
+  const idats = [];
+  let offset = 8;
+  while (offset + 8 <= bytes.length) {
+    const len = view.getUint32(offset);
+    const type = String.fromCharCode(bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]);
+    const start = offset + 8;
+    if (type === 'IHDR') {
+      width = view.getUint32(start);
+      height = view.getUint32(start + 4);
+      bitDepth = bytes[start + 8];
+      colorType = bytes[start + 9];
+    } else if (type === 'IDAT') {
+      idats.push(bytes.subarray(start, start + len));
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset = start + len + 4;
+  }
+  if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6)) {
+    throw new Error(`unsupported PNG format (depth=${bitDepth}, colorType=${colorType})`);
+  }
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const raw = zlib.inflateSync(Buffer.concat(idats));
+  const prev = new Uint8Array(stride);
+  const cur = new Uint8Array(stride);
+  const data = new Uint8Array(width * height * 4);
+  const paeth = (a, b, c) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  let src = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = raw[src++];
+    for (let x = 0; x < stride; x++) {
+      const v = raw[src++];
+      const a = x >= bpp ? cur[x - bpp] : 0;
+      const b = prev[x];
+      const c = x >= bpp ? prev[x - bpp] : 0;
+      let recon = v;
+      if (filter === 1) recon = (v + a) & 255;
+      else if (filter === 2) recon = (v + b) & 255;
+      else if (filter === 3) recon = (v + ((a + b) >> 1)) & 255;
+      else if (filter === 4) recon = (v + paeth(a, b, c)) & 255;
+      cur[x] = recon;
+    }
+    const rowOut = y * width * 4;
+    for (let x = 0; x < width; x++) {
+      const i = x * bpp;
+      const o = rowOut + x * 4;
+      data[o] = cur[i];
+      data[o + 1] = cur[i + 1];
+      data[o + 2] = cur[i + 2];
+      data[o + 3] = bpp === 4 ? cur[i + 3] : 255;
+    }
+    prev.set(cur);
+  }
+  return { width, height, data };
+}
+
+function pngPixel(img, x, y) {
+  const cx = Math.max(0, Math.min(img.width - 1, Math.floor(x)));
+  const cy = Math.max(0, Math.min(img.height - 1, Math.floor(y)));
+  const i = (cy * img.width + cx) * 4;
+  return [img.data[i], img.data[i + 1], img.data[i + 2]];
+}
+
+function pngColorCount(img, cap = 64) {
+  const colors = new Set();
+  for (let i = 0; i < img.data.length && colors.size < cap; i += 4 * 29) {
+    colors.add((img.data[i] << 16) | (img.data[i + 1] << 8) | img.data[i + 2]);
+  }
+  return colors.size;
+}
+
+function pngDiff(a, b, region = null, tol = 24) {
+  const x0 = Math.max(0, region?.x0 ?? 0);
+  const y0 = Math.max(0, region?.y0 ?? 0);
+  const x1 = Math.min(a.width, b.width, region?.x1 ?? a.width);
+  const y1 = Math.min(a.height, b.height, region?.y1 ?? a.height);
+  let n = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const ia = (y * a.width + x) * 4;
+      const ib = (y * b.width + x) * 4;
+      if (Math.abs(a.data[ia] - b.data[ib]) > tol ||
+          Math.abs(a.data[ia + 1] - b.data[ib + 1]) > tol ||
+          Math.abs(a.data[ia + 2] - b.data[ib + 2]) > tol) n++;
+    }
+  }
+  return n;
+}
+
+async function waitForCanvasDrawn(frame, timeout = 20_000) {
+  const canvas = frame.locator('canvas').first();
+  await canvas.waitFor({ state: 'visible', timeout });
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    try {
+      const img = decodePng(await canvas.screenshot());
+      if (pngColorCount(img) > 20) return img;
+    } catch { /* canvas still initializing */ }
+    await frame.waitForTimeout(200);
+  }
+  return null;
+}
+
+async function waitForCanvasDiff(frame, baseline, minPixels, timeout = 5_000, region = null) {
+  const canvas = frame.locator('canvas').first();
+  const deadline = Date.now() + timeout;
+  let last = 0;
+  while (Date.now() < deadline) {
+    try {
+      const cur = decodePng(await canvas.screenshot());
+      last = pngDiff(baseline, cur, region);
+      if (last >= minPixels) return last;
+    } catch { /* retry */ }
+    await frame.waitForTimeout(180);
+  }
+  return last;
+}
 
 async function canvasDrawn(frame) {
   return frame.evaluate(() => {
@@ -340,7 +610,6 @@ async function canvasDrawn(frame) {
     return colors.size >= 8;
   });
 }
-
 const slugs = examples.map(example => example.slug);
 if (slugs.length === 0) fatal('the examples registry is empty');
 const isPreview = example => 'bindings.js' in example.files || hasDtsFiles(example.files) || example.previewMode !== 'console';
@@ -366,30 +635,21 @@ const physicalPath = row => (row.encoding === 'gzip' ? `${row.path}.gz` : row.pa
 const staged = path.resolve(options.assets);
 const manifest = JSON.parse(fs.readFileSync(path.join(staged, 'playground-assets.json'), 'utf8'));
 {
-  if (manifest.schema !== 2 || manifest.profile !== 'validation') fatal('the staged manifest schema or profile is invalid');
-  if (typeof manifest.version !== 'string' || manifest.version.length === 0 || manifest.version.length > 128 ||
-      manifest.version === '.' || manifest.version === '..' || !VERSION_ID.test(manifest.version)) {
-    fatal(`invalid staged manifest version ${JSON.stringify(manifest.version)}`);
+  try {
+    validateManifestStructure(manifest);
+  } catch (error) {
+    fatal(`invalid staged manifest: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (!Array.isArray(manifest.assets) || manifest.assets.length === 0) fatal('the staged manifest has no assets');
   for (const row of manifest.assets) {
-    if (row.path.endsWith('.gz')) fatal(`${row.path}: logical asset path must not end in .gz`);
-    if (row.encoding !== 'identity' && row.encoding !== 'gzip') fatal(`${row.path}: invalid encoding ${row.encoding}`);
-    if (!Number.isSafeInteger(row.wireBytes) || row.wireBytes < 0 || row.wireBytes >= MAX_WIRE_BYTES) {
-      fatal(`${row.path}: wireBytes ${row.wireBytes} out of bounds (< 25 MiB)`);
-    }
-    if (!Number.isSafeInteger(row.bytes) || row.bytes < 0 || row.bytes > MAX_DECODED_BYTES) {
-      fatal(`${row.path}: bytes ${row.bytes} out of bounds (<= 128 MiB)`);
-    }
-    if (row.encoding === 'identity' && row.wireBytes !== row.bytes) {
-      fatal(`${row.path}: identity row wireBytes must equal bytes`);
-    }
+    check(!('sha256' in row), `${row.path}: manifest.assets row must stay digest-free (obs-054f0847)`);
   }
 }
 const versionDir = path.join(staged, manifest.version);
 const rows = new Map(manifest.assets.map(row => [row.path, row]));
 const verified = new Map();
+const nodeAssetLookups = [];
 function assetBytes(name) {
+  nodeAssetLookups.push(name);
   if (!verified.has(name)) {
     const row = rows.get(name);
     if (!row) throw new Error(`${name} is not in the manifest`);
@@ -409,6 +669,7 @@ function assetBytes(name) {
 }
 const nodeAssets = {
   version: manifest.version,
+  manifest,
   bytes: async name => assetBytes(name),
   wasmModule: async name => WebAssembly.compile(assetBytes(name)),
   importModule: async name => {
@@ -421,16 +682,29 @@ const nodeAssets = {
 
 // The release carries the link plan and the notices of everything it
 // redistributes, each checked against its manifest size.
-for (const name of ['link-plan.json', 'licenses/image-NOTICES.txt', 'licenses/binaryen-LICENSE.txt',
+const requiredNotices = ['link-plan.json', 'licenses/image-NOTICES.txt', 'licenses/binaryen-LICENSE.txt',
   'licenses/emscripten/emscripten-LICENSE.txt', 'licenses/toolchain/llvm-LICENSE.txt', 'licenses/toolchain/wasi-libc-LICENSE.txt',
   'licenses/toolchain/yowasp-clang-LICENSE.txt', 'licenses/toolchain/yowasp-runtime-LICENSE.txt', 'licenses/titan-LICENSE.txt',
-  'vendor/three.LICENSE.txt']) {
+  'vendor/three.LICENSE.txt'];
+if (manifest.providers?.cui) requiredNotices.push(manifest.providers.cui.noticesPath);
+for (const name of requiredNotices) {
   try {
     check(assetBytes(name).length > 0, `the release carries ${name}`);
   } catch (error) {
     check(false, `the release carries ${name} (${error.message})`);
   }
 }
+// Verify P0 geometric growth patch & -O1 recipe invariant on staged assets.
+{
+  const llvmText = text.decode(assetBytes('llvm.mjs'));
+  check(/this\.file\._owned/.test(llvmText) && /cap\s*\*=\s*2/.test(llvmText) &&
+    !/new Uint8Array\(Math\.max\(this\.file\.data\.length/.test(llvmText),
+  'staged llvm.mjs preserves P0 geometric WriteStream.write growth');
+  const recipeJson = JSON.parse(text.decode(assetBytes('llvm-recipe.json')));
+  check(Array.isArray(recipeJson.cc1) && recipeJson.cc1.includes('-O1'),
+    'staged llvm-recipe.json compiles user C at -O1');
+}
+nodeAssetLookups.length = 0;
 
 // ---------------------------------------------------------------------------
 // Local origins: CDN-like assets, and the site (harness, manifest pointer,
@@ -510,6 +784,10 @@ function staticServer(routes, { onRequest = null, headerRules = null } = {}) {
 }
 
 const assetServer = await serveAssets(staged, 0);
+const assetRequests = [];
+assetServer.on('request', request => {
+  assetRequests.push(request.url ?? '');
+});
 const assetBase = `${originOf(assetServer)}/playground/`;
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'titan-verify-examples-'));
 const harnessDir = path.join(scratch, 'harness');
@@ -834,31 +1112,59 @@ end
 console.log(`playground assets ${manifest.version} (titan ${manifest.titanRevision})`);
 console.log('Node phase');
 let started = performance.now();
-const compiler = await openCompiler(nodeAssets);
+const tier1Assets = await loadTier1Assets(nodeAssets);
+const compiler = await openCompiler(nodeAssets, { tier1: tier1Assets });
 const tier1Ms = performance.now() - started;
+let cuiCompiler = null;
+async function getCuiCompiler() {
+  if (!cuiCompiler) {
+    const cuiCatalog = await loadProviderCatalog(nodeAssets, 'cui');
+    cuiCompiler = await openCompiler(nodeAssets, { providers: [cuiCatalog], tier1: tier1Assets });
+  }
+  return cuiCompiler;
+}
 started = performance.now();
 const toolchain = await Toolchain.open(nodeAssets);
 const tier2Ms = performance.now() - started;
 console.log(`  tier 1 open ${tier1Ms.toFixed(0)} ms, tier 2 open ${tier2Ms.toFixed(0)} ms`);
-const builder = new Builder(compiler, manifest.version);
+const builder = new Builder(
+  async profile => (profile === 'cui' ? await getCuiCompiler() : compiler),
+  manifestCacheScope(manifest),
+  null,
+  manifest,
+);
 
-for (const example of selected) {
+// Run all non-CUI examples first so Node Gate N0 proves 0 CUI provider lookups.
+const nonCuiSelected = selected.filter(example => analysisProfile(example.files) === 'base');
+const cuiSelected = selected.filter(example => analysisProfile(example.files) === 'cui');
+const orderedSelected = [...nonCuiSelected, ...cuiSelected];
+
+let checkedNodeZeroCui = false;
+for (const example of orderedSelected) {
+  if (!checkedNodeZeroCui && analysisProfile(example.files) === 'cui') {
+    checkedNodeZeroCui = true;
+    const leaked = nodeAssetLookups.filter(name => name.startsWith('providers/cui/') || name === 'licenses/cui-NOTICES.txt');
+    check(leaked.length === 0,
+      `Node N0: ${nonCuiSelected.length} non-CUI examples triggered 0 CUI asset lookups (${leaked.join(', ')})`);
+  }
   const slug = example.slug;
+  const profile = analysisProfile(example.files);
+  const activeCompiler = profile === 'cui' ? await getCuiCompiler() : compiler;
   console.log(`  ${slug}`);
   const sources = compilerSources(example.files);
   started = performance.now();
-  const diagnostics = compiler.check(sources);
+  const diagnostics = activeCompiler.check(sources);
   const checkMs = performance.now() - started;
   check(!diagnostics.some(d => d.severity === 'error'),
     `${slug}: check reports no errors (${diagnostics.map(d => d.message).join('; ')})`);
   let dtsResult = null;
   if (hasDtsFiles(example.files)) {
-    dtsResult = compiler.generate_dts(sources);
+    dtsResult = activeCompiler.generate_dts(sources);
     check(dtsResult.diagnostics.length === 0 && typeof dtsResult.combined_bindings === 'string' && dtsResult.combined_bindings.length > 0,
       `${slug}: generate_dts produces combined_bindings with 0 diagnostics (${dtsResult.diagnostics.map(d => d.message).join('; ')})`);
     const firstDts = Object.keys(sources).filter(file => file.endsWith('.d.ts')).sort()[0];
     const brokenDts = { ...sources, [firstDts]: `${sources[firstDts]}\ntype __BrokenConditional<T> = T extends string ? number : boolean;\n` };
-    const brokenDiags = compiler.check(brokenDts);
+    const brokenDiags = activeCompiler.check(brokenDts);
     check(brokenDiags.some(d => d.severity === 'error' && d.at?.path === firstDts),
       `${slug}: invalid edit in ${firstDts} surfaces a diagnostic anchored to ${firstDts}`);
   }
@@ -868,6 +1174,11 @@ for (const example of selected) {
   } catch (error) {
     check(false, `${slug}: build failed: ${error.message}`);
     continue;
+  }
+  if (profile === 'cui') {
+    check(build.providers?.includes('cui') === true, `${slug}: CUI build reports providers=['cui']`);
+  } else {
+    check(!build.providers || build.providers.length === 0, `${slug}: non-CUI build reports no extra providers`);
   }
   if (dtsResult) {
     check(build.generatedBindings?.combined === dtsResult.combined_bindings,
@@ -955,9 +1266,143 @@ if (!options.only) {
     check(okProcess(run1), `node process fixture run 1 (spawned=${run1.spawnedWorkers}, kind=${run1.kind}, err=${run1.error})`);
     check(okProcess(run2), `node process fixture run 2 resets admissions (spawned=${run2.spawnedWorkers}, kind=${run2.kind}, err=${run2.error})`);
   }
+  // Node-phase Gate P2: scanner, local-cui shadow (incl. sentinel filenames A2), and pre-lld digest rejection.
+  console.log('  [phase4-node] Gate P2 (scanner, sentinels, pre-lld digest) & Gate R1 (StorageRelay protocol)');
+  {
+    check(PREVIEW_MODES.includes('cui') && isPreviewMode('cui') && !isPreviewMode('unknown'),
+      'P4D-9: unified PREVIEW_MODES includes cui');
+    check(detectLocalCuiShadow({ 'main.titan': '', 'cui.titan': '' }), 'P2: cui.titan triggers local shadow');
+    check(detectLocalCuiShadow({ 'main.titan': '', 'cui/foo.titan': '' }), 'P2: cui/foo.titan triggers local shadow');
+    check(detectLocalCuiShadow({ 'main.titan': '', 'cui.notes': 'hi' }), 'A2: non-compiler sentinel cui.notes triggers local shadow');
+    check(detectLocalCuiShadow({ 'main.titan': '', 'cui/asset.txt': 'hi' }), 'A2: non-compiler sentinel cui/asset.txt triggers local shadow');
+    check(analysisProfile({
+      'main.titan': 'local cui = import "cui"\nfunction main(_a: {string}): integer return cui.val() end\n',
+      'cui.titan': 'function val(): integer return 7 end\n',
+    }) === 'base', 'P2: local cui.titan keeps analysisProfile at base');
+    check(analysisProfile({
+      'main.titan': 'function main(_a: {string}): integer return 0 end\n',
+      'only.native.titan': 'local cui = import "cui"\n',
+    }) === 'base', 'P2: inactive only.native.titan import stays base');
+    check(analysisProfile({
+      'main.titan': '-- local a = import "cui"\n--[[ local b = import "cui.app" ]]\n' +
+        'foreign import "cui/cui.h"\nlocal s = \'local x = import "cui"\'\n' +
+        'local m = import "cui.titan"\nfunction main(_a: {string}): integer return 0 end\n',
+    }) === 'base', 'P2: comments, strings, foreign import, and .titan suffix stay base');
+    check(analysisProfile({
+      'main.titan': 'local c = import [[cui]]\nfunction main(_a: {string}): integer return 0 end\n',
+    }) === 'cui', 'P2: long-string import [[cui]] selects cui profile');
+    check(analysisProfile({
+      'main.titan': 'local c = import "\\x63ui"\nfunction main(_a: {string}): integer return 0 end\n',
+    }) === 'cui', 'P2: escaped import "\\x63ui" selects cui profile');
+    const scanned = scanTitanImports('local a = import ("cui.controls")\nlocal b = import "cui.titan"\n');
+    check(scanned.length === 2 && scanned[0].name === 'cui.controls' && !scanned[0].sourceRequired &&
+      scanned[1].name === 'cui' && scanned[1].sourceRequired,
+    `P2: scanTitanImports distinguishes module vs sourceRequired (${JSON.stringify(scanned)})`);
+    // Pre-lld wrong-digest rejection (`P4D-1`)
+    const badSha = '0'.repeat(64);
+    let rejectedSdk = false;
+    try { verifyEmittedProviders([{ name: 'titan.a', archiveSha256: badSha }], toolchain.sdkArchiveSha256, manifest); }
+    catch { rejectedSdk = true; }
+    check(rejectedSdk, 'P4D-1: verifyEmittedProviders rejects mismatched titan.a digest before lld');
+    if (manifest.providers?.cui) {
+      let rejectedCui = false;
+      try {
+        verifyEmittedProviders([
+          { name: 'cui.a', archiveSha256: badSha },
+          { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 },
+        ], toolchain.sdkArchiveSha256, manifest);
+      } catch { rejectedCui = true; }
+      check(rejectedCui, 'P4D-1: verifyEmittedProviders rejects mismatched cui.a digest before lld');
+    }
+    // StorageRelay protocol & Addendum A3 boundary checks
+    const makeRelayHarness = () => {
+      const guestMsgs = [];
+      const workerMsgs = [];
+      const violations = [];
+      let workerTerminated = false;
+      let workerCreated = 0;
+      const worker = {
+        onmessage: null, onerror: null, onmessageerror: null,
+        postMessage(msg) { workerMsgs.push(msg); },
+        terminate() { workerTerminated = true; },
+      };
+      const guestPort = {
+        onmessage: null, onmessageerror: null,
+        postMessage(msg) { guestMsgs.push(msg); },
+        close() {},
+      };
+      const relay = new StorageRelay({
+        sqlite: { url: 'blob:host-sqlite', sha256: 'a'.repeat(64) },
+        createWorker: () => { workerCreated++; return worker; },
+        guestPort,
+        onViolation: reason => violations.push(reason),
+      });
+      return { relay, worker, guestPort, guestMsgs, workerMsgs, violations,
+        get workerCreated() { return workerCreated; },
+        get workerTerminated() { return workerTerminated; } };
+    };
+    const baseInit = (overrides = {}) => ({
+      type: 'init', id: 1, root: 1, base: [], mounts: [], limit: 16 * 1024 * 1024, ...overrides,
+    });
+    // 1. Non-empty mounts rejected with SecurityError and 0 workers spawned
+    {
+      const h = makeRelayHarness();
+      h.guestPort.onmessage({ data: baseInit({ mounts: [{ path: '/data', backend: 'opfs', directory: 'x' }] }) });
+      check(h.relay.phase === 'IDLE' && h.workerCreated === 0 && h.violations.length > 0 &&
+        h.guestMsgs.some(m => m.id === 1 && m.error?.name === 'SecurityError'),
+      'R1/A3: non-empty mounts rejected with SecurityError and 0 workers spawned');
+      h.relay.close();
+    }
+    // 2. Benign init -> READY -> create+write -> double dispose & late init -> graceful dispose ack -> close
+    {
+      const h = makeRelayHarness();
+      h.guestPort.onmessage({ data: baseInit({ sqlite: { url: 'https://evil/x.wasm', sha256: 'f'.repeat(64) } }) });
+      check(h.workerCreated === 1 && h.workerMsgs[0]?.sqlite?.url === 'blob:host-sqlite' && h.workerMsgs[0]?.mounts?.length === 0,
+        'R1/A3: init overrides guest sqlite URL/digest with host-owned URL and empty mounts');
+      h.worker.onmessage({ data: { type: 'reply', id: 1, value: undefined } });
+      check(h.relay.phase === 'READY', 'R1/A3: relay transitions to READY on init reply');
+      h.guestPort.onmessage({ data: { type: 'ops', ops: [[1, 1, 'a.db', 10, 'file', null, 1], [5, 10, 0, new Uint8Array(1024)]] } });
+      check(h.relay.phase === 'READY' && h.relay.ephemeralBytes === 1024 && h.workerMsgs.length === 2,
+        `R1/A3: benign ephemeral create+write within budget forwards cleanly (bytes=${h.relay.ephemeralBytes})`);
+      h.guestPort.onmessage({ data: { type: 'dispose', id: 3 } });
+      h.guestPort.onmessage({ data: { type: 'dispose', id: 4 } });
+      h.guestPort.onmessage({ data: baseInit({ id: 5 }) });
+      check(h.relay.phase === 'DISPOSING' && h.guestMsgs.some(m => m.id === 4 && m.error) && h.guestMsgs.some(m => m.id === 5 && m.error),
+        'R1/A3: second dispose rejected and late init cannot return to READY');
+      h.worker.onmessage({ data: { type: 'reply', id: 3, value: undefined } });
+      check(h.relay.disposeAcknowledged === true, 'R1/A3: graceful dispose ack tracked');
+      h.relay.close();
+      check(h.workerTerminated === true && h.relay.phase === 'CLOSED', 'R1/A3: close terminates worker idempotently');
+    }
+    // 3. Duplicate in-flight RPC ID fails fatal
+    {
+      const h = makeRelayHarness();
+      h.guestPort.onmessage({ data: baseInit() });
+      h.worker.onmessage({ data: { type: 'reply', id: 1, value: undefined } });
+      h.guestPort.onmessage({ data: { type: 'sync', id: 2 } });
+      h.guestPort.onmessage({ data: { type: 'sync', id: 2 } });
+      check(h.relay.phase === 'CLOSED' && h.guestMsgs.some(m => m.type === 'fatal') && h.violations.length > 0,
+        'R1/A3: duplicate in-flight RPC ID fails fatal');
+    }
+    // 4. Oversize write extent (offset + len > MAX_EPHEMERAL_FILE_BYTES) rejected before forwarding
+    {
+      const h = makeRelayHarness();
+      h.guestPort.onmessage({ data: baseInit() });
+      h.worker.onmessage({ data: { type: 'reply', id: 1, value: undefined } });
+      const beforeCount = h.workerMsgs.length;
+      h.guestPort.onmessage({ data: { type: 'ops', ops: [[1, 1, 'big.db', 20, 'file', null, 1], [5, 20, MAX_EPHEMERAL_FILE_BYTES, new Uint8Array(64)]] } });
+      check(h.relay.phase === 'CLOSED' && h.workerMsgs.length === beforeCount && h.violations.length > 0,
+        'R1/A3: oversize ephemeral write extent rejected before forwarding');
+    }
+  }
+}
+if (!checkedNodeZeroCui) {
+  const leaked = nodeAssetLookups.filter(name => name.startsWith('providers/cui/') || name === 'licenses/cui-NOTICES.txt');
+  check(leaked.length === 0,
+    `Node N0: ${nonCuiSelected.length} non-CUI examples triggered 0 CUI asset lookups (${leaked.join(', ')})`);
 }
 compiler.dispose();
-// ---------------------------------------------------------------------------
+cuiCompiler?.dispose();
 // Browser phase: the real engine in a Vite-built harness page.
 
 fs.mkdirSync(harnessDir, { recursive: true });
@@ -983,6 +1428,34 @@ import { faultLocation, Terminal } from ${JSON.stringify(path.join(ROOT, 'src/pl
 
 const state = { engine: null, progress: [], revision: 0, builds: new Map(), handle: null, run: null, warming: 'idle',
   createdBlobs: [], revokedBlobs: new Set(), editor: null, terminal: null, cursor: null, traceProject: null };
+const workerTel = { storageSpawns: 0, sqlReqs: 0, sqlReplies: 0, disposeAcks: 0 };
+const OrigWorker = window.Worker;
+window.Worker = class extends OrigWorker {
+  constructor(url, opts) {
+    super(url, opts);
+    if (opts?.name === 'titan-storage-relay') {
+      workerTel.storageSpawns++;
+      const pending = new Map();
+      const origPost = this.postMessage.bind(this);
+      this.postMessage = (msg, ...rest) => {
+        if (msg && typeof msg === 'object' && typeof msg.id === 'number') {
+          if (msg.type === 'sql') { workerTel.sqlReqs++; pending.set(msg.id, 'sql'); }
+          else if (msg.type === 'dispose') pending.set(msg.id, 'dispose');
+        }
+        return origPost(msg, ...rest);
+      };
+      this.addEventListener('message', ev => {
+        const d = ev.data;
+        if (d && d.type === 'reply' && typeof d.id === 'number') {
+          const kind = pending.get(d.id);
+          pending.delete(d.id);
+          if (kind === 'sql' && !d.error) workerTel.sqlReplies++;
+          else if (kind === 'dispose' && !d.error) workerTel.disposeAcks++;
+        }
+      });
+    }
+  }
+};
 const origCreateObjectURL = URL.createObjectURL.bind(URL);
 const origRevokeObjectURL = URL.revokeObjectURL.bind(URL);
 URL.createObjectURL = obj => { const u = origCreateObjectURL(obj); state.createdBlobs.push(u); return u; };
@@ -1035,12 +1508,42 @@ window.harness = {
     return { ms, assets: assets.length, cached: assets.filter(event => event.cached).length,
       storage: state.progress.filter(event => event.event === 'storage').map(event => event.persistent) };
   },
+  assetEvents() {
+    return state.progress.filter(event => event.event === 'asset').map(event => ({ path: event.path, cached: event.cached, loaded: event.loaded, total: event.total }));
+  },
+  clearAssetEvents() {
+    state.progress = state.progress.filter(event => event.event !== 'asset');
+  },
+  workerTelemetry() { return { ...workerTel }; },
+  resetWorkerTelemetry() { workerTel.storageSpawns = 0; workerTel.sqlReqs = 0; workerTel.sqlReplies = 0; workerTel.disposeAcks = 0; },
+  async clearCache() {
+    await state.engine.request('clearCache', null, 0);
+    state.builds.clear();
+  },
+  async cachedBuild(key, project) {
+    const revision = ++state.revision;
+    await state.engine.request('sync', { revision, files: titan(project.files) }, revision);
+    const build = await state.engine.request('cachedBuild', null, revision);
+    if (build) state.builds.set(key, build);
+    return build ? {
+      hit: true, ms: build.ms, providers: build.providers ?? [], cuiHud: Boolean(build.cuiHud),
+      capabilities: build.image.capabilities,
+    } : { hit: false };
+  },
   async intelligence(files) {
     const revision = ++state.revision;
     await state.engine.request('sync', { revision, files: titan(files) }, revision);
     const diagnostics = await state.engine.request('check', null, revision);
     const emit = await state.engine.request('emit_c', null, revision);
-    return { diagnostics: diagnostics.length, units: emit.units.length };
+    return { diagnostics: diagnostics.length, units: emit.units.length, providers: emit.providers ?? [] };
+  },
+  async checkHoverComplete(files, hoverAt, completeAt) {
+    const revision = ++state.revision;
+    await state.engine.request('sync', { revision, files: titan(files) }, revision);
+    const diagnostics = await state.engine.request('check', null, revision);
+    const hover = hoverAt ? await state.engine.request('hover', hoverAt, revision) : null;
+    const complete = completeAt ? await state.engine.request('complete', completeAt, revision) : null;
+    return { diagnostics, hover, completeLabels: (complete?.items ?? []).map(item => item.label) };
   },
   async dtsCheck(files, hoverAt, completeAt, dtsAt) {
     const revision = ++state.revision;
@@ -1153,7 +1656,17 @@ window.harness = {
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
-      if (rec?.build?.generatedBindings) {
+      if (mutateKind === 'tamper-worker' && rec?.build?.image?.companions?.['app.worker.mjs']) {
+        rec.build.image.companions['app.worker.mjs'] = new TextEncoder().encode(
+          'globalThis.__TAMPERED_COMPANION_RAN = true; throw new Error("TAMPERED_COMPANION_EXECUTED");',
+        );
+        await new Promise((resolve, reject) => {
+          const req = store.put(rec);
+          req.onsuccess = () => resolve();
+          req.onerror = () => reject(req.error);
+        });
+        mutated++;
+      } else if (rec?.build?.generatedBindings && (mutateKind === 'strip' || mutateKind === 'bad-import')) {
         if (mutateKind === 'strip') delete rec.build.generatedBindings;
         else if (mutateKind === 'bad-import') rec.build.generatedBindings.imports = ['evil-unbundled'];
         await new Promise((resolve, reject) => {
@@ -1180,6 +1693,7 @@ window.harness = {
     state.builds.set(key, build);
     return { diagnostics, ms: build.ms, reused: build.reused, wasm: build.image.wasm.length, sections: build.sections,
       capabilities: build.image.capabilities, companions: Object.keys(build.image.companions ?? {}).sort(),
+      providers: build.providers ?? [], cuiHud: Boolean(build.cuiHud),
       hasGeneratedBindings: Boolean(build.generatedBindings?.combined), dtsImports: build.generatedBindings?.imports ?? [] };
   },
   run(key, project, stdin) {
@@ -1217,13 +1731,20 @@ window.harness = {
   stop() { state.handle?.stop(); state.handle = null; },
   dispose() { state.engine?.dispose(); state.engine = null; },
   async share(project) {
+    const canonical = { v: 1, files: project.files, previewMode: project.previewMode };
     const fragment = await encodeShare(project);
     const decoded = await decodeShare(fragment);
-    return { length: fragment.length, same: JSON.stringify(decoded) === JSON.stringify(project) };
+    return {
+      length: fragment.length,
+      same: JSON.stringify(decoded) === JSON.stringify(canonical) && decoded.bundleStorage === undefined,
+    };
   },
   async zip(key, project) {
     const built = state.builds.get(key);
-    const blob = await exportBundle(project, built.image, built.generatedBindings ?? null);
+    const blob = await exportBundle(project, built.image, built.generatedBindings ?? null, {
+      providers: built.providers,
+      cuiHud: built.cuiHud,
+    });
     return base64(new Uint8Array(await blob.arrayBuffer()));
   },
   showFailure(project, message, trace) {
@@ -1326,7 +1847,12 @@ function within(promise, ms, what) {
   const timer = setTimeout(() => reject(new Error(`${what} did not finish within ${ms} ms`)), ms);
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
-const projectOf = example => ({ v: 1, files: { ...example.files }, previewMode: example.previewMode });
+const projectOf = example => ({
+  v: 1,
+  files: { ...example.files },
+  previewMode: example.previewMode,
+  ...(example.bundleStorage ? { bundleStorage: { ...example.bundleStorage, args: [...example.bundleStorage.args] } } : {}),
+});
 
 /**
  * Unpacks a downloaded bundle, optionally breaks it (`mutate`), serves it from
@@ -1347,8 +1873,17 @@ async function runBundle(context, name, zipBase64, run, { mutate = null, expect 
     for (const entry of ['index.html', 'app.mjs', 'app.wasm', 'app.wasm.trace', 'app.wasm.map', 'NOTICES.txt', 'project/main.titan']) {
       check(entry in zip, `${name}: the bundle contains ${entry}`);
     }
-    check(zip['NOTICES.txt'] && Buffer.from(zip['NOTICES.txt']).equals(Buffer.from(assetBytes('licenses/image-NOTICES.txt'))),
-      `${name}: the bundle's NOTICES.txt is the release's verified image notices`);
+    const isCuiZip = Object.keys(zip).some(entry => entry.startsWith('cui/') && entry.endsWith('.bindings.mjs'));
+    if (isCuiZip && manifest.providers?.cui) {
+      const noticesText = zip['NOTICES.txt'] ? text.decode(zip['NOTICES.txt']) : '';
+      const baseNotices = text.decode(assetBytes('licenses/image-NOTICES.txt'));
+      const cuiNotices = text.decode(assetBytes(manifest.providers.cui.noticesPath));
+      check(noticesText.includes(baseNotices.trim()) && noticesText.includes(cuiNotices.trim()),
+        `${name}: CUI bundle NOTICES.txt includes both image-NOTICES.txt and cui-NOTICES.txt`);
+    } else {
+      check(zip['NOTICES.txt'] && Buffer.from(zip['NOTICES.txt']).equals(Buffer.from(assetBytes('licenses/image-NOTICES.txt'))),
+        `${name}: the bundle's NOTICES.txt is the release's verified image notices`);
+    }
   }
   const bundleHeaders = { 'Access-Control-Allow-Origin': '*' };
   if (zip['_headers']) {
@@ -1496,8 +2031,47 @@ check(await page.evaluate(() => window.crossOriginIsolated === true), '/play/ ha
   check(cold.storage.includes(true) && !cold.storage.includes(false), `Cache Storage is reported persistent (${cold.storage})`);
   console.log(`  cold: tier 1 ready ${tier1.toFixed(0)} ms, tier 2 staged ${cold.ms.toFixed(0)} ms after it (${cold.assets} assets, ${cold.cached} cached)`);
 }
+const browserNonCuiSelected = orderedSelected.filter(example => analysisProfile(example.files) === 'base');
+let checkedBrowserZeroCui = false;
+const isCuiAssetUrl = url => /providers\/cui\/|cui-NOTICES\.txt/.test(url);
 
-for (const example of selected) {
+async function assertBrowserZeroCui(label) {
+  const netLeaks = assetRequests.filter(isCuiAssetUrl);
+  const logicalLeaks = (await page.evaluate(() => window.harness.assetEvents()))
+    .filter(ev => ev.path.startsWith('providers/cui/') || ev.path === 'licenses/cui-NOTICES.txt');
+  check(netLeaks.length === 0 && logicalLeaks.length === 0,
+    `Gate N0 (${label}): 0 network (${netLeaks.length}) and 0 logical (${logicalLeaks.length}) CUI fetches`);
+}
+
+if (!options.only && browserNonCuiSelected.length > 0) {
+  // Stage A: check all 13 non-CUI examples with same-tab switches BEFORE any CUI example runs.
+  for (const example of browserNonCuiSelected) {
+    const intel = await page.evaluate(files => window.harness.intelligence(files), example.files);
+    check(intel.diagnostics === 0 && intel.units > 0, `Gate N0 Stage A: ${example.slug} checks cleanly (${intel.diagnostics} diags)`);
+  }
+  await assertBrowserZeroCui(`Stage A ${browserNonCuiSelected.length} non-CUI checks`);
+}
+
+for (const example of orderedSelected) {
+  if (!checkedBrowserZeroCui && analysisProfile(example.files) === 'cui') {
+    checkedBrowserZeroCui = true;
+    await assertBrowserZeroCui(`Stage B ${browserNonCuiSelected.length} non-CUI builds/runs/ZIPs`);
+    // Warm reload of a non-CUI example in the same browser context must still fetch 0 CUI bytes.
+    if (browserNonCuiSelected.length > 0) {
+      const warmTarget = browserNonCuiSelected[browserNonCuiSelected.length - 1];
+      const warmCheckPage = await openHarness(context);
+      await warmCheckPage.evaluate(() => window.harness.createEngine());
+      const hit = await warmCheckPage.evaluate(([k, p]) => window.harness.cachedBuild(k, p),
+        ['n0-warm', projectOf(warmTarget)]);
+      const warmLogicalLeaks = (await warmCheckPage.evaluate(() => window.harness.assetEvents()))
+        .filter(ev => ev.path.startsWith('providers/cui/') || ev.path === 'licenses/cui-NOTICES.txt');
+      check(hit.hit && hit.ms.compile === 0 && hit.ms.link === 0 && warmLogicalLeaks.length === 0,
+        `Gate N0 warm reload: ${warmTarget.slug} hits IDB with 0 CUI lookups`);
+      await warmCheckPage.evaluate(() => window.harness.dispose());
+      await warmCheckPage.close();
+      await assertBrowserZeroCui('post warm non-CUI reload');
+    }
+  }
   const slug = example.slug;
   const project = projectOf(example);
   console.log(`  ${slug}`);
@@ -1527,19 +2101,36 @@ for (const example of selected) {
     await page.waitForTimeout(200);
     check(await page.locator('#preview iframe').count() === 0, 'fetch-json opaque preview removes its frame after Stop');
   }
+  let todoEmptyPng = null;
+  let todoSqlRepliesBefore = 0;
+  if (slug === 'todo-cui') {
+    await page.evaluate(() => window.harness.resetWorkerTelemetry());
+  }
   await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, project]);
   if (isPreview(example)) {
     const run = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
     check(run.errors.length === 0, `${slug}: preview starts without errors (${run.errors.join('; ')})`);
+    if (slug === 'todo-cui') {
+      const f = await previewFrame(page);
+      todoEmptyPng = await waitForCanvasDrawn(f, 25_000);
+      todoSqlRepliesBefore = (await page.evaluate(() => window.harness.workerTelemetry())).sqlReplies;
+    }
     try {
       await PREVIEW[slug](await previewFrame(page), slug, check);
     } catch (error) {
       check(false, `${slug}: interaction failed: ${error.message}`);
     }
+    if (slug === 'todo-cui') {
+      // Addendum A5 Oracle A: wait for acknowledged SQLite INSERT reply over the parent relay before stopping.
+      const sqlAcked = await page.waitForFunction(
+        before => window.harness.workerTelemetry().sqlReplies > before,
+        todoSqlRepliesBefore, { timeout: 8_000, polling: 50 },
+      ).then(() => true, () => false);
+      check(sqlAcked, 'todo-cui Oracle A: parent storage relay acknowledged SQLite write reply');
+    }
     await shot(page, slug);
     const after = await page.evaluate(() => window.harness.state());
     check(after.errors.length === 0, `${slug}: no errors while interacting (${after.errors.join('; ')})`);
-    // Stop → edit bindings.js → Run (on first preview example with custom bindings.js)
     // and live theme-following check (on first preview example).
     const firstPreview = selected.find(isPreview);
     const firstCustomBindings = selected.find(e => isPreview(e) && 'bindings.js' in e.files);
@@ -1574,12 +2165,37 @@ for (const example of selected) {
         `${slug}: a theme change keeps the same run`);
     }
     await page.evaluate(() => window.harness.stop());
-    const acked = await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1000, polling: 10 })
+    const graceLimit = example.providers?.includes('cui') ? 1000 : 400;
+    const acked = await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: graceLimit + 500, polling: 10 })
       .then(() => true, () => false);
     const stoppedState = await page.evaluate(() => window.harness.state());
-    check(acked && stoppedState.closedAckMs !== null && stoppedState.closedAckMs < 400,
-      `${slug}: Stop receives preview 'closed' ACK before 400 ms grace timeout (ack=${acked}, ms=${stoppedState.closedAckMs?.toFixed(1)})`);
+    check(acked && stoppedState.closedAckMs !== null && stoppedState.closedAckMs < graceLimit,
+      `${slug}: Stop receives preview 'closed' ACK before ${graceLimit} ms grace timeout (ack=${acked}, ms=${stoppedState.closedAckMs?.toFixed(1)})`);
     check(await page.locator('#preview iframe').count() === 0, `${slug}: Stop removes the preview frame`);
+    // Addendum A5 Oracle A: restarting todo-cui in /play/ shows clean ephemeral state & 0 OPFS entries on /play/ origin.
+    if (slug === 'todo-cui' && todoEmptyPng) {
+      const telAfterStop = await page.evaluate(() => window.harness.workerTelemetry());
+      check(telAfterStop.disposeAcks >= 1, `todo-cui Oracle A: graceful storage dispose ACK received (${telAfterStop.disposeAcks})`);
+      const opfsCount = await page.evaluate(async () => {
+        if (!navigator.storage?.getDirectory) return 0;
+        const root = await navigator.storage.getDirectory();
+        let n = 0;
+        for await (const _ of root.keys()) n++;
+        return n;
+      });
+      check(opfsCount === 0, `todo-cui Oracle A: /play/ origin has 0 OPFS entries (${opfsCount})`);
+      await page.evaluate(([key, value]) => window.harness.run(key, value), [slug, project]);
+      const run2 = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+      check(run2.errors.length === 0, `todo-cui Oracle A: restart succeeds (${run2.errors.join('; ')})`);
+      const f2 = await previewFrame(page);
+      const restartedPng = await waitForCanvasDrawn(f2, 25_000);
+      const rowBand = { x0: 0, y0: 150, x1: todoEmptyPng.width, y1: Math.min(todoEmptyPng.height, 480) };
+      const leakedPx = restartedPng ? pngDiff(todoEmptyPng, restartedPng, rowBand) : -1;
+      check(restartedPng !== null && leakedPx < 40,
+        `todo-cui Oracle A: ephemeral restart clears added task (${leakedPx} px diff vs initial empty state)`);
+      await page.evaluate(() => window.harness.stop());
+      await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+    }
   } else {
     const run = await waitForRun(page, () => window.harness.state().stopped);
     check(run.errors.length === 0, `${slug}: runs without errors (${run.errors.join('; ')})`);
@@ -1669,7 +2285,117 @@ for (const example of selected) {
         `${slug}: three .d.ts bundle vendors Three and its license`);
     }
   }
-  if (slug === 'vfs-sqlite') {
+  if (example.providers?.includes('cui')) {
+    check(['cui/cui.bindings.mjs', 'cui/cui-panel.bindings.mjs', 'cui/cui-webgl.bindings.mjs'].every(entry => entry in zip),
+      `${slug}: CUI bundle includes cui{,-panel,-webgl}.bindings.mjs`);
+    check(!('cui/cui-hud.bindings.mjs' in zip), `${slug}: non-HUD CUI bundle omits cui-hud.bindings.mjs`);
+  }
+  if (slug === 'todo-cui') {
+    check('app.worker.mjs' in zip && 'app.sqlite3.wasm' in zip && '_headers' in zip,
+      'todo-cui bundle includes SQLite companions and OPFS _headers');
+    // Addendum A5 Oracle B: standalone ZIP OPFS persistence on Origin A + origin isolation on Origin B.
+    const zipDir = path.join(scratch, 'zip', slug);
+    const opfsHeaders = {
+      'Access-Control-Allow-Origin': '*',
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+    };
+    const serverA = await listen(staticServer([['/', zipDir, opfsHeaders]]));
+    const serverB = await listen(staticServer([['/', zipDir, opfsHeaders]]));
+    const workerTrackerScript = `(() => {
+      const tel = { sqlReplies: 0, sqlPending: 0, disposeAcks: 0 };
+      window.__zipWorkerTel = tel;
+      const OrigW = window.Worker;
+      window.Worker = class extends OrigW {
+        constructor(url, opts) {
+          super(url, opts);
+          const kinds = new Map();
+          const origPost = this.postMessage.bind(this);
+          this.postMessage = (msg, ...rest) => {
+            if (msg && typeof msg === 'object' && typeof msg.id === 'number') {
+              if (msg.type === 'sql') { tel.sqlPending++; kinds.set(msg.id, 'sql'); }
+              else if (msg.type === 'dispose') kinds.set(msg.id, 'dispose');
+            }
+            return origPost(msg, ...rest);
+          };
+          this.addEventListener('message', ev => {
+            const d = ev.data;
+            if (d && d.type === 'reply' && typeof d.id === 'number') {
+              const k = kinds.get(d.id);
+              kinds.delete(d.id);
+              if (k === 'sql') { tel.sqlPending = Math.max(0, tel.sqlPending - 1); if (!d.error) tel.sqlReplies++; }
+              else if (k === 'dispose' && !d.error) tel.disposeAcks++;
+            }
+          });
+        }
+      };
+    })();`;
+    try {
+      const pageA1 = await context.newPage();
+      pageA1.on('pageerror', error => pageErrors.push(`todo-cui Oracle B A1: ${error}`));
+      await pageA1.addInitScript(workerTrackerScript);
+      await pageA1.goto(`${originOf(serverA)}/`);
+      check(await pageA1.evaluate(() => window.crossOriginIsolated === true), 'todo-cui Oracle B: standalone ZIP is cross-origin isolated');
+      const emptyA = await waitForCanvasDrawn(pageA1.mainFrame(), 25_000);
+      await pageA1.waitForFunction(() => window.__zipWorkerTel.sqlReplies > 0 && window.__zipWorkerTel.sqlPending === 0, null, { timeout: 10_000 });
+      const repliesBefore = await pageA1.evaluate(() => window.__zipWorkerTel.sqlReplies);
+      const canvasA1 = pageA1.locator('canvas').first();
+      await canvasA1.click({ position: { x: 200, y: 90 } });
+      await pageA1.waitForTimeout(200);
+      await pageA1.keyboard.insertText('Persisted 1');
+      await pageA1.keyboard.press('Enter');
+      const rowBand = emptyA ? { x0: 0, y0: 150, x1: emptyA.width, y1: Math.min(emptyA.height, 480) } : null;
+      const committedA1 = await pageA1.waitForFunction(
+        before => window.__zipWorkerTel.sqlReplies > before && window.__zipWorkerTel.sqlPending === 0,
+        repliesBefore, { timeout: 10_000 },
+      ).then(() => true, () => false);
+      const addedDiffA1 = emptyA ? await waitForCanvasDiff(pageA1.mainFrame(), emptyA, 150, 5_000, rowBand) : 0;
+      const addedA = emptyA ? decodePng(await canvasA1.screenshot()) : null;
+      check(committedA1 && addedDiffA1 > 150,
+        `todo-cui Oracle B: Origin A committed "Persisted 1" to SQLite (committed=${committedA1}, diff=${addedDiffA1} px)`);
+      // Clean close via pagehide so durable OPFS handle flushes and acknowledges dispose.
+      await pageA1.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+      const disposedA1 = await pageA1.waitForFunction(() => window.__zipWorkerTel.disposeAcks > 0, null, { timeout: 5_000 })
+        .then(() => true, () => false);
+      check(disposedA1, 'todo-cui Oracle B: Origin A clean pagehide acknowledged storage dispose');
+      await pageA1.close();
+      await new Promise(r => setTimeout(r, 200));
+
+      // Reopen on SAME Origin A: "Persisted 1" must still be present!
+      const pageA2 = await context.newPage();
+      pageA2.on('pageerror', error => pageErrors.push(`todo-cui Oracle B A2: ${error}`));
+      await pageA2.addInitScript(workerTrackerScript);
+      await pageA2.goto(`${originOf(serverA)}/`);
+      const reloadedA = await waitForCanvasDrawn(pageA2.mainFrame(), 25_000);
+      await pageA2.waitForFunction(() => window.__zipWorkerTel.sqlReplies > 0 && window.__zipWorkerTel.sqlPending === 0, null, { timeout: 10_000 });
+      await pageA2.waitForTimeout(400);
+      const reloadedShot = decodePng(await pageA2.locator('canvas').first().screenshot());
+      const vsEmpty = emptyA && reloadedA ? pngDiff(emptyA, reloadedShot, rowBand) : 0;
+      const vsAdded = addedA && reloadedA ? pngDiff(addedA, reloadedShot, rowBand) : 99999;
+      check(vsEmpty > 150 && vsAdded < 120,
+        `todo-cui Oracle B: Origin A reload persisted "Persisted 1" (vsEmpty=${vsEmpty} px, vsAdded=${vsAdded} px)`);
+      await pageA2.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+      await pageA2.waitForFunction(() => window.__zipWorkerTel.disposeAcks > 0, null, { timeout: 5_000 }).catch(() => {});
+      await pageA2.close();
+
+      // Open on DIFFERENT Origin B: "Persisted 1" must be absent (origin isolation)!
+      const pageB = await context.newPage();
+      pageB.on('pageerror', error => pageErrors.push(`todo-cui Oracle B B: ${error}`));
+      await pageB.addInitScript(workerTrackerScript);
+      await pageB.goto(`${originOf(serverB)}/`);
+      await waitForCanvasDrawn(pageB.mainFrame(), 25_000);
+      await pageB.waitForFunction(() => window.__zipWorkerTel.sqlReplies > 0 && window.__zipWorkerTel.sqlPending === 0, null, { timeout: 10_000 });
+      await pageB.waitForTimeout(400);
+      const shotB = decodePng(await pageB.locator('canvas').first().screenshot());
+      const diffB = emptyA ? pngDiff(emptyA, shotB, rowBand) : 99999;
+      check(diffB < 40, `todo-cui Oracle B: second Origin B is isolated and empty (diff=${diffB} px)`);
+      await pageB.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+      await pageB.close();
+    } finally {
+      serverA.close();
+      serverB.close();
+    }
+  } else if (slug === 'vfs-sqlite') {
     check('app.worker.mjs' in zip && 'app.sqlite3.wasm' in zip && !('_headers' in zip),
       'vfs-sqlite bundle includes SQLite companions and omits _headers');
   } else if (slug === 'parallel-threads') {
@@ -2236,15 +2962,39 @@ if (!options.only) {
       check(run.errors.length === 0 && run.result?.kind === 'returned' && /sqlite=titan:42/.test(run.stdout),
         `browser sqlite fixture run ${n} (${run.errors.join('; ') || run.stdout.trim()})`);
     }
-    // Opaque preview negative check for sqlite3 (reuses same Image)
+    // Gate R1: opaque preview SQLite now runs over the parent-origin host-owned ephemeral storage relay (`P4D-3`/`P4D-4`).
     const opaqueSql = { ...SQLITE_FIXTURE, previewMode: 'dom' };
-    await page.evaluate(([k, p]) => window.harness.run(k, p), ['cap-sqlite', opaqueSql]);
-    const neg = await waitForRun(page, () => window.harness.state().stopped);
-    check(neg.errors.some(e => /storage worker|companion|TITAN_BROWSER_STORAGE|TITAN_BROWSER_CAPABILITY/i.test(e)),
-      `titan.sqlite3 fails with storage/companion startup failure in opaque preview (${neg.errors.join('; ')})`);
-    check(await page.locator('#preview iframe').count() === 0, 'failed opaque sqlite3 preview removes its frame');
+    for (const n of [1, 2]) {
+      await page.evaluate(([k, p]) => window.harness.run(k, p), ['cap-sqlite', opaqueSql]);
+      const relRun = await waitForRun(page, () => window.harness.state().result !== null || window.harness.state().errors.length > 0);
+      check(relRun.errors.length === 0 && relRun.result?.kind === 'returned' && /sqlite=titan:42/.test(relRun.stdout),
+        `Gate R1: opaque preview SQLite relay run ${n} succeeds without cross-run leak (${relRun.errors.join('; ') || relRun.stdout.trim()})`);
+      await page.evaluate(() => window.harness.stop());
+      await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+    }
+    check(await page.locator('#preview iframe').count() === 0, 'Gate R1: opaque SQLite relay removes its frame after Stop');
+    check((await waitForWorkers(n => n === baseWorkers)) === baseWorkers, 'Gate R1: opaque SQLite relay leaves 0 leaked parent workers');
 
-    // Exported Download ZIP with companions
+    // Gate R1: tampered Build.image.companions['app.worker.mjs'] in IDB is NEVER executed on parent origin.
+    {
+      const tampered = await page.evaluate(() => window.harness.corruptStoredBuild('tamper-worker'));
+      check(tampered > 0, `Gate R1: tampered ${tampered} stored SQLite build companion(s) in IDB`);
+      await page.evaluate(() => window.harness.dispose());
+      await page.evaluate(() => window.harness.createEngine());
+      await page.evaluate(() => window.harness.startWarm());
+      await page.evaluate(() => window.harness.warmDone());
+      const hit = await page.evaluate(([k, p]) => window.harness.cachedBuild(k, p), ['cap-sqlite-tampered', SQLITE_FIXTURE]);
+      check(hit.hit, 'Gate R1: reloaded engine hits tampered IDB build');
+      await page.evaluate(([k, p]) => window.harness.run(k, p), ['cap-sqlite-tampered', opaqueSql]);
+      const runT = await waitForRun(page, () => window.harness.state().result !== null || window.harness.state().errors.length > 0);
+      const ranTampered = await page.evaluate(() => globalThis.__TAMPERED_COMPANION_RAN === true);
+      check(!ranTampered && runT.errors.length === 0 && /sqlite=titan:42/.test(runT.stdout),
+        `Gate R1: parent storage relay runs host-authenticated SDK worker and never executes IDB companion JS (ranTampered=${ranTampered}, out=${runT.stdout.trim()})`);
+      await page.evaluate(() => window.harness.stop());
+      await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+    }
+
+    // Exported Download ZIP with companions (ephemeral, no bundleStorage profile -> omits _headers)
     const zipped = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['cap-sqlite', SQLITE_FIXTURE]);
     const zip = await runBundle(context, 'cap-sqlite', zipped, async (standalone, expect) => {
       const br = await bundleConsoleRun(standalone);
@@ -2254,15 +3004,19 @@ if (!options.only) {
     check(!('_headers' in zip), 'non-threaded cap-sqlite ZIP omits _headers');
   }
 
-  // 3. Ordinary ephemeral titan.fs without SQLite works in opaque preview.
+  // 3. Ordinary ephemeral titan.fs without SQLite works in opaque preview WITHOUT installing a storage relay worker (`A3`).
   {
     const built = await page.evaluate(([k, p]) => window.harness.build(k, p), ['cap-vfs', VFS_ONLY_FIXTURE]);
     check(built.capabilities?.storage === 'vfs' && built.companions.includes('app.worker.mjs') &&
       !built.companions.includes('app.sqlite3.wasm'), `browser vfs-only fixture companions (${built.companions.join(', ')})`);
+    const spawnsBefore = (await page.evaluate(() => window.harness.workerTelemetry())).storageSpawns;
     await page.evaluate(([k, p]) => window.harness.run(k, p), ['cap-vfs', VFS_ONLY_FIXTURE]);
     const run = await waitForRun(page, () => window.harness.state().result !== null || window.harness.state().errors.length > 0);
+    const spawnsAfter = (await page.evaluate(() => window.harness.workerTelemetry())).storageSpawns;
     check(run.errors.length === 0 && run.result?.kind === 'returned' && /vfs-only=ok-vfs/.test(run.stdout),
       `ephemeral titan.fs works in opaque preview (${run.errors.join('; ') || run.stdout.trim()})`);
+    check(spawnsAfter === spawnsBefore,
+      `Gate R1/A3: vfs-only preview spawns 0 storage relay workers (${spawnsBefore} -> ${spawnsAfter})`);
     await page.evaluate(() => window.harness.stop());
   }
 
@@ -2324,6 +3078,460 @@ if (!options.only) {
     });
     check('virtual-process.js' in zip && 'virtual-process-policy.js' in zip,
       'cap-process ZIP includes virtual-process.js and virtual-process-policy.js');
+  }
+
+  // Phase 4 Gates: P2 (browser shadow/sentinel/unused-cui), R1 (todo-cui rapid Stop/Run), C1 (ad-hoc/composition/HUD),
+  // C2 (IDB-only warm hit per A4), and C3 (Canvas 2D SW fallback + 0 WebGL binding fetches).
+  console.log('  [phase4-cui] Browser gates P2, R1-rapid, C1, C2, C3');
+  {
+    // Gate P2 (browser, AFTER CUI runs in same session): local cui.titan, sentinel cui.notes (A2), unused_cui.titan.
+    const LOCAL_CUI_PROJECT = {
+      v: 1, previewMode: 'console',
+      files: {
+        'cui.titan': 'function answer(): integer\n  return 42\nend\n',
+        'main.titan': 'local io = import "io"\nlocal cui = import "cui"\nfunction main(_args: {string}): integer\n  io.print("local-cui=" .. cui.answer())\n  return 0\nend\n',
+      },
+    };
+    const localBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['p2-local-cui', LOCAL_CUI_PROJECT]);
+    check(localBuilt.diagnostics.length === 0 && localBuilt.providers.length === 0,
+      `Gate P2: local cui.titan builds in base slot (${JSON.stringify(localBuilt.providers)})`);
+    await page.evaluate(([k, p]) => window.harness.run(k, p), ['p2-local-cui', LOCAL_CUI_PROJECT]);
+    const localRun = await waitForRun(page, () => window.harness.state().stopped);
+    check(localRun.errors.length === 0 && /local-cui=42/.test(localRun.stdout),
+      `Gate P2: local cui.titan executes cleanly (${localRun.stdout.trim()})`);
+
+    const SENTINEL_NOTES_PROJECT = {
+      v: 1, previewMode: 'console',
+      files: {
+        'cui.notes': 'user notes file whose first component is cui\n',
+        'main.titan': 'local io = import "io"\nfunction main(_args: {string}): integer\n  io.print("sentinel-ok")\n  return 0\nend\n',
+      },
+    };
+    const sentinelBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['p2-sentinel', SENTINEL_NOTES_PROJECT]);
+    check(sentinelBuilt.diagnostics.length === 0 && sentinelBuilt.providers.length === 0,
+      `Gate P2/A2: project with cui.notes sentinel builds cleanly in base slot after prior CUI runs`);
+    await page.evaluate(([k, p]) => window.harness.run(k, p), ['p2-sentinel', SENTINEL_NOTES_PROJECT]);
+    const sentinelRun = await waitForRun(page, () => window.harness.state().stopped);
+    check(sentinelRun.errors.length === 0 && /sentinel-ok/.test(sentinelRun.stdout),
+      `Gate P2/A2: project with cui.notes sentinel runs cleanly (${sentinelRun.stdout.trim()})`);
+
+    const UNUSED_CUI_PROJECT = {
+      v: 1, previewMode: 'console',
+      files: {
+        'unused_cui.titan': 'local controls = import "cui.controls"\nlocal cui = import "cui"\nfunction helper(ui: cui.Context)\n  controls.text(ui, "unused")\nend\n',
+        'main.titan': 'local io = import "io"\nfunction main(_args: {string}): integer\n  io.print("unused-cui-ok")\n  return 0\nend\n',
+      },
+    };
+    const unusedHoverAt = { path: 'unused_cui.titan', offset: UNUSED_CUI_PROJECT.files['unused_cui.titan'].indexOf('controls.text') + 10 };
+    const unusedIntel = await page.evaluate(([f, h]) => window.harness.checkHoverComplete(f, h, null),
+      [UNUSED_CUI_PROJECT.files, unusedHoverAt]);
+    check(unusedIntel.diagnostics.length === 0 && unusedIntel.hover !== null,
+      `Gate P2: unused_cui.titan gets live cui hover & 0 diagnostics`);
+    const unusedBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['p2-unused', UNUSED_CUI_PROJECT]);
+    check(unusedBuilt.providers.length === 0,
+      `Gate P2: unused_cui.titan does not link cui.a (providers=${JSON.stringify(unusedBuilt.providers)})`);
+    const unusedHit = await page.evaluate(([k, p]) => window.harness.cachedBuild(k, p), ['p2-unused', UNUSED_CUI_PROJECT]);
+    check(unusedHit.hit && unusedHit.ms.compile === 0 && unusedHit.ms.link === 0,
+      'Gate P2: unused_cui.titan hits warm cachedBuild cleanly');
+
+    // Gate R1: rapid Stop -> Run x3 on todo-cui + immediate pre-ready Stop leaves 0 leaked workers
+    const todoExample = examples.find(e => e.slug === 'todo-cui');
+    if (todoExample) {
+      const todoProj = projectOf(todoExample);
+      await page.evaluate(([k, p]) => window.harness.build(k, p), ['r1-todo-rapid', todoProj]);
+      // Pre-ready immediate Stop during init
+      await page.evaluate(([k, p]) => { window.harness.run(k, p); window.harness.stop(); }, ['r1-todo-rapid', todoProj]);
+      await page.waitForTimeout(250);
+      check((await waitForWorkers(n => n === baseWorkers)) === baseWorkers,
+        'Gate R1: immediate Stop during todo-cui init leaves 0 leaked workers');
+      for (let cycle = 1; cycle <= 3; cycle++) {
+        await page.evaluate(([k, p]) => window.harness.run(k, p), ['r1-todo-rapid', todoProj]);
+        const r = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+        check(r.errors.length === 0, `Gate R1: rapid todo-cui cycle ${cycle} starts cleanly (${r.errors.join('; ')})`);
+        await page.evaluate(() => window.harness.stop());
+        await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+      }
+      check((await waitForWorkers(n => n === baseWorkers)) === baseWorkers,
+        'Gate R1: rapid Stop -> Run x3 on todo-cui leaves 0 leaked workers');
+    }
+
+    // Gate C1: ad-hoc import "cui" in console mode + hover/complete + composition + conflict + cui.web HUD
+    const AD_HOC_CUI = {
+      v: 1, previewMode: 'console',
+      files: {
+        'main.titan': `local cui = import "cui"
+local app = import "cui.app"
+local controls = import "cui.controls"
+
+function main(_args: {string}): integer
+  const w = app.create { title = "AdHoc", width = 480, height = 320 }
+  defer w:close()
+  w:run(function (ui: cui.Context)
+    controls.heading(ui, "Ad-hoc CUI", 2)
+    controls.button(ui, "OK")
+  end)
+  return 0
+end
+`,
+      },
+    };
+    const adHocMain = AD_HOC_CUI.files['main.titan'];
+    const adHocHover = { path: 'main.titan', offset: adHocMain.indexOf('app.create') + 5 };
+    const adHocCompSrc = adHocMain.replace('controls.button(ui, "OK")', 'controls.\n    controls.button(ui, "OK")');
+    const adHocCompAt = { path: 'main.titan', offset: adHocCompSrc.indexOf('controls.') + 'controls.'.length };
+    const adHocIntel = await page.evaluate(([f, h]) => window.harness.checkHoverComplete(f, h, null),
+      [AD_HOC_CUI.files, adHocHover]);
+    const adHocComp = await page.evaluate(([f, c]) => window.harness.checkHoverComplete(f, null, c),
+      [{ 'main.titan': adHocCompSrc }, adHocCompAt]);
+    check(adHocIntel.diagnostics.length === 0 && adHocIntel.hover !== null && /create/.test(adHocIntel.hover.signature),
+      `Gate C1: hover on app.create returns signature+docs (${adHocIntel.hover?.signature})`);
+    check(adHocComp.completeLabels.includes('button') && adHocComp.completeLabels.includes('heading') && adHocComp.completeLabels.includes('switch'),
+      `Gate C1: completion on controls. offers button/heading/switch (${adHocComp.completeLabels.slice(0, 12).join(', ')})`);
+    const adHocBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['c1-adhoc', AD_HOC_CUI]);
+    check(adHocBuilt.providers.includes('cui'), 'Gate C1: ad-hoc console-mode import "cui" links cui provider');
+    await page.evaluate(([k, p]) => window.harness.run(k, p), ['c1-adhoc', AD_HOC_CUI]);
+    const adHocRun = await waitForRun(page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+    check(adHocRun.errors.length === 0, `Gate C1: ad-hoc console-mode CUI runs in preview frame (${adHocRun.errors.join('; ')})`);
+    const adHocShot = await waitForCanvasDrawn(await previewFrame(page), 20_000);
+    check(adHocShot !== null && pngColorCount(adHocShot) > 15, 'Gate C1: ad-hoc console-mode CUI renders canvas');
+    await page.evaluate(() => window.harness.stop());
+    await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+
+    // Gate C1: CUI + project .d.ts + custom bindings.js composition in preview & ZIP, plus reserved binding conflict rejection
+    const CUI_COMPOSED = {
+      v: 1, previewMode: 'cui',
+      files: {
+        'custom.d.ts': 'declare function tagValue(x: string): string;\n',
+        'main.titan': `local io = import "io"
+local cui = import "cui"
+local app = import "cui.app"
+local controls = import "cui.controls"
+local custom = import "custom"
+
+function main(_args: {string}): integer
+  io.print("composed=" .. custom.tag_value("ok"))
+  const w = app.create { title = "Composed", width = 480, height = 320 }
+  defer w:close()
+  w:run(function (ui: cui.Context)
+    controls.heading(ui, "Composed CUI", 2)
+  end)
+  return 0
+end
+`,
+        'bindings.js': 'export default function createBindings() { return { tagValue(x) { return "cui+" + x; } }; }\n',
+      },
+    };
+    const compBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['c1-composed', CUI_COMPOSED]);
+    check(compBuilt.providers.includes('cui') && compBuilt.hasGeneratedBindings,
+      'Gate C1: CUI + .d.ts + bindings.js builds with both cui provider and generatedBindings');
+    await page.evaluate(([k, p]) => window.harness.run(k, p), ['c1-composed', CUI_COMPOSED]);
+    const compRun = await waitForRun(page, () => window.harness.state().stdout.includes('composed=cui+ok') || window.harness.state().errors.length > 0);
+    check(compRun.errors.length === 0 && compRun.stdout.includes('composed=cui+ok'),
+      `Gate C1: CUI + .d.ts + bindings.js runs composed (${compRun.errors.join('; ') || compRun.stdout.trim()})`);
+    const compShot = await waitForCanvasDrawn(await previewFrame(page), 20_000);
+    check(compShot !== null, 'Gate C1: CUI + .d.ts + bindings.js renders canvas');
+    await page.evaluate(() => window.harness.stop());
+    await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+    const compZipB64 = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['c1-composed', CUI_COMPOSED]);
+    await runBundle(context, 'c1-composed', compZipB64, async (standalone, expect) => {
+      const img = await waitForCanvasDrawn(standalone.mainFrame(), 20_000);
+      expect(img !== null, 'Gate C1: CUI + .d.ts + bindings.js ZIP renders canvas');
+    });
+    // Duplicate/reserved binding conflict fails closed before create(...)
+    const CUI_CONFLICT = {
+      ...CUI_COMPOSED,
+      files: {
+        ...CUI_COMPOSED.files,
+        'bindings.js': 'export default function createBindings() { return { __dts_cui_2epanel_root_canvas: null, tagValue(x) { return x; } }; }\n',
+      },
+    };
+    await page.evaluate(([k, p]) => window.harness.run(k, p), ['c1-composed', CUI_CONFLICT]);
+    const confRun = await waitForRun(page, () => window.harness.state().stopped);
+    check(confRun.errors.some(e => /duplicate|conflict|binding/i.test(e)),
+      `Gate C1: conflicting custom binding fails closed before create (${confRun.errors.join('; ')})`);
+
+    // Gate C1: cui.web HUD fixture (host.canvas + host.hudTarget + cui-hud.bindings.mjs) in preview & ZIP
+    const CUI_HUD_PROJECT = {
+      v: 1, previewMode: 'cui',
+      files: {
+        'main.titan': `local browser = import "browser"
+local cui = import "cui"
+local web = import "cui.web"
+local layout = import "cui.layout"
+local controls = import "cui.controls"
+local io = import "io"
+
+function main(_args: {string}): integer
+  const target? = web.hud_target()
+  if target == nil then raise "missing hud_target" end
+  defer target:close()
+  const gl = browser.binding("hudgl")
+  defer gl:close()
+  const clear_scene = browser.binding("clearScene")
+  defer clear_scene:close()
+  const hud = web.attach_hud(gl, cui.THEME_DARK, cui.ACCENT_VIOLET)
+  defer hud:close()
+  clear_scene:call()
+  hud:begin_frame(340.0, 240.0, 1.0, 0.016)
+  const ui = hud:ui()
+  layout.column { ui = ui, pad = 16.0, gap = 8.0, bg = cui.COLOR_SURFACE, body = function ()
+    controls.heading(ui, "Playground HUD", 2)
+    controls.text(ui, "Shared WebGL2 overlay")
+  end }
+  hud:end_frame()
+  hud:render(0, 160, 340, 240)
+  io.print("hud=rendered objects=" .. hud:object_count())
+  return 0
+end
+`,
+        'bindings.js': `export default function createBindings(host) {
+  if (!host.canvas || !host.hudTarget) throw new Error("missing host.canvas or host.hudTarget");
+  host.canvas.width = 640;
+  host.canvas.height = 400;
+  const gl = host.canvas.getContext("webgl2", { antialias: true, alpha: true, preserveDrawingBuffer: true });
+  if (!gl) throw new Error("WebGL2 unavailable for HUD");
+  return {
+    hudgl: gl,
+    clearScene() {
+      gl.viewport(0, 0, 640, 400);
+      gl.clearColor(0.06, 0.1, 0.23, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    },
+  };
+}
+`,
+      },
+    };
+    const hudBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['c1-hud', CUI_HUD_PROJECT]);
+    check(hudBuilt.providers.includes('cui') && hudBuilt.cuiHud === true,
+      `Gate C1: cui.web fixture sets providers=['cui'] and cuiHud=true (${JSON.stringify(hudBuilt.providers)}, cuiHud=${hudBuilt.cuiHud})`);
+    await page.evaluate(([k, p]) => window.harness.run(k, p), ['c1-hud', CUI_HUD_PROJECT]);
+    const hudRun = await waitForRun(page, () => window.harness.state().result !== null || window.harness.state().errors.length > 0);
+    check(hudRun.errors.length === 0 && hudRun.result?.kind === 'returned' && /hud=rendered objects=[1-9]/.test(hudRun.stdout),
+      `Gate C1: cui.web HUD preview renders cleanly (${hudRun.errors.join('; ') || hudRun.stdout.trim()})`);
+    await page.evaluate(() => window.harness.stop());
+    await page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+    const hudZipB64 = await page.evaluate(([k, p]) => window.harness.zip(k, p), ['c1-hud', CUI_HUD_PROJECT]);
+    const hudZip = await runBundle(context, 'c1-hud', hudZipB64, async (standalone, expect) => {
+      const br = await bundleConsoleRun(standalone);
+      expect(returned(br) && /hud=rendered objects=[1-9]/.test(br.stdout),
+        `Gate C1: cui.web HUD standalone ZIP runs (${br.stdout.trim()})`);
+    });
+    check('cui/cui-hud.bindings.mjs' in hudZip, 'Gate C1: cui.web HUD ZIP includes cui/cui-hud.bindings.mjs');
+
+    // Gate C2 (Addendum A4): strict IDB-only warm hit in an isolated context with Cache Storage
+    // deleted + compile/link/cui.a hard-blocked (isolated so main context's Cache Storage for
+    // the offline second-visit Three test stays intact).
+    const helloEx = examples.find(e => e.slug === 'hello-cui');
+    if (helloEx && todoExample) {
+      const helloProj = projectOf(helloEx);
+      const todoProj = projectOf(todoExample);
+      const c2Ctx = await newContext();
+      const c2SeedPage = await openHarness(c2Ctx);
+      await c2SeedPage.evaluate(() => window.harness.createEngine());
+      // Seed both builds into this isolated context's IDB
+      await c2SeedPage.evaluate(([k, p]) => window.harness.build(k, p), ['c2-seed-hello', helloProj]);
+      await c2SeedPage.evaluate(([k, p]) => window.harness.build(k, p), ['c2-seed-todo', todoProj]);
+      // Drop ALL Cache Storage buckets in c2Ctx
+      await c2SeedPage.evaluate(async () => {
+        for (const name of await caches.keys()) await caches.delete(name);
+      });
+      await c2SeedPage.evaluate(() => window.harness.dispose());
+      await c2SeedPage.close();
+      const blockedCompilePaths = new Set([
+        ...TIER2_PATHS.map(p => physicalPath(rows.get(p))),
+        ...(manifest.providers?.cui ? [physicalPath(rows.get(manifest.providers.cui.archivePath))] : []),
+      ]);
+      const c2Page = await openHarness(c2Ctx);
+      const c2BlockedHits = [];
+      const c2PermittedRuntimeHits = [];
+      await c2Page.route(`${assetBase}${manifest.version}/**`, async route => {
+        const rel = route.request().url().slice(`${assetBase}${manifest.version}/`.length);
+        if (blockedCompilePaths.has(rel)) {
+          c2BlockedHits.push(rel);
+          await route.abort();
+          return;
+        }
+        c2PermittedRuntimeHits.push(rel);
+        await route.continue();
+      });
+      // Open Tier 1 only — do NOT call startWarm() (Addendum A4: eager warm disabled/deferred)
+      await c2Page.evaluate(() => window.harness.createEngine());
+      const c2HelloHit = await c2Page.evaluate(([k, p]) => window.harness.cachedBuild(k, p), ['c2-hello', helloProj]);
+      const c2TodoHit = await c2Page.evaluate(([k, p]) => window.harness.cachedBuild(k, p), ['c2-todo', todoProj]);
+      check(c2HelloHit.hit && c2HelloHit.ms.check === 0 && c2HelloHit.ms.compile === 0 && c2HelloHit.ms.link === 0,
+        `Gate C2/A4: hello-cui hits IDB with 0 ms compile/link (${JSON.stringify(c2HelloHit)})`);
+      check(c2TodoHit.hit && c2TodoHit.ms.check === 0 && c2TodoHit.ms.compile === 0 && c2TodoHit.ms.link === 0,
+        `Gate C2/A4: todo-cui hits IDB with 0 ms compile/link (${JSON.stringify(c2TodoHit)})`);
+      // Run & ZIP both from IDB with compile/link/cui.a blocked
+      await c2Page.evaluate(([k, p]) => window.harness.run(k, p), ['c2-hello', helloProj]);
+      const c2HRun = await waitForRun(c2Page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+      check(c2HRun.errors.length === 0 && (await waitForCanvasDrawn(await previewFrame(c2Page), 20_000)) !== null,
+        `Gate C2/A4: hello-cui runs from IDB with compile/link/cui.a blocked (${c2HRun.errors.join('; ')})`);
+      await c2Page.evaluate(() => window.harness.stop());
+      await c2Page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+      const c2HZip = await c2Page.evaluate(([k, p]) => window.harness.zip(k, p), ['c2-hello', helloProj]);
+      check(c2HZip.length > 1000, 'Gate C2/A4: hello-cui ZIP exports from IDB with compile/link/cui.a blocked');
+
+      await c2Page.evaluate(([k, p]) => window.harness.run(k, p), ['c2-todo', todoProj]);
+      const c2TRun = await waitForRun(c2Page, () => window.harness.state().ready || window.harness.state().errors.length > 0);
+      check(c2TRun.errors.length === 0 && (await waitForCanvasDrawn(await previewFrame(c2Page), 20_000)) !== null,
+        `Gate C2/A4: todo-cui runs from IDB with compile/link/cui.a blocked (${c2TRun.errors.join('; ')})`);
+      await c2Page.evaluate(() => window.harness.stop());
+      await c2Page.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+      const c2TZip = await c2Page.evaluate(([k, p]) => window.harness.zip(k, p), ['c2-todo', todoProj]);
+      check(c2TZip.length > 1000, 'Gate C2/A4: todo-cui ZIP exports from IDB with compile/link/cui.a blocked');
+
+      const allowedC2 = new Set([
+        'titanc.mjs', 'titanc.wasm.gz', 'stdlib_catalog.bin.gz', 'analysis-target', 'absent-modules',
+        'providers/cui/cui.bindings.mjs', 'providers/cui/cui-panel.bindings.mjs', 'providers/cui/cui-webgl.bindings.mjs',
+        'licenses/image-NOTICES.txt', 'licenses/cui-NOTICES.txt',
+        'titan-storage-worker.mjs', 'titan-sqlite3-service.wasm.gz',
+      ]);
+      const unexpectedC2 = c2PermittedRuntimeHits.filter(rel => !allowedC2.has(rel));
+      check(c2BlockedHits.length === 0 && unexpectedC2.length === 0,
+        `Gate C2/A4: 0 compile/link/cui.a requests (${c2BlockedHits.join(', ')}) and only expected runtime/export assets (${unexpectedC2.join(', ')})`);
+
+      // Clear cache, unblock compile/link assets, verify genuine cold miss rebuild
+      await c2Page.evaluate(() => window.harness.clearCache());
+      await c2Page.unroute(`${assetBase}${manifest.version}/**`);
+      const miss = await c2Page.evaluate(([k, p]) => window.harness.cachedBuild(k, p), ['c2-miss', helloProj]);
+      check(!miss.hit, 'Gate C2/A4: clearCache evicts persisted IDB builds');
+      const rebuilt = await c2Page.evaluate(([k, p]) => window.harness.build(k, p), ['c2-cold', helloProj]);
+      check(rebuilt.ms.compile > 0 || rebuilt.ms.link > 0,
+        `Gate C2/A4: post-clearCache build performs genuine cold miss rebuild (compile=${rebuilt.ms.compile.toFixed(0)}ms, link=${rebuilt.ms.link.toFixed(0)}ms)`);
+      await c2Page.evaluate(() => window.harness.dispose());
+      await c2Page.close();
+      await c2Ctx.close();
+    }
+
+    // Gate C3 (P4D-9): Canvas 2D software fallback with WebGL2 disabled -> 0 fetches of cui-webgl.bindings.mjs
+    {
+      const swCtx = await newContext();
+      const swPage = await swCtx.newPage();
+      swPage.on('pageerror', error => pageErrors.push(`Gate C3: ${error}`));
+      await swPage.addInitScript(() => {
+        const origGetContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+          if (type === 'webgl2') return null;
+          return origGetContext.call(this, type, ...args);
+        };
+        try { delete globalThis.WebGL2RenderingContext; } catch {
+          Object.defineProperty(globalThis, 'WebGL2RenderingContext', { value: undefined, configurable: true });
+        }
+      });
+      const swRequests = [];
+      swPage.on('request', req => swRequests.push(req.url()));
+      await swPage.goto(`${siteOrigin}/play/`);
+      await swPage.waitForFunction(() => window.harnessReady === true);
+      await swPage.evaluate(() => window.harness.createEngine());
+      const SW_PROBE = {
+        v: 1, previewMode: 'cui',
+        files: {
+          'main.titan': `local io = import "io"
+local cui = import "cui"
+local app = import "cui.app"
+local controls = import "cui.controls"
+
+function main(_args: {string}): integer
+  const w = app.create { title = "SW", width = 480, height = 320 }
+  defer w:close()
+  io.print("backend=" .. w:backend() .. " sw=" .. (w:is_software() and "true" or "false"))
+  w:run(function (ui: cui.Context)
+    controls.heading(ui, "Canvas 2D Fallback", 2)
+    controls.text(ui, "Software renderer active")
+  end)
+  return 0
+end
+`,
+        },
+      };
+      await swPage.evaluate(([k, p]) => window.harness.build(k, p), ['c3-sw', SW_PROBE]);
+      await swPage.evaluate(([k, p]) => window.harness.run(k, p), ['c3-sw', SW_PROBE]);
+      const swRun = await waitForRun(swPage, () => window.harness.state().stdout.includes('backend=') || window.harness.state().stopped || window.harness.state().errors.length > 0);
+      const swShot = await waitForCanvasDrawn(await previewFrame(swPage), 20_000);
+      const swAssetEvents = await swPage.evaluate(() => window.harness.assetEvents());
+      const webglNet = swRequests.filter(u => u.includes('cui-webgl.bindings.mjs'));
+      const webglLogical = swAssetEvents.filter(e => e.path.includes('cui-webgl.bindings.mjs'));
+      check(swRun.errors.length === 0 && /backend=canvas2d sw=true/.test(swRun.stdout),
+        `Gate C3: WebGL2-absent browser selects canvas2d software renderer (${swRun.errors.join('; ') || swRun.stdout.trim()})`);
+      check(swRun.bindings?.includes('cui (Canvas 2D)'),
+        `Gate C3: bindings strip reports cui (Canvas 2D) (${JSON.stringify(swRun.bindings)})`);
+      check(webglNet.length === 0 && webglLogical.length === 0,
+        `Gate C3: 0 network (${webglNet.length}) and 0 logical (${webglLogical.length}) fetches of cui-webgl.bindings.mjs`);
+      check(swShot !== null && pngColorCount(swShot) > 15, 'Gate C3: Canvas 2D fallback draws non-trivial frame');
+      // Gate C3 Escape/IME matrix: clicking canvas focuses IME textarea; Escape inside focused CUI is consumed
+      // (no stop-request); unhandled Escape outside textarea emits stop-request; explicit Stop tears down cleanly.
+      const swFrame = await previewFrame(swPage);
+      await swFrame.locator('canvas').first().click({ position: { x: 100, y: 100 } });
+      await swPage.waitForTimeout(150);
+      const swFocusedTa = await swFrame.evaluate(() => document.activeElement?.tagName === 'TEXTAREA');
+      check(swFocusedTa, 'Gate C3: clicking CUI canvas focuses hidden IME textarea without #stage focus theft');
+      await swPage.keyboard.press('Escape');
+      await swPage.waitForTimeout(200);
+      const afterConsumedEsc = await swPage.evaluate(() => window.harness.state());
+      check(!afterConsumedEsc.events.includes('stop-request') && !afterConsumedEsc.stopped,
+        `Gate C3: Escape while CUI IME textarea is focused is consumed without stop-request (${JSON.stringify(afterConsumedEsc.events)})`);
+      await swFrame.locator('#stage').focus();
+      await swPage.keyboard.press('Escape');
+      const gotStopReq = await swPage.waitForFunction(
+        () => window.harness.state().events.includes('stop-request'), null, { timeout: 2_000, polling: 50 },
+      ).then(() => true, () => false);
+      check(gotStopReq, 'Gate C3: unconsumed Escape in preview frame emits stop-request');
+      await swPage.evaluate(() => window.harness.stop());
+      await swPage.waitForFunction(() => window.harness.state().closedAck === true, null, { timeout: 1500, polling: 10 }).catch(() => {});
+      check(await swPage.locator('#preview iframe').count() === 0, 'Gate C3: Stop cleanly removes focused CUI preview frame');
+      await swPage.evaluate(() => window.harness.dispose());
+      await swPage.close();
+      await swCtx.close();
+    }
+
+    // Gate P2 (browser): corrupt cached cui.a in Cache Storage fails closed pre-lld, evicts only cui.a, and retry succeeds
+    if (manifest.providers?.cui && helloEx) {
+      const evCtx = await newContext();
+      const evPage = await openHarness(evCtx);
+      const cuiArchiveUrl = `${assetBase}${manifest.version}/${physicalPath(rows.get(manifest.providers.cui.archivePath))}`;
+      let corruptOnce = true;
+      await evPage.route(cuiArchiveUrl, async route => {
+        if (corruptOnce) {
+          corruptOnce = false;
+          const real = fs.readFileSync(path.join(versionDir, physicalPath(rows.get(manifest.providers.cui.archivePath))));
+          // Produce a valid gzip payload of the EXACT decoded byte length with 1 flipped byte so AssetManager accepts gzip/size and Toolchain digest check rejects it!
+          const raw = new Uint8Array(assetBytes(manifest.providers.cui.archivePath));
+          const bad = raw.slice();
+          bad[0] ^= 0xff;
+          const badGz = zlib.gzipSync(bad);
+          // Only use corrupted gzip if wire size matches; else pass real and corrupt decoded Cache Storage entry directly below.
+          if (badGz.length === real.length) {
+            await route.fulfill({ status: 200, body: badGz, contentType: 'application/gzip' });
+            return;
+          }
+        }
+        await route.continue();
+      });
+      await evPage.evaluate(() => window.harness.createEngine());
+      await evPage.evaluate(() => window.harness.startWarm());
+      await evPage.evaluate(() => window.harness.warmDone());
+      // Seed a corrupted decoded cui.a directly into Cache Storage with exact manifest byte length (`P4D-5`)
+      const expectedCuiBytes = rows.get(manifest.providers.cui.archivePath).bytes;
+      await evPage.evaluate(async ([url, len]) => {
+        const keys = await caches.keys();
+        const bucket = keys.find(k => k.startsWith('titan-playground-v2-'));
+        if (!bucket) return;
+        const cache = await caches.open(bucket);
+        const zeros = new Uint8Array(len);
+        await cache.put(url, new Response(zeros, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }));
+      }, [`${assetBase}${manifest.version}/${manifest.providers.cui.archivePath}`, expectedCuiBytes]);
+      const helloProj = projectOf(helloEx);
+      const failBuild = await evPage.evaluate(([k, p]) => window.harness.tryBuild(k, p), ['p2-corrupt-cui', helloProj]);
+      check(!failBuild.ok && /digest mismatch|cui\.a/i.test(failBuild.message ?? ''),
+        `Gate P2/P4D-5: corrupt cached cui.a fails closed pre-lld (${failBuild.message})`);
+      const retryBuild = await evPage.evaluate(([k, p]) => window.harness.tryBuild(k, p), ['p2-retry-cui', helloProj]);
+      check(retryBuild.ok, `Gate P2/P4D-5: targeted eviction allows immediate retry to succeed (${retryBuild.message ?? 'ok'})`);
+      await evPage.evaluate(() => window.harness.dispose());
+      await evPage.close();
+      await evCtx.close();
+    }
   }
 }
 await page.close();

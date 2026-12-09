@@ -1,7 +1,7 @@
 // The editable project: files, preview mode, revision, per-example local
 // persistence of user edits, dirty tracking, and Reset support.
-import { compilerSources, hasDtsFiles, isDtsPath, projectProblem } from "../engine";
-import type { ExampleDefinition, Files, PreviewMode, Project } from "../types";
+import { compilerSources, hasDtsFiles, isDtsPath, isPreviewMode, projectProblem } from "../engine";
+import type { BundleStorageProfile, ExampleDefinition, Files, PreviewMode, Project } from "../types";
 
 export const ENTRY = "main.titan";
 export const BINDINGS = "bindings.js";
@@ -46,10 +46,6 @@ function isFiles(value: unknown): value is Files {
     Object.values(value).every((text) => typeof text === "string") &&
     projectProblem(value as Files) === null
   );
-}
-
-function isPreviewMode(value: unknown): value is PreviewMode {
-  return value === "console" || value === "canvas2d" || value === "dom" || value === "three";
 }
 
 function isStoredDraft(value: unknown): value is StoredDraft {
@@ -158,19 +154,23 @@ export class ProjectStore {
 
   private readonly baseFiles: Files | null;
   private readonly basePreviewMode: PreviewMode | null;
+  private readonly baseBundleStorage: BundleStorageProfile | null;
   private saveTimer = 0;
   private savePending = false;
   private constructor(
     files: Files,
     previewMode: PreviewMode,
     origin: Origin,
-    base: { files: Files; previewMode: PreviewMode } | null = null,
+    base: { files: Files; previewMode: PreviewMode; bundleStorage?: BundleStorageProfile } | null = null,
   ) {
     this.files = { ...files };
     this.previewMode = previewMode;
     this.origin = origin;
     this.baseFiles = base ? { ...base.files } : null;
     this.basePreviewMode = base ? base.previewMode : null;
+    this.baseBundleStorage = base?.bundleStorage
+      ? { ...base.bundleStorage, args: [...base.bundleStorage.args] }
+      : null;
     this.recomputeDiff();
   }
 
@@ -183,7 +183,7 @@ export class ProjectStore {
         draft.files,
         draft.previewMode,
         { kind: "example", slug: example.slug },
-        { files: example.files, previewMode: example.previewMode },
+        { files: example.files, previewMode: example.previewMode, bundleStorage: example.bundleStorage },
       );
       if (draft.activeFile && Object.hasOwn(store.files, draft.activeFile)) {
         store.activeFile = draft.activeFile;
@@ -199,7 +199,7 @@ export class ProjectStore {
       example.files,
       example.previewMode,
       { kind: "example", slug: example.slug },
-      { files: example.files, previewMode: example.previewMode },
+      { files: example.files, previewMode: example.previewMode, bundleStorage: example.bundleStorage },
     );
   }
 
@@ -215,7 +215,7 @@ export class ProjectStore {
       example.files,
       example.previewMode,
       { kind: "example", slug: example.slug },
-      { files: example.files, previewMode: example.previewMode },
+      { files: example.files, previewMode: example.previewMode, bundleStorage: example.bundleStorage },
     );
   }
 
@@ -294,7 +294,14 @@ export class ProjectStore {
   }
 
   project(): Project {
-    return { v: 1, files: { ...this.files }, previewMode: this.previewMode };
+    return {
+      v: 1,
+      files: { ...this.files },
+      previewMode: this.previewMode,
+      ...(this.baseBundleStorage
+        ? { bundleStorage: { ...this.baseBundleStorage, args: [...this.baseBundleStorage.args] } }
+        : {}),
+    };
   }
 
   /** The `.titan` and `.d.ts` sources the compiler needs. */

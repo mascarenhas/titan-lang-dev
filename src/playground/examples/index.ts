@@ -37,6 +37,33 @@ import parallelThreadsKernel from "./browser/parallel-threads/kernel.titan?raw";
 
 import virtualProcessesMain from "./browser/virtual-processes/main.titan?raw";
 import virtualProcessesPipeline from "./browser/virtual-processes/pipeline.titan?raw";
+
+import helloCuiMain from "./cui/hello-cui/main.titan?raw";
+
+import todoCuiMain from "./cui/todo-cui/main.titan?raw";
+import todoCuiStore from "./cui/todo-cui/store.titan?raw";
+import todoCuiWriter from "./cui/todo-cui/writer.titan?raw";
+import todoCuiView from "./cui/todo-cui/view.titan?raw";
+
+import caffeineMain from "./cui/caffeine-instrument/main.titan?raw";
+import caffeineModel from "./cui/caffeine-instrument/model.titan?raw";
+import caffeineView from "./cui/caffeine-instrument/view.titan?raw";
+
+import asyncDashboardMain from "./cui/async-dashboard/main.titan?raw";
+import asyncDashboardTelemetry from "./cui/async-dashboard/telemetry.titan?raw";
+import asyncDashboardModel from "./cui/async-dashboard/model.titan?raw";
+import asyncDashboardView from "./cui/async-dashboard/view.titan?raw";
+
+import orbitalHudMain from "./cui/orbital-hud/main.titan?raw";
+import orbitalHudOrbit from "./cui/orbital-hud/orbit.titan?raw";
+import orbitalHudScene from "./cui/orbital-hud/scene.titan?raw";
+
+import workbenchMain from "./cui/workbench-studio/main.titan?raw";
+import workbenchProject from "./cui/workbench-studio/project.titan?raw";
+import workbenchAssistant from "./cui/workbench-studio/assistant.titan?raw";
+import workbenchWorkspace from "./cui/workbench-studio/workspace.titan?raw";
+import workbenchBoard from "./cui/workbench-studio/board.titan?raw";
+import workbenchView from "./cui/workbench-studio/view.titan?raw";
 /**
  * Curated Playground gallery. The first entry (`saturns-moons`) is the default project.
  * Every source file is imported verbatim with `?raw` so the browser UI and Node CI
@@ -201,6 +228,104 @@ export const examples: readonly ExampleDefinition[] = [
     files: {
       "main.titan": virtualProcessesMain,
       "pipeline.titan": virtualProcessesPipeline,
+    },
+  },
+  {
+    slug: "hello-cui",
+    title: "Hello, CUI",
+    category: "CUI",
+    summary: "Immediate-mode window, switch, and click counter — header-free cui.* modules compiled to WebGL2 / Canvas 2D.",
+    bookLink: "https://cui.titan-lang.dev/docs/tutorials/first-window/",
+    bookLabel: "Read in titan-cui docs",
+    previewMode: "cui",
+    providers: ["cui"],
+    files: {
+      "main.titan": helloCuiMain,
+    },
+  },
+  {
+    slug: "todo-cui",
+    title: "Todo + SQLite",
+    category: "CUI",
+    summary: "Async SQLite writer Task, backpressure alerts, confirm dialog, and light/dark theme toggle — ephemeral in preview, OPFS-persistent in exported ZIP.",
+    bookLink: "https://cui.titan-lang.dev/docs/how-to/persist-with-sqlite/",
+    bookLabel: "Read in titan-cui docs",
+    previewMode: "cui",
+    providers: ["cui"],
+    bundleStorage: {
+      mountPath: "/data",
+      directory: "todo-cui",
+      args: ["--db", "/data/todo.sqlite3"],
+    },
+    files: {
+      "main.titan": todoCuiMain,
+      "store.titan": todoCuiStore,
+      "writer.titan": todoCuiWriter,
+      "view.titan": todoCuiView,
+    },
+  },
+  {
+    slug: "caffeine-instrument",
+    title: "Caffeine Instrument",
+    category: "CUI",
+    summary: "Pharmacokinetic dot-matrix chart, draggable cup event track, and bedtime cutoff display with zero-allocation instrument rendering.",
+    bookLink: "https://cui.titan-lang.dev/docs/reference/cui-instruments/",
+    bookLabel: "Read in titan-cui docs",
+    previewMode: "cui",
+    providers: ["cui"],
+    files: {
+      "main.titan": caffeineMain,
+      "model.titan": caffeineModel,
+      "view.titan": caffeineView,
+    },
+  },
+  {
+    slug: "async-dashboard",
+    title: "Async Telemetry Dashboard",
+    category: "CUI",
+    summary: "Seeded two-Task JSON channel pipeline, live sparkline KPIs, sortable service table, and Ctrl/⌘+K command palette.",
+    bookLink: "https://cui.titan-lang.dev/docs/tutorials/build-a-dashboard/",
+    bookLabel: "Read in titan-cui docs",
+    previewMode: "cui",
+    providers: ["cui"],
+    files: {
+      "main.titan": asyncDashboardMain,
+      "telemetry.titan": asyncDashboardTelemetry,
+      "model.titan": asyncDashboardModel,
+      "view.titan": asyncDashboardView,
+    },
+  },
+  {
+    slug: "orbital-hud",
+    title: "Orbital HUD",
+    category: "CUI",
+    summary: "Interactive two-body Kepler solver with custom DrawList painting, split layout, time warp, and frame-paced animation.",
+    bookLink: "https://cui.titan-lang.dev/docs/tutorials/custom-drawing/",
+    bookLabel: "Read in titan-cui docs",
+    previewMode: "cui",
+    providers: ["cui"],
+    files: {
+      "main.titan": orbitalHudMain,
+      "orbit.titan": orbitalHudOrbit,
+      "scene.titan": orbitalHudScene,
+    },
+  },
+  {
+    slug: "workbench-studio",
+    title: "Workbench Studio",
+    category: "CUI",
+    summary: "Draggable project tree, Titan/Lua syntax-highlighted code & diff editor, build log, scripted AI assistant, and kanban board.",
+    bookLink: "https://cui.titan-lang.dev/docs/how-to/use-generated-components/",
+    bookLabel: "Read in titan-cui docs",
+    previewMode: "cui",
+    providers: ["cui"],
+    files: {
+      "main.titan": workbenchMain,
+      "project.titan": workbenchProject,
+      "assistant.titan": workbenchAssistant,
+      "workspace.titan": workbenchWorkspace,
+      "board.titan": workbenchBoard,
+      "view.titan": workbenchView,
     },
   },
 ];

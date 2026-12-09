@@ -1,0 +1,198 @@
+--- The single persistence service of todo-cui.
+-- The UI submits immutable `Op` intents without ever waiting; one writer Task applies
+-- them to SQLite in submission order. Two failure kinds stay separate:
+-- * capacity refusal: `submit` returns `false` while `max_pending` intents are queued
+--   (counted by `dropped()`); already accepted intents still reach the disk;
+-- * execution failure: the first SQLite error is latched in `failure()`, later intents
+--   are skipped and every later `submit` is refused.
+-- Pending intents live in a ring of at most `max_pending` slots, and a slot is cleared as
+-- soon as its intent has been applied (or skipped): a steadily replenished writer holds
+-- no more than `max_pending` intents, however many it has already applied.
+-- `stop()` retires the writer with a cancellation-insensitive wait, so it may run from a
+-- `defer` while the owning Task is being cancelled and still close the database afterwards.
+-- @module writer
+
+local async = import "async"
+local sqlite3 = import "sqlite3"
+local strings = import "string"
+local store = import "store"
+
+--- Immutable persistence intents.
+union Op
+  insert(id: integer, title: string)
+  set_done(id: integer, done: boolean)
+  remove(id: integer)
+  remove_done()
+end
+
+--- Handle of a running writer service.
+record Writer
+  local const db: store.Store
+  local const max_pending: integer
+  local const slots: {Op}              -- ring storage, indexes 1..max_pending; free slots are nil
+  local head: integer                  -- slot of the oldest pending intent
+  local count: integer                 -- pending intents: the authoritative backlog size
+  local applied_count: integer
+  local dropped_count: integer
+  local failure_message: string?
+  local stopping: boolean
+  local waiter_token: async.ResumeToken?
+  local failure_listener: function()?   -- told once when the first failure latches
+  local task: async.Task<|integer, value|>?
+  local final_status: async.TaskStatus<|integer, value|>?
+end
+
+local function describe(err: value): string
+  if err is sqlite3.Error then return (err as sqlite3.Error).message end
+  return strings.tostring(err)
+end
+
+local function apply(db: store.Store, op: Op)
+  case op
+  when insert(id, title) then db:insert(id, title)
+  when set_done(id, done) then db:set_done(id, done)
+  when remove(id) then db:remove(id)
+  when remove_done() then db:remove_done()
+  end
+end
+
+local function Writer:run(): integer
+  while true do
+    if self.count == 0 then
+      self.head = 1               -- an empty ring restarts at slot 1, so a writer that keeps up uses one slot
+      if self.stopping then return 0 end
+      const token = async.ResumeToken("todo-cui writer")
+      self.waiter_token = token
+      const detach = function () if self.waiter_token == token then self.waiter_token = nil end end
+      defer detach()
+      async.suspend(token, detach)
+    else
+      const slot = self.head
+      const op = self.slots[slot]  -- occupied while counted
+      if self.failure_message == nil then
+        apply(self.db, op)
+        self.applied_count = self.applied_count + 1
+      catch
+        self.failure_message = describe(error)
+        const listener? = self.failure_listener
+        if listener ~= nil then listener() end
+      end
+      self.slots[slot] = nil      -- release the payload; the intent stayed pending until now
+      self.head = slot % self.max_pending + 1
+      self.count = self.count - 1
+    end
+  end
+end
+
+local function Writer:wake()
+  const token? = self.waiter_token
+  if token == nil then return end
+  self.waiter_token = nil
+  const task? = self.task
+  if task ~= nil then task:resume(token) end
+end
+
+local function join_cleanup(task: async.Task<|integer, value|>): async.TaskStatus<|integer, value|>
+  const current = task:status()
+  if current:has_finished() then return current end
+  const result = async.await_cleanup<|async.TaskStatus<|integer, value|>, string|>(
+    function (resolve, _reject, _fatal)
+      const remove = task:add_terminal_listener(function (done) resolve(done) end)
+      const now = task:status()
+      if now:has_finished() then
+        remove()
+        resolve(now)
+      end
+    end)
+  case result
+  when success(done) then return done
+  when error(message) then raise message
+  else raise "unexpected cleanup result"
+  end
+end
+
+--- Start the writer Task.
+-- @param db Open store; it must stay open until `stop()` returns.
+-- @param max_pending Queue capacity (default 1024).
+-- @return The writer handle.
+function start(db: store.Store, max_pending: integer?): Writer
+  const capacity = max_pending or 1024
+  if capacity < 1 then raise "writer queue capacity must be positive" end
+  const w: Writer = {
+    db = db, max_pending = capacity, slots = {}, head = 1, count = 0, applied_count = 0, dropped_count = 0,
+    failure_message = nil, stopping = false, waiter_token = nil, failure_listener = nil, task = nil,
+    final_status = nil,
+  }
+  w.task = async.run(function (): integer return w:run() end)
+  return w
+end
+
+--- Queue one intent without waiting.
+-- @param op The intent.
+-- @return `false` when stopping, after an execution failure, or when the queue is full.
+function Writer:submit(op: Op): boolean
+  if self.stopping or self.failure_message ~= nil then return false end
+  if self.count >= self.max_pending then
+    self.dropped_count = self.dropped_count + 1
+    return false
+  end
+  self.slots[(self.head + self.count - 1) % self.max_pending + 1] = op
+  self.count = self.count + 1
+  self:wake()
+  return true
+end
+
+--- Number of accepted intents not yet applied (or skipped after a failure).
+-- @return Pending count.
+function Writer:pending(): integer
+  return self.count
+end
+
+--- Number of intents written to SQLite.
+-- @return Applied count.
+function Writer:applied(): integer
+  return self.applied_count
+end
+
+--- Number of intents refused because the queue was full.
+-- @return Refusal count.
+function Writer:dropped(): integer
+  return self.dropped_count
+end
+
+--- The first SQLite execution failure, if any.
+-- @return Error message or `nil`.
+function Writer:failure(): string?
+  return self.failure_message
+end
+
+--- Call `listener` from the writer Task once, when the first execution failure latches.
+-- A UI uses it to repaint an idle window (for example with `App:request_redraw`). The
+-- listener must not wait; an error it raises fails the writer Task.
+-- @param listener The callback, or `nil` to remove it.
+function Writer:on_failure(listener: function()?)
+  self.failure_listener = listener
+end
+
+--- Whether the writer Task has finished.
+-- @return `true` once retired.
+function Writer:is_retired(): boolean
+  if self.final_status ~= nil then return true end
+  const task? = self.task
+  return task == nil or task:status():has_finished()
+end
+
+--- Stop accepting intents, drain the accepted ones, and wait for the writer Task to retire.
+-- Idempotent and cancellation-insensitive: safe in a `defer` of a cancelled Task.
+-- @return The writer Task's terminal status (`succeeded(0)` normally).
+function Writer:stop(): async.TaskStatus<|integer, value|>
+  const finished? = self.final_status
+  if finished ~= nil then return finished end
+  self.stopping = true
+  self:wake()
+  const task? = self.task
+  if task == nil then raise "writer was never started" end
+  const status = join_cleanup(task)
+  self.final_status = status
+  return status
+end

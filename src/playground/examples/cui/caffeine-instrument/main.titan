@@ -1,0 +1,19 @@
+--- caffeine-instrument: how much caffeine is still in you at bedtime.
+-- A port of CUI's examples/caffeine.c; the same file is a native window and a browser
+-- canvas. The model is deterministic, so `--snapshot` (for screenshots and tests) shows
+-- the same day as a normal start.
+-- Usage: caffeine-instrument [--snapshot]
+-- @module main
+
+local cui = import "cui"
+local app = import "cui.app"
+local model = import "model"
+local view = import "view"
+
+function main(_args: {string}): integer
+  const s = view.Screen(model.Model())
+  const window = app.create { title = "Caffeine", width = 900, height = 700, theme = view.THEME, accent = view.ACCENT }
+  defer window:close()
+  window:run(function (ui: cui.Context) s:build(ui) end)
+  return 0
+end
