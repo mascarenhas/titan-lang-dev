@@ -75,18 +75,29 @@ if [ -n "$dirty" ]; then
   exit 1
 fi
 
-cleanup_work=0
-if [ -z "$work" ]; then
-  work="$(mktemp -d "${TMPDIR:-/tmp}/cui-provider-XXXXXX")"
-  cleanup_work=1
-else
-  work="$(realpath -m "$work")"
-  rm -rf "$work"
-  mkdir -p "$work"
-fi
-trap '[ "$cleanup_work" -eq 1 ] && rm -rf "$work"' EXIT
+paths_overlap() {
+  local a="${1%/}" b="${2%/}"
+  [ -z "$a" ] && a="/"
+  [ -z "$b" ] && b="/"
+  [ "$a" = "$b" ] || [ "$a" = "/" ] || [ "$b" = "/" ] || [[ "$a" == "$b"/* ]] || [[ "$b" == "$a"/* ]]
+}
 
-tree="$work/tree"
+if [ -z "$work" ]; then
+  run_work="$(mktemp -d "${TMPDIR:-/tmp}/cui-provider-XXXXXX")"
+else
+  work_parent="$(realpath -m "$work")"
+  for protected in "$titan_src" "$prefix" "$titan_bundle" "$cui_dir" "$out"; do
+    if paths_overlap "$work_parent" "$protected"; then
+      echo "build-cui-playground-provider: --work ($work_parent) overlaps protected path ($protected)" >&2
+      exit 1
+    fi
+  done
+  mkdir -p "$work_parent"
+  run_work="$(mktemp -d "$work_parent/cui-provider-run-XXXXXX")"
+fi
+trap 'rm -rf "$run_work"' EXIT
+
+tree="$run_work/tree"
 mkdir -p "$tree/cui" "$out"
 (cd "$cui_dir/src/cui" && tar -cf - .) | (cd "$tree/cui" && tar -xf -)
 cp "$cui_dir"/vendor/cui/include/cui/*.h "$tree/cui/"
@@ -113,7 +124,7 @@ export TITAN_BUILD_PROFILE=validation
 make -C "$titan_src" -j"$(nproc)" \
   PREFIX="$prefix" ROCKS_TREE="$prefix" TITAN_BUILD_PROFILE=validation \
   PLAYGROUND_OUT="$titan_bundle" \
-  TITAN_PLAYGROUND_BUILD_DIR="$work/build" \
+  TITAN_PLAYGROUND_BUILD_DIR="$run_work/build" \
   PROVIDER_OUT="$out" \
   PROVIDER_NAME=cui.a \
   PROVIDER_TREE="$tree" \

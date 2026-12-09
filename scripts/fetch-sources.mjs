@@ -28,58 +28,108 @@ const STAMP_PATH = path.join(SOURCES_DIR, ".stamp.json");
 const PLAYGROUND_MANIFEST_PATH = path.join(ROOT, "public/play/playground-assets.json");
 const PLAYGROUND_CDN_BASE = "https://cdn.titan-lang.dev/playground/";
 
+const HEX64 = /^[0-9a-f]{64}$/;
+const HEX40 = /^[0-9a-f]{40}$/;
+
+function validatePinnedManifest(parsed, sources, { allowPreviewSuffix }) {
+  const baseVersion = sources?.playground?.version;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "manifest is not a JSON object";
+  if (parsed.schema !== 2) return `schema is ${String(parsed.schema)}, expected 2`;
+  if (parsed.profile !== "validation") return `profile is ${String(parsed.profile)}, expected 'validation'`;
+  const verOk = parsed.version === baseVersion ||
+    (allowPreviewSuffix && typeof parsed.version === "string" && parsed.version.startsWith(`${baseVersion}-`));
+  if (!verOk) return `version is ${String(parsed.version)}, expected ${baseVersion}`;
+  if (parsed.titanRevision !== sources.titan.sha) {
+    return `titanRevision is ${String(parsed.titanRevision)}, expected ${sources.titan.sha}`;
+  }
+  if (!Array.isArray(parsed.assets) || parsed.assets.length === 0) return "assets list is missing or empty";
+  if (sources.titanCui) {
+    if (typeof sources.titanCui.sha !== "string" || !HEX40.test(sources.titanCui.sha)) {
+      return `sources.json titanCui.sha is not a 40-hex lowercase commit SHA`;
+    }
+    const cui = parsed.providers?.cui;
+    if (!cui || typeof cui !== "object") return "missing providers.cui descriptor";
+    if (cui.repo !== sources.titanCui.repo) return `providers.cui.repo is ${String(cui.repo)}, expected ${sources.titanCui.repo}`;
+    if (cui.revision !== sources.titanCui.sha) {
+      return `providers.cui.revision is ${String(cui.revision)}, expected ${sources.titanCui.sha}`;
+    }
+    for (const key of ["sdkArchiveSha256", "sdkSqliteSha256", "sdkStorageWorkerSha256"]) {
+      if (typeof parsed[key] !== "string" || !HEX64.test(parsed[key])) return `missing or invalid ${key}`;
+    }
+    if (typeof cui.archiveSha256 !== "string" || !HEX64.test(cui.archiveSha256) ||
+        typeof cui.catalogSha256 !== "string" || !HEX64.test(cui.catalogSha256)) {
+      return "missing or invalid providers.cui archive/catalog SHA-256";
+    }
+    const paths = new Set(parsed.assets.map((row) => row?.path));
+    for (const req of ["titan-storage-relay-worker.mjs", "providers/cui/cui.lock.json",
+      "providers/cui/cui_catalog.bin", "providers/cui/cui.a"]) {
+      if (!paths.has(req)) return `missing required asset ${req}`;
+    }
+  }
+  return null;
+}
+
 async function syncPlaygroundManifest(sources) {
   const baseVersion = sources?.playground?.version;
   if (typeof baseVersion !== "string" || !baseVersion) return;
-  // Never clobber CI's downloaded manifest artifact or an explicit local staged server manifest.
-  if ((process.env.CI === "true" || process.env.PUBLIC_PLAYGROUND_CDN_BASE) && fs.existsSync(PLAYGROUND_MANIFEST_PATH)) {
+  const protectedExisting = process.env.CI === "true" || Boolean(process.env.PUBLIC_PLAYGROUND_CDN_BASE);
+  // Validate existing CI / explicit-staging manifests without overwriting them; fail clearly on mismatch (`P4C-6`).
+  if (protectedExisting && fs.existsSync(PLAYGROUND_MANIFEST_PATH)) {
+    let existing;
+    try {
+      existing = JSON.parse(fs.readFileSync(PLAYGROUND_MANIFEST_PATH, "utf8"));
+    } catch (error) {
+      throw new Error(`[fetch-sources] Existing ${PLAYGROUND_MANIFEST_PATH} is unreadable JSON: ${error.message}`);
+    }
+    const problem = validatePinnedManifest(existing, sources, { allowPreviewSuffix: true });
+    if (problem) {
+      throw new Error(`[fetch-sources] Existing ${PLAYGROUND_MANIFEST_PATH} failed provenance check: ${problem}`);
+    }
     return;
   }
-  const matchesPinnedManifest = (parsed) => {
-    if (parsed?.schema !== 2 || parsed.titanRevision !== sources.titan.sha) return false;
-    if (sources.titanCui) {
-      const cui = parsed.providers?.cui;
-      if (!cui || cui.repo !== sources.titanCui.repo || cui.revision !== sources.titanCui.sha) return false;
-      if (typeof parsed.sdkArchiveSha256 !== "string" ||
-          typeof parsed.sdkSqliteSha256 !== "string" ||
-          typeof parsed.sdkStorageWorkerSha256 !== "string") {
-        return false;
-      }
-    }
-    return true;
-  };
+  let staleLocalProblem = null;
   if (fs.existsSync(PLAYGROUND_MANIFEST_PATH)) {
     try {
       const existing = JSON.parse(fs.readFileSync(PLAYGROUND_MANIFEST_PATH, "utf8"));
-      const matchesVersion = existing?.version === baseVersion || existing?.version?.startsWith(`${baseVersion}-`);
-      if (matchesVersion && matchesPinnedManifest(existing)) {
-        return;
-      }
-    } catch {
-      // Re-fetch below if unreadable.
+      const problem = validatePinnedManifest(existing, sources, { allowPreviewSuffix: true });
+      if (!problem) return;
+      staleLocalProblem = problem;
+    } catch (error) {
+      staleLocalProblem = `unreadable JSON (${error.message})`;
     }
   }
   const url = `${PLAYGROUND_CDN_BASE}${baseVersion}/playground-assets.json`;
+  let fetchProblem = null;
   try {
     const res = await fetch(url, {
       redirect: "follow",
       headers: { "User-Agent": "titan-lang-dev-fetch-sources/1.0" },
     });
     if (!res.ok) {
-      console.warn(`[fetch-sources] Playground manifest ${baseVersion} is not published at ${url} (HTTP ${res.status}); keeping local state.`);
-      return;
+      fetchProblem = `HTTP ${res.status}`;
+    } else {
+      const body = Buffer.from(await res.arrayBuffer());
+      const parsed = JSON.parse(body.toString("utf8"));
+      const problem = validatePinnedManifest(parsed, sources, { allowPreviewSuffix: false });
+      if (problem) {
+        fetchProblem = `manifest failed provenance check (${problem})`;
+      } else {
+        fs.writeFileSync(PLAYGROUND_MANIFEST_PATH, body);
+        console.log(`[fetch-sources] Synced public/play/playground-assets.json (${baseVersion})`);
+        return;
+      }
     }
-    const body = Buffer.from(await res.arrayBuffer());
-    const parsed = JSON.parse(body.toString("utf8"));
-    if (parsed?.version !== baseVersion || !matchesPinnedManifest(parsed)) {
-      console.warn(`[fetch-sources] Ignoring unexpected playground manifest from ${url}.`);
-      return;
-    }
-    fs.writeFileSync(PLAYGROUND_MANIFEST_PATH, body);
-    console.log(`[fetch-sources] Synced public/play/playground-assets.json (${baseVersion})`);
   } catch (error) {
-    console.warn(`[fetch-sources] Could not fetch ${url} (${error.message}); keeping local state.`);
+    fetchProblem = error.message;
   }
+  if (staleLocalProblem !== null) {
+    // Never silently retain a rejected/stale local manifest on mismatch or fetch failure (`P4C-6`).
+    fs.rmSync(PLAYGROUND_MANIFEST_PATH, { force: true });
+    throw new Error(
+      `[fetch-sources] Removed stale ${PLAYGROUND_MANIFEST_PATH} (${staleLocalProblem}) and could not sync ${url} (${fetchProblem}).`,
+    );
+  }
+  console.warn(`[fetch-sources] Playground manifest ${baseVersion} is not available at ${url} (${fetchProblem}).`);
 }
 
 function expandHome(p) {

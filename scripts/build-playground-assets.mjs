@@ -168,6 +168,370 @@ const PLAYGROUND_DIR_INTO_TREE = `    if (entry instanceof File) {
       tree[filename] = decodeASCII && isASCII(data) ? new TextDecoder().decode(data) : data;
     }
 `;
+// Fail-closed anchors for adapting the released `titan-storage-worker.mjs` into
+// the host-owned playground relay worker `titan-storage-relay-worker.mjs`
+// (`P4C-1`, `P4C-2`): keeps `titan-storage-worker.mjs` untouched for standalone
+// ZIPs while enforcing authoritative pre-allocation file/total/node/dirent
+// limits inside the relay worker's `StorageBackend` for both `ops` and `sql`.
+const RELAY_WORKER_STORAGE_HEAD = `class StorageBackend {
+  constructor(fileSystem, limit) {
+    this.memory = fileSystem.backend;
+    this.nodes = new Map();
+    this.mounts = new WeakMap();
+    this.pinned = new WeakSet();
+    this.open = new Map();
+    this.remote = new Map();
+    this.dead = new Map();
+    this.unnamed = [];
+    this.journal = null;
+    this.recorded = undefined;
+    this.unflushed = null;
+    this.limit = limit;
+    this.allowance = undefined;
+    this.resident = 0;
+    this.batch = false;
+    this.undoable = false;
+    this.undos = new WeakMap();
+    this.current = undefined;
+    this.index(fileSystem.lookup('/'));
+  }
+
+  // Adds \`node\` and its subtree, as part of \`mount\` ({root, backend, durable}).
+  index(node, mount) {
+    this.nodes.set(idOf(node), node);
+    if (mount) this.mounts.set(node, mount);
+    this.resident += this.bytes(node);
+    if (node.type === 'dir') for (const name in node.entries) this.index(node.entries[name], mount);
+  }`;
+const PLAYGROUND_RELAY_STORAGE_HEAD = `class StorageBackend {
+  constructor(fileSystem, limit, relayLimits) {
+    this.memory = fileSystem.backend;
+    this.nodes = new Map();
+    this.mounts = new WeakMap();
+    this.pinned = new WeakSet();
+    this.open = new Map();
+    this.remote = new Map();
+    this.dead = new Map();
+    this.unnamed = [];
+    this.journal = null;
+    this.recorded = undefined;
+    this.unflushed = null;
+    this.limit = limit;
+    this.maxFileBytes = relayLimits.maxFileBytes;
+    this.maxNodes = relayLimits.maxNodes;
+    this.maxDirEntries = relayLimits.maxDirEntries;
+    this.dirEntries = 0;
+    this.allowance = undefined;
+    this.resident = 0;
+    this.batch = false;
+    this.undoable = false;
+    this.undos = new WeakMap();
+    this.current = undefined;
+    this.index(fileSystem.lookup('/'));
+  }
+
+  // Adds \`node\` and its subtree, as part of \`mount\` ({root, backend, durable}).
+  index(node, mount) {
+    this.nodes.set(idOf(node), node);
+    if (mount) this.mounts.set(node, mount);
+    this.resident += this.bytes(node);
+    if (node.type === 'dir') {
+      for (const name in node.entries) {
+        this.dirEntries++;
+        this.index(node.entries[name], mount);
+      }
+    }
+  }`;
+const RELAY_WORKER_BYTES = `  bytes(node) { return node.type === 'file' && this.durable(node) ? this.fileSize(node) : 0; }`;
+const PLAYGROUND_RELAY_BYTES = `  bytes(node) { return node.type === 'file' ? this.fileSize(node) : 0; }`;
+const RELAY_WORKER_ADMIT_TO_RENAME = `  // Dead files still count until pruned, so a full store prunes first.
+  admit(node, growth) {
+    if (!this.journal || growth <= 0 || !this.durable(node)) return;
+    const fits = () => growth <= Math.min(this.limit - this.resident, this.allowance ?? Infinity);
+    if (!fits()) this.prune();
+    if (!fits()) throw new FSError(fsErrno.nospc);
+  }
+
+  grow(node, growth) {
+    if (!growth || !this.durable(node)) return;
+    this.resident += growth;
+    if (this.journal && this.allowance !== undefined && growth > 0) this.allowance -= growth;
+  }
+
+  // A mount root, and each directory above one, stays where it is; no name
+  // crosses a mount.
+  check(node, from, to = from) {
+    if (node && (this.mounts.get(node)?.root === node || this.pinned.has(node))) throw new FSError(fsErrno.busy);
+    if (this.mounts.get(from) !== this.mounts.get(to)) throw new FSError(fsErrno.xdev);
+  }
+
+  // Drops each dead node (or just \`only\`) no name or handle on either side
+  // holds; a dropped directory takes what it still holds with it. Nothing is
+  // dropped while a batch of the other side's ops applies, or while a
+  // statement in flight may still undo this side's recent changes.
+  prune(only) {
+    if (this.batch || this.undoable || only && !this.dead.has(only)) return;
+    for (const [node, size] of only ? [[only, this.dead.get(only)]] : this.dead) {
+      if (node.type !== 'dir' && node.nlink > 0) {
+        this.dead.delete(node);
+      } else if (!this.open.has(node) && !this.remote.has(node)) {
+        this.dead.delete(node);
+        this.nodes.delete(idOf(node));
+        this.resident -= size;
+        this.unflushed?.delete(node);
+        for (const name in node.type === 'dir' ? node.entries : {}) {
+          const child = node.entries[name];
+          if (child.type !== 'dir') child.nlink--;
+          this.dead.set(child, this.bytes(child));
+        }
+      }
+    }
+  }
+
+  fileSize(node) { return this.backend(node).fileSize(node); }
+
+  syncDirectory(dir) { this.backend(dir).syncDirectory(dir); }
+
+  setTimes(node, atim, mtim) {
+    if (this.journal) this.record([op.times, idOf(node), atim, mtim]);
+  }
+
+  createChild(parent, name, node) {
+    this.reap();
+    const restore = this.saved([[parent, name]], [node]);
+    this.backend(parent).createChild(parent, name, node);
+    // A node named again after losing its name already counts.
+    if (!this.dead.delete(node)) this.index(node, this.mounts.get(parent));
+    this.note([op.create, idOf(parent), name, idOf(node), node.type, node.target ?? null, node.mtim], restore);
+  }
+
+  // A durable mount keeps one name per file, as the OPFS store does.
+  linkChild(parent, name, node) {
+    this.reap();
+    this.check(undefined, parent, node);
+    if (this.durable(parent)) throw new FSError(fsErrno.notsup);
+    const restore = this.saved([[parent, name]], [node]);
+    this.backend(parent).linkChild(parent, name, node);
+    this.note([op.link, idOf(parent), name, idOf(node)], restore);
+  }
+
+  removeChild(parent, name) {
+    this.reap();
+    const node = parent.entries[name], size = this.bytes(node);
+    this.check(node, parent);
+    const restore = this.saved([[parent, name]], [node]);
+    this.backend(parent).removeChild(parent, name);
+    this.dead.set(node, size);
+    this.unnamed.push(node);
+    this.note([op.unlink, idOf(parent), name, idOf(node)], restore);
+  }
+
+  renameChild(from, fromName, to, toName) {
+    this.reap();
+    const node = from.entries[fromName], replaced = to.entries[toName];
+    const size = replaced && replaced !== node ? this.bytes(replaced) : 0;
+    this.check(node, from, to);
+    if (replaced !== node) this.check(replaced, to);
+    const restore = this.saved([[from, fromName], [to, toName]], [node, replaced]);
+    this.backend(from).renameChild(from, fromName, to, toName);
+    if (replaced && replaced !== node) {
+      this.dead.set(replaced, size);
+      this.unnamed.push(replaced);
+    }
+    this.note([op.rename, idOf(from), fromName, idOf(to), toName, idOf(node)], restore);
+  }`;
+const PLAYGROUND_RELAY_ADMIT_TO_RENAME = `  // Titan playground relay: enforce per-file and aggregate quotas before
+  // allocating for ALL files (both guest ops and SQLite WASI writes).
+  admit(node, growth) {
+    if (growth <= 0) return;
+    const fits = () =>
+      this.fileSize(node) + growth <= this.maxFileBytes &&
+      growth <= Math.min(this.limit - this.resident, this.allowance ?? Infinity);
+    if (!fits()) this.prune(undefined, true);
+    if (!fits()) throw new FSError(fsErrno.nospc);
+  }
+
+  admitNamespace(newNodes, newDirEntries) {
+    const fits = () =>
+      (newNodes <= 0 || this.nodes.size + newNodes <= this.maxNodes) &&
+      (newDirEntries <= 0 || this.dirEntries + newDirEntries <= this.maxDirEntries);
+    if (!fits()) this.prune(undefined, true);
+    if (!fits()) throw new FSError(fsErrno.nospc);
+  }
+
+  grow(node, growth) {
+    if (!growth) return;
+    this.resident += growth;
+    if (this.journal && this.allowance !== undefined && growth > 0) this.allowance -= growth;
+  }
+
+  // A mount root, and each directory above one, stays where it is; no name
+  // crosses a mount.
+  check(node, from, to = from) {
+    if (node && (this.mounts.get(node)?.root === node || this.pinned.has(node))) throw new FSError(fsErrno.busy);
+    if (this.mounts.get(from) !== this.mounts.get(to)) throw new FSError(fsErrno.xdev);
+  }
+
+  // Drops each dead node (or just \`only\`) no name or handle on either side
+  // holds; a dropped directory takes what it still holds with it.
+  prune(only, force = false) {
+    if ((!force && this.batch) || this.undoable || only && !this.dead.has(only)) return;
+    for (const [node, size] of only ? [[only, this.dead.get(only)]] : this.dead) {
+      if (node.type !== 'dir' && node.nlink > 0) {
+        this.dead.delete(node);
+      } else if (!this.open.has(node) && !this.remote.has(node)) {
+        this.dead.delete(node);
+        this.nodes.delete(idOf(node));
+        this.resident -= size;
+        this.unflushed?.delete(node);
+        for (const name in node.type === 'dir' ? node.entries : {}) {
+          this.dirEntries = Math.max(0, this.dirEntries - 1);
+          const child = node.entries[name];
+          if (child.type !== 'dir') child.nlink--;
+          this.dead.set(child, this.bytes(child));
+        }
+      }
+    }
+  }
+
+  fileSize(node) { return this.backend(node).fileSize(node); }
+
+  syncDirectory(dir) { this.backend(dir).syncDirectory(dir); }
+
+  setTimes(node, atim, mtim) {
+    if (this.journal) this.record([op.times, idOf(node), atim, mtim]);
+  }
+
+  createChild(parent, name, node) {
+    this.reap();
+    const isNewNode = !this.dead.has(node) && !this.nodes.has(idOf(node));
+    const addsDirEntry = !Object.hasOwn(parent.entries, name);
+    this.admitNamespace(isNewNode ? 1 : 0, addsDirEntry ? 1 : 0);
+    const initialBytes = isNewNode ? this.bytes(node) : 0;
+    if (initialBytes > 0) {
+      const fits = () => initialBytes <= this.maxFileBytes &&
+        initialBytes <= Math.min(this.limit - this.resident, this.allowance ?? Infinity);
+      if (!fits()) this.prune(undefined, true);
+      if (!fits()) throw new FSError(fsErrno.nospc);
+    }
+    const restore = this.saved([[parent, name]], [node]);
+    this.backend(parent).createChild(parent, name, node);
+    if (addsDirEntry) this.dirEntries++;
+    // A node named again after losing its name already counts.
+    if (!this.dead.delete(node)) this.index(node, this.mounts.get(parent));
+    this.note([op.create, idOf(parent), name, idOf(node), node.type, node.target ?? null, node.mtim], restore);
+  }
+
+  // A durable mount keeps one name per file, as the OPFS store does.
+  linkChild(parent, name, node) {
+    this.reap();
+    this.check(undefined, parent, node);
+    if (this.durable(parent)) throw new FSError(fsErrno.notsup);
+    const addsDirEntry = !Object.hasOwn(parent.entries, name);
+    this.admitNamespace(0, addsDirEntry ? 1 : 0);
+    const restore = this.saved([[parent, name]], [node]);
+    this.backend(parent).linkChild(parent, name, node);
+    if (addsDirEntry) this.dirEntries++;
+    this.note([op.link, idOf(parent), name, idOf(node)], restore);
+  }
+
+  removeChild(parent, name) {
+    this.reap();
+    const node = parent.entries[name], size = this.bytes(node);
+    this.check(node, parent);
+    const hadEntry = Object.hasOwn(parent.entries, name);
+    const restore = this.saved([[parent, name]], [node]);
+    this.backend(parent).removeChild(parent, name);
+    if (hadEntry) this.dirEntries = Math.max(0, this.dirEntries - 1);
+    this.dead.set(node, size);
+    this.unnamed.push(node);
+    this.note([op.unlink, idOf(parent), name, idOf(node)], restore);
+  }
+
+  renameChild(from, fromName, to, toName) {
+    this.reap();
+    const node = from.entries[fromName], replaced = to.entries[toName];
+    const size = replaced && replaced !== node ? this.bytes(replaced) : 0;
+    this.check(node, from, to);
+    if (replaced !== node) this.check(replaced, to);
+    const restore = this.saved([[from, fromName], [to, toName]], [node, replaced]);
+    this.backend(from).renameChild(from, fromName, to, toName);
+    if (replaced && !(from === to && fromName === toName)) {
+      this.dirEntries = Math.max(0, this.dirEntries - 1);
+    }
+    if (replaced && replaced !== node) {
+      this.dead.set(replaced, size);
+      this.unnamed.push(replaced);
+    }
+    this.note([op.rename, idOf(from), fromName, idOf(to), toName, idOf(node)], restore);
+  }`;
+const RELAY_WORKER_INIT_CMD = `  async init({root, base, mounts, limit: bound, sqlite}) {
+    try {
+      fileSystem = new uwasi.MemoryFileSystem(undefined, {allocateIno, devices: false});
+      fileSystem.lookup('/').ino = BigInt(root);
+      storage = new StorageBackend(fileSystem, limit = bound);
+      storage.unflushed = new Set();
+      for (const entry of base) applyOp(storage, entry);
+      const durable = mounts.some(mount => mount.backend === 'opfs');
+      const opfs = durable ? await globalThis.navigator?.storage?.getDirectory?.() : undefined;
+      if (durable && !opfs) throw new Error('browser durable mounts need the Origin Private File System');
+      const hydrated = [];
+      for (const {path, backend, directory} of mounts) {
+        if (backend === 'memory') {
+          storage.mount(fileSystem, path, {root: fileSystem.lookup(path), backend: storage.memory, durable: false});
+          continue;
+        }
+        const store = await uwasi.ExclusiveOPFSBackend.create(await opfs.getDirectoryHandle(directory, {create: true}),
+          {namespace: {allocateIno, devices: false}});
+        stores.push(store);
+        const node = store.fileSystem.lookup('/'), slash = path.lastIndexOf('/');
+        fileSystem.lookup(path.slice(0, slash) || '/').entries[path.slice(slash + 1)] = node;
+        storage.mount(fileSystem, path, {root: node, backend: store, durable: true});
+        if (storage.resident > limit) {
+          throw new RangeError(\`browser vfs mount \${path} holds more than maxHydratedBytes (\${limit})\`);
+        }
+        hydrated.push({path, root: idOf(node), nodes: hydration(node, store)});
+      }
+      if (sqlite) service = await loadService(sqlite);
+      return {mounts: hydrated};
+    } catch (cause) {
+      for (const store of stores.splice(0)) await store.close().catch(() => {});
+      throw cause;
+    }
+  },`;
+const PLAYGROUND_RELAY_INIT_CMD = `  async init({root, base, mounts, limit: bound, relayLimits, sqlite}) {
+    if (!Array.isArray(mounts) || mounts.length > 0) {
+      throw new Error('playground storage relay forbids mounts');
+    }
+    if (!relayLimits || typeof relayLimits !== 'object' ||
+        !Number.isSafeInteger(relayLimits.maxFileBytes) || relayLimits.maxFileBytes < 0 ||
+        !Number.isSafeInteger(relayLimits.maxTotalBytes) || relayLimits.maxTotalBytes < 0 ||
+        !Number.isSafeInteger(relayLimits.maxNodes) || relayLimits.maxNodes < 1 ||
+        !Number.isSafeInteger(relayLimits.maxDirEntries) || relayLimits.maxDirEntries < 0) {
+      throw new TypeError('playground storage relay requires valid host relayLimits');
+    }
+    try {
+      fileSystem = new uwasi.MemoryFileSystem(undefined, {allocateIno, devices: false});
+      fileSystem.lookup('/').ino = BigInt(root);
+      const effectiveLimit = Math.min(
+        typeof bound === 'number' && Number.isFinite(bound) && bound >= 0 ? bound : relayLimits.maxTotalBytes,
+        relayLimits.maxTotalBytes,
+      );
+      storage = new StorageBackend(fileSystem, limit = effectiveLimit, relayLimits);
+      storage.unflushed = new Set();
+      for (const entry of base) applyOp(storage, entry);
+      if (sqlite) service = await loadService(sqlite);
+      return {mounts: []};
+    } catch (cause) {
+      for (const store of stores.splice(0)) await store.close().catch(() => {});
+      throw cause;
+    }
+  },`;
+const RELAY_WORKER_SQL_LIMIT = `    const deltas = storage.journal = [];
+    storage.limit = cap;`;
+const PLAYGROUND_RELAY_SQL_LIMIT = `    const deltas = storage.journal = [];
+    storage.limit = Math.min(limit, typeof cap === 'number' && Number.isFinite(cap) && cap >= 0 ? cap : limit);`;
+const OWNER_MARKER = '.titan-playground-assets-owner';
 const LLVM_CORE_MODULES = ['llvm.core.wasm', 'llvm.core2.wasm', 'llvm.core3.wasm', 'llvm.core4.wasm'];
 const THREE_VERSION = '0.187.0';
 
@@ -376,6 +740,31 @@ var totalSize = ${totalSize};
   return text.encode(head + table + body + YOWASP_EXPORTS.replace('  version\n', '  version,\n  provideResources\n') + end);
 }
 
+/**
+ * Fail-closed adapter turning the released SDK `titan-storage-worker.mjs` into
+ * the host-owned playground relay worker `titan-storage-relay-worker.mjs`
+ * (`P4C-1`, `P4C-2`). Every upstream anchor must match verbatim exactly once.
+ */
+export function adaptStorageRelayWorker(rawWorkerBytes) {
+  const source = new TextDecoder().decode(rawWorkerBytes);
+  const replaceExact = (haystack, needle, replacement, what) => {
+    const parts = haystack.split(needle);
+    if (parts.length !== 2) fail(`titan-storage-worker.mjs no longer has its expected ${what} (${parts.length - 1} matches)`);
+    return parts[0] + replacement + parts[1];
+  };
+  let patched = replaceExact(source, RELAY_WORKER_STORAGE_HEAD, PLAYGROUND_RELAY_STORAGE_HEAD, 'StorageBackend constructor/index');
+  patched = replaceExact(patched, RELAY_WORKER_BYTES, PLAYGROUND_RELAY_BYTES, 'StorageBackend.bytes');
+  patched = replaceExact(patched, RELAY_WORKER_ADMIT_TO_RENAME, PLAYGROUND_RELAY_ADMIT_TO_RENAME, 'StorageBackend quota/namespace methods');
+  patched = replaceExact(patched, RELAY_WORKER_INIT_CMD, PLAYGROUND_RELAY_INIT_CMD, 'commands.init');
+  patched = replaceExact(patched, RELAY_WORKER_SQL_LIMIT, PLAYGROUND_RELAY_SQL_LIMIT, 'commands.sql limit clamp');
+  return text.encode(patched);
+}
+
+function pathsOverlap(a, b) {
+  const na = path.resolve(a).replace(/\/+$/, '') || '/';
+  const nb = path.resolve(b).replace(/\/+$/, '') || '/';
+  return na === nb || na === '/' || nb === '/' || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+}
 function buildC99Archive(stockTar, wasiSdk) {
   const stock = new Map(readTar(stockTar).filter(entry => entry.type === 'file').map(entry => [entry.name, entry.data]));
   const files = new Map();
@@ -552,12 +941,23 @@ function verifyCleanCuiCheckout(cuiDir, expectedSha) {
 }
 
 async function probeToolchain(staging, assets, probeManifest) {
+  let lldCalls = 0;
   const assetSource = {
     version: 'pack-probe',
     manifest: probeManifest,
     bytes: async name => assets.get(name).bytes,
     wasmModule: async name => WebAssembly.compile(assets.get(name).bytes),
-    importModule: async name => import(pathToFileURL(path.join(staging, name)).href),
+    importModule: async name => {
+      const mod = await import(pathToFileURL(path.join(staging, name)).href);
+      if (name !== 'llvm.mjs') return mod;
+      return {
+        ...mod,
+        runLLVM: (args, files, opts) => {
+          if (Array.isArray(args) && args[0] === 'wasm-ld') lldCalls++;
+          return mod.runLLVM(args, files, opts);
+        },
+      };
+    },
   };
   const toolchain = await Toolchain.open(assetSource);
   for (const [key, files] of PROBES) {
@@ -573,7 +973,7 @@ async function probeToolchain(staging, assets, probeManifest) {
   }
   if (probeManifest.providers?.cui) {
     const cuiDesc = probeManifest.providers.cui;
-    // Negative pre-lld probes (P4D-1): wrong CUI digest, wrong SDK digest, and missing SDK anchor must fail closed.
+    // Negative pre-lld probes (P4D-1): wrong CUI digest, wrong SDK digest, and missing/duplicate SDK anchor must fail closed.
     const badHex = '0'.repeat(64);
     const badCases = [
       ['wrong cui.a digest', [{ name: 'cui.a', archiveSha256: badHex }, { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 }]],
@@ -601,21 +1001,25 @@ async function probeToolchain(staging, assets, probeManifest) {
       const probeFiles = {
         'main.titan': 'local cui = import "cui"\nfunction main(_args: {string}): integer\n  const c = cui.rgb(0x112233)\n  if c ~= 0 and #cui.VERSION > 0 then return 0 end\n  return 1\nend\n',
       };
+      lldCalls = 0;
       const built = await builder.build(probeFiles, toolchain);
       if (!built.providers?.includes('cui') || built.image.wasm.length === 0) {
         fail('pack-time CUI positive probe did not link cui.a cleanly');
       }
-      // Verify link() rejects a tampered extra archive before invoking wasm-ld.
+      if (lldCalls !== 1) fail(`expected positive CUI probe to invoke wasm-ld once, observed ${lldCalls}`);
+      // P4C-5: verify link() rejects mismatched bytes even with an UNCHANGED valid digest label BEFORE wasm-ld runs.
       const emitted = compiler.emit_c(probeFiles, '0'.repeat(64));
+      lldCalls = 0;
       let linkThrew = false;
       try {
         await toolchain.link(new Uint8Array(0), [], emitted.providers, [
-          { id: 'cui', name: 'cui.a', bytes: new Uint8Array(4), sha256: badHex },
+          { id: 'cui', name: 'cui.a', bytes: new Uint8Array([1, 2, 3, 4]), sha256: cuiDesc.archiveSha256 },
         ]);
       } catch (error) {
-        linkThrew = error instanceof ToolchainError;
+        linkThrew = error instanceof ToolchainError && /not authenticated by this Toolchain/.test(error.message);
       }
-      if (!linkThrew) fail('negative mounted-archive digest probe did not fail closed before wasm-ld');
+      if (!linkThrew) fail('negative mismatched-byte/unchanged-label link probe did not fail closed by byte identity');
+      if (lldCalls !== 0) fail(`negative link probe invoked wasm-ld ${lldCalls} time(s) instead of 0`);
     } finally {
       compiler.dispose();
     }
@@ -738,8 +1142,10 @@ async function pack(options) {
   add('vendor/three.module.js', 2, threeModule);
   add('vendor/three.core.js', 2, read(path.join(three, 'build', 'three.core.js')));
   add('vendor/three.LICENSE.txt', 2, read(path.join(three, 'LICENSE')));
+  const relayWorkerBytes = adaptStorageRelayWorker(assets.get('titan-storage-worker.mjs').bytes);
+  add('titan-storage-relay-worker.mjs', 2, relayWorkerBytes);
   const sdkSqliteSha256 = sha256(assets.get('titan-sqlite3-service.wasm').bytes);
-  const sdkStorageWorkerSha256 = sha256(assets.get('titan-storage-worker.mjs').bytes);
+  const sdkStorageWorkerSha256 = sha256(relayWorkerBytes);
   const sourcesJson = readJson(path.join(ROOT, 'sources.json'));
 
   let providers;
@@ -762,16 +1168,20 @@ async function pack(options) {
     const cuiLockRaw = read(path.join(cuiProviderDir, 'cui.lock.json'));
     const cuiLockWrapper = JSON.parse(new TextDecoder().decode(cuiLockRaw));
     if (!cuiLockWrapper || typeof cuiLockWrapper !== 'object' || Array.isArray(cuiLockWrapper) ||
-        !cuiLockWrapper.lock || typeof cuiLockWrapper.lock !== 'object' || Array.isArray(cuiLockWrapper.lock)) {
-      fail('cui.lock.json must contain a nested lock object');
+        !cuiLockWrapper.lock || typeof cuiLockWrapper.lock !== 'object' || Array.isArray(cuiLockWrapper.lock) ||
+        !cuiLockWrapper.catalog || typeof cuiLockWrapper.catalog !== 'object' || Array.isArray(cuiLockWrapper.catalog) ||
+        !cuiLockWrapper.archive || typeof cuiLockWrapper.archive !== 'object' || Array.isArray(cuiLockWrapper.archive)) {
+      fail('cui.lock.json must contain non-optional lock, archive, and catalog objects');
     }
     const lock = cuiLockWrapper.lock;
-    if (lock.name !== 'cui.a' || lock.build_profile !== 'validation' || lock.abi !== '2' || lock.series !== '0.6') {
+    if (lock.name !== 'cui.a' || lock.build_profile !== 'validation' || lock.abi !== '2' || lock.series !== '0.6' ||
+        typeof lock.release !== 'string' || !lock.release ||
+        typeof lock.target_fingerprint_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(lock.target_fingerprint_sha256)) {
       fail(`unexpected cui.lock.json identity (${lock.name}/${lock.build_profile}/abi=${lock.abi}/series=${lock.series})`);
     }
     const cuiCatalogRaw = read(path.join(cuiProviderDir, 'cui_catalog.bin'));
     const cuiCatalogSha = sha256(cuiCatalogRaw);
-    if (cuiLockWrapper.catalog && (cuiLockWrapper.catalog.path !== 'cui_catalog.bin' || cuiLockWrapper.catalog.bytes !== cuiCatalogRaw.length)) {
+    if (cuiLockWrapper.catalog.path !== 'cui_catalog.bin' || cuiLockWrapper.catalog.bytes !== cuiCatalogRaw.length) {
       fail(`cui_catalog.bin (${cuiCatalogRaw.length} B) does not match cui.lock.json catalog metadata`);
     }
     if (cuiCatalogSha !== lock.catalog_sha256) {
@@ -784,8 +1194,8 @@ async function pack(options) {
     } catch (error) {
       fail(`cannot gunzip cui.a.gz: ${error.message}`);
     }
-    if (cuiLockWrapper.archive && (cuiLockWrapper.archive.path !== 'cui.a.gz' || cuiLockWrapper.archive.encoding !== 'gzip' ||
-        cuiLockWrapper.archive.bytes !== cuiArchiveRaw.length)) {
+    if (cuiLockWrapper.archive.path !== 'cui.a.gz' || cuiLockWrapper.archive.encoding !== 'gzip' ||
+        cuiLockWrapper.archive.bytes !== cuiArchiveRaw.length) {
       fail(`cui.a.gz decoded (${cuiArchiveRaw.length} B) does not match cui.lock.json archive metadata`);
     }
     const cuiArchiveSha = sha256(cuiArchiveRaw);
@@ -829,6 +1239,15 @@ async function pack(options) {
   const baseVersion = options.version ?? sourcesJson.playground?.version;
   const versionId = options.preview ? `${baseVersion}-preview-${randomBytes(4).toString('hex')}` : baseVersion;
   if (!isValidVersionId(versionId)) fail(`invalid playground version ${JSON.stringify(versionId)}`);
+  for (const inputDir of [options['titan-bundle'], options['wasm-opt'], options['wasi-sdk'], cuiProviderDir, cuiCheckoutDir]) {
+    if (inputDir && pathsOverlap(out, inputDir)) {
+      fail(`--out (${out}) overlaps input path (${path.resolve(inputDir)})`);
+    }
+  }
+  const versionDir = path.join(out, versionId);
+  if (fs.existsSync(versionDir) && !fs.existsSync(path.join(versionDir, OWNER_MARKER))) {
+    fail(`refusing to overwrite existing unmanaged directory ${versionDir} (missing ${OWNER_MARKER})`);
+  }
 
   fs.mkdirSync(out, { recursive: true });
   const staging = fs.mkdtempSync(path.join(out, '.staging-'));
@@ -850,7 +1269,6 @@ async function pack(options) {
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
-
   const wires = new Map();
   const rows = [...assets.keys()].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map(name => {
     const { tier, bytes } = assets.get(name);
@@ -882,22 +1300,72 @@ async function pack(options) {
   };
   const manifest = text.encode(JSON.stringify(manifestObj, null, 2) + '\n');
   if (manifest.length >= MAX_WIRE_BYTES) fail(`playground-assets.json reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
-  const versionDir = path.join(out, versionId);
-  fs.rmSync(versionDir, { recursive: true, force: true });
-  fs.mkdirSync(versionDir, { recursive: true });
-  for (const row of rows) {
-    const physical = row.encoding === 'gzip' ? `${row.path}.gz` : row.path;
-    const file = path.join(versionDir, physical);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, wires.get(row.path));
+  // Stage the complete validated payload into an owned private sibling dir, then swap atomically (`P4C-3`).
+  const publishStage = fs.mkdtempSync(path.join(out, `.publish-${versionId}-`));
+  let backupDir = null;
+  const writeAtomicFile = (targetPath, content) => {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    const tmpFile = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.${randomBytes(4).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(tmpFile, content);
+      fs.renameSync(tmpFile, targetPath);
+    } catch (error) {
+      fs.rmSync(tmpFile, { force: true });
+      throw error;
+    }
+  };
+  try {
+    for (const row of rows) {
+      const physical = row.encoding === 'gzip' ? `${row.path}.gz` : row.path;
+      const file = path.join(publishStage, physical);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const wire = wires.get(row.path);
+      fs.writeFileSync(file, wire);
+      if (fs.statSync(file).size !== wire.length) fail(`staged ${physical} size mismatch after write`);
+    }
+    fs.writeFileSync(path.join(publishStage, 'playground-assets.json'), manifest);
+    fs.writeFileSync(
+      path.join(publishStage, OWNER_MARKER),
+      JSON.stringify({ owner: 'titan-build-playground-assets', version: versionId }) + '\n',
+    );
+    if (fs.existsSync(versionDir)) {
+      if (!fs.existsSync(path.join(versionDir, OWNER_MARKER))) {
+        fail(`refusing to replace unmanaged directory ${versionDir} (missing ${OWNER_MARKER})`);
+      }
+      backupDir = path.join(out, `.backup-${versionId}-${randomBytes(4).toString('hex')}`);
+      fs.renameSync(versionDir, backupDir);
+    }
+    const outerManifestPath = path.join(out, 'playground-assets.json');
+    const prevOuterManifest = fs.existsSync(outerManifestPath) ? fs.readFileSync(outerManifestPath) : null;
+    let swappedVersion = false;
+    try {
+      fs.renameSync(publishStage, versionDir);
+      swappedVersion = true;
+      writeAtomicFile(outerManifestPath, manifest);
+      if (options['site-manifest']) {
+        writeAtomicFile(path.resolve(options['site-manifest']), manifest);
+      }
+    } catch (error) {
+      if (swappedVersion && fs.existsSync(versionDir)) {
+        try { fs.renameSync(versionDir, publishStage); } catch { /* ignore */ }
+      }
+      if (backupDir && fs.existsSync(backupDir) && !fs.existsSync(versionDir)) {
+        try { fs.renameSync(backupDir, versionDir); backupDir = null; } catch { /* ignore */ }
+      }
+      if (prevOuterManifest !== null) {
+        try { writeAtomicFile(outerManifestPath, prevOuterManifest); } catch { /* ignore */ }
+      } else if (fs.existsSync(outerManifestPath)) {
+        try { fs.rmSync(outerManifestPath, { force: true }); } catch { /* ignore */ }
+      }
+      throw error;
+    }
+    if (backupDir) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+      backupDir = null;
+    }
+  } finally {
+    if (fs.existsSync(publishStage)) fs.rmSync(publishStage, { recursive: true, force: true });
   }
-  fs.writeFileSync(path.join(versionDir, 'playground-assets.json'), manifest);
-  fs.writeFileSync(path.join(out, 'playground-assets.json'), manifest);
-  if (options['site-manifest']) {
-    fs.mkdirSync(path.dirname(path.resolve(options['site-manifest'])), { recursive: true });
-    fs.writeFileSync(path.resolve(options['site-manifest']), manifest);
-  }
-
   console.log(`playground assets ${versionId} (${rows.length} files, schema 2) in ${versionDir}`);
   for (const row of rows) {
     let line = `  tier ${row.tier}  wire ${String(row.wireBytes).padStart(10)}  raw ${String(row.bytes).padStart(10)}  ${row.encoding.padEnd(8)}  ${row.path}`;

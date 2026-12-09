@@ -19,7 +19,7 @@ const VERSION = "0.6.3-1";
 
 const CUI_REV = "ae135c3c01f864eef05028fee7c66e180b5f367d";
 
-function stage(dir, { pretty = true, schema = 2, version = VERSION, extraRow = null, withCui = false, badCuiDigest = false } = {}) {
+function stage(dir, { pretty = true, schema = 2, version = VERSION, extraRow = null, withCui = false, badCuiDigest = false, badCuiLock = false } = {}) {
   const files = {
     "a.wasm": [Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]), "application/wasm", 1, "gzip"],
     "b.mjs": [Buffer.from("export default 1;\n"), "text/javascript", 1, "identity"],
@@ -30,12 +30,32 @@ function stage(dir, { pretty = true, schema = 2, version = VERSION, extraRow = n
     const titanArchive = Buffer.from("!<arch>\n");
     const sqliteWasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0, 2]);
     const workerJs = Buffer.from("// storage worker\n");
+    const relayWorkerJs = Buffer.from("// storage relay worker\n");
     const cuiArchive = Buffer.from("!<arch>\ncui");
     const cuiCatalog = Buffer.from("TITAN-CAT");
+    const cuiArchiveSha = badCuiDigest ? "0".repeat(64) : sha(cuiArchive);
+    const cuiCatalogSha = sha(cuiCatalog);
+    const lockBody = badCuiLock
+      ? Buffer.from('{"archive":{"path":"cui.a.gz","encoding":"gzip","bytes":11},"catalog":{"path":"cui_catalog.bin","bytes":9},"lock":{}}\n')
+      : Buffer.from(`${JSON.stringify({
+        archive: { path: "cui.a.gz", encoding: "gzip", bytes: cuiArchive.length },
+        catalog: { path: "cui_catalog.bin", bytes: cuiCatalog.length },
+        lock: {
+          abi: "2",
+          archive_sha256: cuiArchiveSha,
+          build_profile: "validation",
+          catalog_sha256: cuiCatalogSha,
+          name: "cui.a",
+          release: "0.6.5",
+          series: "0.6",
+          target_fingerprint_sha256: "a".repeat(64),
+        },
+      })}\n`);
     files["titan.a"] = [titanArchive, "application/octet-stream", 2, "gzip"];
     files["titan-sqlite3-service.wasm"] = [sqliteWasm, "application/wasm", 2, "gzip"];
     files["titan-storage-worker.mjs"] = [workerJs, "text/javascript", 2, "identity"];
-    files["providers/cui/cui.lock.json"] = [Buffer.from('{"format":2,"lock":{}}\n'), "application/json", 1, "identity"];
+    files["titan-storage-relay-worker.mjs"] = [relayWorkerJs, "text/javascript", 2, "identity"];
+    files["providers/cui/cui.lock.json"] = [lockBody, "application/json", 1, "identity"];
     files["providers/cui/cui_catalog.bin"] = [cuiCatalog, "application/octet-stream", 1, "gzip"];
     files["providers/cui/cui.a"] = [cuiArchive, "application/octet-stream", 2, "gzip"];
     files["providers/cui/cui.bindings.mjs"] = [Buffer.from("export {};\n"), "text/javascript", 2, "identity"];
@@ -46,7 +66,7 @@ function stage(dir, { pretty = true, schema = 2, version = VERSION, extraRow = n
     extraMeta = {
       sdkArchiveSha256: sha(titanArchive),
       sdkSqliteSha256: sha(sqliteWasm),
-      sdkStorageWorkerSha256: sha(workerJs),
+      sdkStorageWorkerSha256: sha(relayWorkerJs),
       providers: {
         cui: {
           id: "cui",
@@ -447,8 +467,24 @@ await check("verify-live enforces pinned cuiRevision, cuiRepo, and top-level SDK
   const badPub = await cli("--dir", dir);
   assert.equal(badPub.status, 1, badPub.out);
   assert.match(badPub.out, /decoded SHA-256.*does not match manifest/);
+  // Empty/invalid lock: {} fails both publish and verify-live (`P4C-6`).
+  stage(dir, { version: "0.6.5-badlock", withCui: true, badCuiLock: true });
+  const badLockPub = await cli("--dir", dir);
+  assert.equal(badLockPub.status, 1, badLockPub.out);
+  assert.match(badLockPub.out, /cui\.lock\.json lock identity fields are missing or invalid/);
+  // Mutate the live CDN's cui.lock.json to `{}` and verify `--verify-live` rejects it too.
+  const liveLockKey = `playground/${version}/providers/cui/cui.lock.json`;
+  const origLock = bucket.get(liveLockKey);
+  const badLiveLock = Buffer.from(
+    '{"archive":{"path":"cui.a.gz","encoding":"gzip","bytes":11},"catalog":{"path":"cui_catalog.bin","bytes":9},"lock":{}}'.padEnd(origLock.body.length, " "),
+  );
+  bucket.set(liveLockKey, { ...origLock, body: badLiveLock });
+  const badLiveRes = await cli("--verify-live", "--version", version, "--titan-revision", REV,
+    "--cui-revision", CUI_REV, "--cui-repo", "mascarenhas/titan-cui", "--base", cdnBase);
+  bucket.set(liveLockKey, origLock);
+  assert.equal(badLiveRes.status, 1, badLiveRes.out);
+  assert.match(badLiveRes.out, /cui\.lock\.json lock identity fields are missing or invalid/);
 });
-
 s3.close();
 cdn.close();
 fs.rmSync(tmp, { recursive: true, force: true });

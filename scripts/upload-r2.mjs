@@ -122,6 +122,12 @@ function parseManifest(bytes, source) {
       bad(`${field} must be a 64-hex lowercase SHA-256`);
     }
   }
+  if (manifest.sdkStorageWorkerSha256 !== undefined) {
+    const relayRow = byPath.get("titan-storage-relay-worker.mjs");
+    if (!relayRow || relayRow.tier !== 2 || relayRow.encoding !== "identity") {
+      bad("manifest with sdkStorageWorkerSha256 must declare tier-2 identity titan-storage-relay-worker.mjs");
+    }
+  }
   if (manifest.providers !== undefined) {
     if (!manifest.providers || typeof manifest.providers !== "object" || Array.isArray(manifest.providers)) {
       bad("providers must be an object");
@@ -169,7 +175,7 @@ function expectedTopLevelDigests(manifest) {
   const map = new Map();
   if (manifest.sdkArchiveSha256) map.set("titan.a", manifest.sdkArchiveSha256);
   if (manifest.sdkSqliteSha256) map.set("titan-sqlite3-service.wasm", manifest.sdkSqliteSha256);
-  if (manifest.sdkStorageWorkerSha256) map.set("titan-storage-worker.mjs", manifest.sdkStorageWorkerSha256);
+  if (manifest.sdkStorageWorkerSha256) map.set("titan-storage-relay-worker.mjs", manifest.sdkStorageWorkerSha256);
   const cui = manifest.providers?.cui;
   if (cui) {
     map.set(cui.archivePath, cui.archiveSha256);
@@ -178,7 +184,47 @@ function expectedTopLevelDigests(manifest) {
   return map;
 }
 
-function checkPayload(row, bytes, where, expectedDigest = null) {
+/** Validates distributed `cui.lock.json` wrapper & lock field bindings against manifest (`P4C-6`). */
+function validateCuiLockPayload(bytes, manifest, where) {
+  const cui = manifest.providers?.cui;
+  if (!cui) return;
+  const byPath = new Map(manifest.assets.map((row) => [row.path, row]));
+  const archiveRow = byPath.get(cui.archivePath);
+  const catalogRow = byPath.get(cui.catalogPath);
+  let wrapper;
+  try {
+    wrapper = JSON.parse(bytes.toString("utf8"));
+  } catch (error) {
+    fail(`${where}: invalid JSON in cui.lock.json (${error.message})`);
+  }
+  if (!wrapper || typeof wrapper !== "object" || Array.isArray(wrapper) ||
+      !wrapper.lock || typeof wrapper.lock !== "object" || Array.isArray(wrapper.lock) ||
+      !wrapper.archive || typeof wrapper.archive !== "object" || Array.isArray(wrapper.archive) ||
+      !wrapper.catalog || typeof wrapper.catalog !== "object" || Array.isArray(wrapper.catalog)) {
+    fail(`${where}: cui.lock.json must contain non-optional lock, archive, and catalog objects`);
+  }
+  if (wrapper.archive.path !== "cui.a.gz" || wrapper.archive.encoding !== "gzip" ||
+      !archiveRow || wrapper.archive.bytes !== archiveRow.bytes) {
+    fail(`${where}: cui.lock.json archive metadata does not match manifest ${cui.archivePath}`);
+  }
+  if (wrapper.catalog.path !== "cui_catalog.bin" || !catalogRow || wrapper.catalog.bytes !== catalogRow.bytes) {
+    fail(`${where}: cui.lock.json catalog metadata does not match manifest ${cui.catalogPath}`);
+  }
+  const { lock } = wrapper;
+  if (lock.abi !== "2" || lock.series !== "0.6" || lock.build_profile !== manifest.profile ||
+      lock.name !== cui.archiveName || typeof lock.release !== "string" || !lock.release ||
+      typeof lock.target_fingerprint_sha256 !== "string" || !HEX64.test(lock.target_fingerprint_sha256)) {
+    fail(`${where}: cui.lock.json lock identity fields are missing or invalid`);
+  }
+  if (lock.archive_sha256 !== cui.archiveSha256) {
+    fail(`${where}: cui.lock.json archive_sha256 (${String(lock.archive_sha256)}) != manifest (${cui.archiveSha256})`);
+  }
+  if (lock.catalog_sha256 !== cui.catalogSha256) {
+    fail(`${where}: cui.lock.json catalog_sha256 (${String(lock.catalog_sha256)}) != manifest (${cui.catalogSha256})`);
+  }
+}
+
+function checkPayload(row, bytes, where, expectedDigest = null, manifest = null) {
   if (bytes.length >= MAX_WIRE_BYTES) fail(`${where}: ${bytes.length} bytes reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
   if (bytes.length !== row.wireBytes) fail(`${where}: ${bytes.length} bytes, manifest says ${row.wireBytes}`);
   let decoded = bytes;
@@ -195,6 +241,9 @@ function checkPayload(row, bytes, where, expectedDigest = null) {
     if (actual !== expectedDigest) {
       fail(`${where}: decoded SHA-256 ${actual} does not match manifest ${expectedDigest}`);
     }
+  }
+  if (manifest?.providers?.cui && row.path === manifest.providers.cui.lockPath) {
+    validateCuiLockPayload(decoded, manifest, where);
   }
 }
 
@@ -309,7 +358,7 @@ async function publish({ dir, dryRun }) {
   const rows = manifest.assets.map((row) => {
     const physical = physicalPath(row);
     const file = path.join(versionDir, ...physical.split("/"));
-    checkPayload(row, fs.readFileSync(file), file, expectedDigests.get(row.path) ?? null);
+    checkPayload(row, fs.readFileSync(file), file, expectedDigests.get(row.path) ?? null, manifest);
     return { ...row, file, key: `${KEY_PREFIX}${manifest.version}/${physical}`, uploadMime: physicalMime(row) };
   });
   const totalWire = rows.reduce((sum, row) => sum + row.wireBytes, 0);
@@ -514,7 +563,7 @@ async function verifyLive({ version, titanRevision, cuiRevision, cuiRepo, base, 
       fail(`${url}: ${problems.join("; ")}`);
     }
     const bytes = await readStreamExact(response, url, row.wireBytes);
-    checkPayload(row, bytes, url, expectedDigests.get(row.path) ?? null);
+    checkPayload(row, bytes, url, expectedDigests.get(row.path) ?? null, manifest);
     if (target) {
       const file = path.join(target, ...physical.split("/"));
       fs.mkdirSync(path.dirname(file), { recursive: true });
