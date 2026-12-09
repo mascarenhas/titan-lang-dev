@@ -16,8 +16,8 @@
   },
   "titanCui": {
     "repo": "mascarenhas/titan-cui",
-    "ref": "main",
-    "sha": "e3fc0528e8831d3a3088fe7a42aabf7dad859c62",
+    "ref": "v0.1.0",
+    "sha": "c71f6651c7ffd9dd734918277b8c4ed4a513b2bd",
     "version": "0.1.0"
   },
   "vscodeTitan": {

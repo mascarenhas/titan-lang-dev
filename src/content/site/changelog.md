@@ -7,6 +7,15 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.6.5
+
+*Tag: [`v0.6.5`](https://github.com/mascarenhas/titan/releases/tag/v0.6.5) · Commit `537af67`*
+
+- **C99 FFI ergonomics and ownership safety (`titan#474`, `titan-skills#67`):** Bridged `foreign bool` with Titan `boolean`, restricted `string` coercion to `const char *` (explicit cast required for mutable `char *`), added C struct and union compound literals (`foreign T { ... }`), added value-checked implicit C integer constant conversions (including bit-fields and probed enum carriers), published typed compound-literal object macros, rendered macro-shadowed C types with `__typeof__(T)`, and added a static checker error rejecting escaping temporary `owned` C values decaying to borrowed pointers.
+- **Scoped synchronous C-to-Titan callbacks (`titan#474`):** Added runtime-lifted `titan_scope` and `titan_scope_token` (`titan/scope.h`) with the zero-new-keyword `in <exp> do ... catch ... [else ...] end` statement inside `foreign function` bodies, supporting direct synchronous callback adoption, unassignable `const`-field C aggregate returns, and pinned-coroutine yield refusal; migrated all 52 `titan.uv` and `titan.http` native callbacks onto direct state scopes with zero new public stdlib APIs.
+- **Browser packaging, pointer sinks, and multi-provider playground (`titan#474`):** Added `dist/browser/` staging in `titan-install` / `titan-uninstall`, `--export-lib` and `--export-framework` library export flags, external browser archive mode for third-party `titanc --target browser` libraries, bounded pointer-source WebGL2 / Canvas 2D leaf sinks in `titan.browser`, and format-2 lock-authenticated `make playground-provider` bundles.
+- **`titan-cui` `0.1.0` and Browser Playground CUI showcases ([cui.titan-lang.dev](https://cui.titan-lang.dev)):** Upgraded `/play/` to Titan `0.6.5` with lazy on-demand `titan-cui` loading (zero CUI bytes fetched for non-CUI programs), host-owned ephemeral SQLite storage relay for opaque preview frames, standalone OPFS ZIP parity, six unified native/browser CUI showcases (*Hello CUI*, *Todo CUI*, *Caffeine Instrument*, *Async Dashboard*, *Orbital HUD*, and *Workbench Studio*), and editable Markdown `README.md` guides across all 19 Playground examples.
+
 ## v0.6.4
 
 *Tag: [`v0.6.4`](https://github.com/mascarenhas/titan/releases/tag/v0.6.4) · Commit `96f83c0`*
