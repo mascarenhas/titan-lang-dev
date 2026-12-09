@@ -82,7 +82,8 @@ function main(args: {string}): integer
   defer window:close()
   const driver = Driver { a = a, window = window, task = nil }
   defer driver:stop()
-  const s = view.Screen(project.Project(), workspace.Workspace(), a, function (prompt: string)
+  const p = project.Project()
+  const s = view.Screen(p, workspace.Workspace(p.main_file), a, function (prompt: string)
     a:ask(prompt)
     driver:start()
   end)

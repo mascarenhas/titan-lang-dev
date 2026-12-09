@@ -77,6 +77,7 @@ jobs:
           sha="$(jq -er .titan.sha sources.json)"
           cui_repo="$(jq -er .titanCui.repo sources.json)"
           cui_sha="$(jq -er .titanCui.sha sources.json)"
+          cui_examples_sha="$(jq -er '.titanCui.examplesSha // .titanCui.sha' sources.json)"
           ver="$(jq -er .playground.version sources.json)"
           if [ "$repo" != "$TITAN_REPO" ]; then
             echo "::error::sources.json pins $repo; playground versions are built only from $TITAN_REPO."
@@ -94,14 +95,19 @@ jobs:
             echo "::error::sources.json titanCui.sha must be a full commit ID, got '$cui_sha'."
             exit 1
           fi
+          if ! [[ "$cui_examples_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sources.json titanCui.examplesSha must be a full commit ID, got '$cui_examples_sha'."
+            exit 1
+          fi
           if ! [[ "$ver" =~ ^[A-Za-z0-9._-]+$ ]] || [ "$ver" = "." ] || [ "$ver" = ".." ] || [ "${#ver}" -gt 64 ]; then
             echo "::error::sources.json playground.version is invalid: '$ver'."
             exit 1
           fi
           echo "TITAN_SHA=$sha" >> "$GITHUB_ENV"
           echo "TITAN_CUI_SHA=$cui_sha" >> "$GITHUB_ENV"
+          echo "TITAN_CUI_EXAMPLES_SHA=$cui_examples_sha" >> "$GITHUB_ENV"
           echo "PLAYGROUND_BASE_VERSION=$ver" >> "$GITHUB_ENV"
-          echo "Playground base version: $ver (Titan $sha, titan-cui $cui_sha)"
+          echo "Playground base version: $ver (Titan $sha, titan-cui $cui_sha, examples $cui_examples_sha)"
 
       - name: Verify the playground version on the CDN
         id: live
@@ -138,7 +144,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: ${{ env.TITAN_CUI_REPO }}
-          ref: ${{ env.TITAN_CUI_SHA }}
+          ref: ${{ env.TITAN_CUI_EXAMPLES_SHA }}
           path: .titan-cui-src
           persist-credentials: false
 
@@ -259,6 +265,14 @@ jobs:
           path: .titan-cui-src
           persist-credentials: false
 
+      - name: Checkout titan-cui at the pinned examples revision
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.TITAN_CUI_REPO }}
+          ref: ${{ env.TITAN_CUI_EXAMPLES_SHA }}
+          path: .titan-cui-examples-src
+          persist-credentials: false
+
       - name: Free disk space for the Titan build
         run: |
           if [[ -d /usr/local/lib/android/sdk && ! -L /usr/local/lib/android/sdk ]]; then
@@ -342,7 +356,7 @@ jobs:
           echo "CUI_PROVIDER_OUT=$cui_out" >> "$GITHUB_ENV"
 
       - name: Verify playground CUI examples match pinned titan-cui
-        run: node scripts/sync-cui-examples.mjs --check --cui-dir .titan-cui-src
+        run: node scripts/sync-cui-examples.mjs --check --cui-dir .titan-cui-examples-src
       - name: Restore browser wasm-opt build
         id: cache_wasm_opt
         uses: actions/cache@v6
