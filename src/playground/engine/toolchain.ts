@@ -119,13 +119,16 @@ const LOCK_FIELDS = ['abi', 'archive_sha256', 'build_profile', 'catalog_sha256',
   'target_fingerprint_sha256'] as const;
 const bufferDigestCache = new WeakMap<Uint8Array, Promise<string>>();
 
-/** Computes SHA-256 hex once per immutable `Uint8Array` buffer or via `assets.sha256` (Addendum A1). */
-export function hashPayload(assets: AssetSource, path: string, bytes: Uint8Array): Promise<string> {
-  if (assets.sha256) return assets.sha256(path);
+/**
+ * Computes SHA-256 hex once per immutable `Uint8Array` object identity (Addendum A1, `P4C-5`).
+ * Always hashes the exact passed `bytes` buffer — never re-fetching by `path` across cache generations.
+ */
+export function hashPayload(bytes: Uint8Array): Promise<string> {
   let cached = bufferDigestCache.get(bytes);
   if (!cached) {
     cached = Promise.resolve(crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>)).then(buf =>
       Array.from(new Uint8Array(buf), byte => byte.toString(16).padStart(2, '0')).join(''));
+    cached.catch(() => { if (bufferDigestCache.get(bytes) === cached) bufferDigestCache.delete(bytes); });
     bufferDigestCache.set(bytes, cached);
   }
   return cached;
@@ -153,7 +156,7 @@ export async function loadProviderCatalog(assets: AssetSource, id: ProviderId): 
     assets.bytes(desc.lockPath),
     assets.bytes(desc.catalogPath),
   ]);
-  const catalogSha = await hashPayload(assets, desc.catalogPath, catalog);
+  const catalogSha = await hashPayload(catalog);
   if (catalogSha !== desc.catalogSha256) {
     await assets.evict?.(desc.catalogPath);
     throw new ToolchainError(`${desc.catalogPath} digest mismatch (${catalogSha} != ${desc.catalogSha256})`);
@@ -496,12 +499,13 @@ export class Toolchain {
   private processSource: Promise<string> | null = null;
   private threadsSource: Promise<string> | null = null;
   private readonly providerArchives = new Map<ProviderId, Promise<ProviderArchiveInput>>();
+  /** Authenticated byte-identity bindings for extra provider archives (`P4C-5`). */
+  private readonly verifiedArchiveBytes = new WeakMap<Uint8Array, string>();
   /** Text of the SDK's `titan-wasm-factory.mjs` and `titan-browser.mjs`, for embedding. */
   readonly factory: string;
   readonly loader: string;
   /** Memoized SHA-256 of the mounted SDK `titan.a` archive (computed once per open, A1). */
   readonly sdkArchiveSha256: string;
-
   private constructor(
     parts: ToolchainParts,
     assets: AssetSource,
@@ -547,7 +551,7 @@ export class Toolchain {
     const llvm = { runLLVM, provideResources } as Llvm;
     const archiveTree: Tree = Object.create(null);
     recipe.archives.names.forEach((name, index) => { archiveTree[name] = archives[index]; });
-    const sdkArchiveSha256 = await hashPayload(assets, 'titan.a', archives[0]);
+    const sdkArchiveSha256 = await hashPayload(archives[0]);
     if (assets.manifest?.sdkArchiveSha256 && sdkArchiveSha256 !== assets.manifest.sdkArchiveSha256) {
       await assets.evict?.('titan.a');
       throw new ToolchainError(`titan.a digest mismatch (${sdkArchiveSha256} != ${assets.manifest.sdkArchiveSha256})`);
@@ -579,22 +583,26 @@ export class Toolchain {
     }, assets, factory, loader, sdkArchiveSha256);
   }
 
-  /** Lazily loads, authenticates, and memoizes one extra provider archive (Addendum A1). */
+  /** Lazily loads, authenticates, and memoizes one extra provider archive by byte identity (A1, `P4C-5`). */
   loadProviderArchive(id: ProviderId): Promise<ProviderArchiveInput> {
     let cached = this.providerArchives.get(id);
     if (!cached) {
       const desc = this.assets.manifest?.providers?.[id];
       if (!desc) return Promise.reject(new ToolchainError(`playground manifest does not declare provider '${id}'`));
-      cached = this.assets.bytes(desc.archivePath).then(async bytes => {
-        const digest = await hashPayload(this.assets, desc.archivePath, bytes);
+      const pending = this.assets.bytes(desc.archivePath).then(async bytes => {
+        const digest = await hashPayload(bytes);
         if (digest !== desc.archiveSha256) {
           await this.assets.evict?.(desc.archivePath);
           throw new ToolchainError(`${desc.archivePath} digest mismatch (${digest} != ${desc.archiveSha256})`);
         }
-        return { id, name: desc.archiveName, bytes, sha256: digest };
+        this.verifiedArchiveBytes.set(bytes, digest);
+        return Object.freeze({ id, name: desc.archiveName, bytes, sha256: digest });
       });
-      cached.catch(() => this.providerArchives.delete(id));
-      this.providerArchives.set(id, cached);
+      this.providerArchives.set(id, pending);
+      pending.catch(() => {
+        if (this.providerArchives.get(id) === pending) this.providerArchives.delete(id);
+      });
+      cached = pending;
     }
     return cached;
   }
@@ -628,45 +636,47 @@ export class Toolchain {
     return out;
   }
   /**
-   * Links the entry and unit objects with the SDK archives and any authenticated
-   * extra provider archives spliced in exact emitted dependency order (`P4D-1`).
+   * Links the entry and unit objects with the SDK archives and any toolchain-authenticated
+   * extra provider archives spliced in exact emitted dependency order (`P4D-1`, `P4C-5`).
+   * `emittedProviders` is mandatory and mounted extra archive bytes must carry this
+   * Toolchain's byte-identity verification (caller-supplied digest labels are never trusted).
    */
   async link(
     entry: Uint8Array,
     units: Uint8Array[],
-    emittedProviders?: readonly EmittedProvider[],
+    emittedProviders: readonly EmittedProvider[],
     extraArchives: readonly ProviderArchiveInput[] = [],
   ): Promise<Uint8Array> {
     const { recipe, archives, sdkAnchor } = this.parts;
     const p = recipe.placeholders;
-    let mountedArchives: Tree = archives;
-    let archiveOrder: string[] | null = null;
-    if (emittedProviders !== undefined) {
-      const plan = verifyEmittedProviders(emittedProviders, this.sdkArchiveSha256, this.assets.manifest);
-      const extraByName = new Map<string, ProviderArchiveInput>();
-      for (const extra of extraArchives) extraByName.set(extra.name, extra);
-      if (plan.extraIds.length > 0) {
-        mountedArchives = Object.assign(Object.create(null), archives) as Tree;
+    const plan = verifyEmittedProviders(emittedProviders, this.sdkArchiveSha256, this.assets.manifest);
+    const extraByName = new Map<string, ProviderArchiveInput>();
+    for (const extra of extraArchives) extraByName.set(extra.name, extra);
+    const mountedArchives: Tree = plan.extraIds.length > 0
+      ? (Object.assign(Object.create(null), archives) as Tree)
+      : archives;
+    for (const name of plan.orderedNames) {
+      if (name === 'titan.a') continue;
+      const mounted = extraByName.get(name);
+      if (!mounted) throw new ToolchainError(`missing mounted provider archive '${name}' before wasm-ld`);
+      const expected = plan.expectedByName.get(name);
+      const authenticatedDigest = this.verifiedArchiveBytes.get(mounted.bytes);
+      if (!authenticatedDigest) {
+        throw new ToolchainError(`mounted provider archive '${name}' bytes were not authenticated by this Toolchain`);
       }
-      for (const name of plan.orderedNames) {
-        if (name === 'titan.a') continue;
-        const mounted = extraByName.get(name);
-        if (!mounted) throw new ToolchainError(`missing mounted provider archive '${name}' before wasm-ld`);
-        const expected = plan.expectedByName.get(name);
-        if (mounted.sha256 !== expected) {
-          throw new ToolchainError(`mounted ${name} digest ${mounted.sha256} does not match emitted ${expected}`);
-        }
-        mountedArchives[name] = mounted.bytes;
+      if (authenticatedDigest !== expected) {
+        throw new ToolchainError(`mounted ${name} authenticated digest ${authenticatedDigest} does not match emitted ${expected}`);
       }
-      archiveOrder = plan.orderedNames.map(name => `${recipe.archives.mount}/${name}`);
+      mountedArchives[name] = mounted.bytes;
     }
+    const archiveOrder = plan.orderedNames.map(name => `${recipe.archives.mount}/${name}`);
     const objects: Tree = Object.create(null);
     units.forEach((object, index) => { objects[`${index}.o`] = object; });
     const argv = recipe.wasmLd.flatMap(arg =>
       arg === p.linkOutput ? ['/image.wasm'] :
       arg === p.linkEntry ? ['/entry.o'] :
       arg === p.linkUnits ? units.map((_, index) => `/objects/${index}.o`) :
-      (archiveOrder !== null && arg === sdkAnchor) ? archiveOrder : [arg]);
+      arg === sdkAnchor ? archiveOrder : [arg]);
     const tree = { 'entry.o': entry, objects, ...mountTree(recipe.archives.mount, mountedArchives) };
     const result = await runLlvmTool(this.parts.llvm, 'wasm-ld', argv, tree);
     const image = result['image.wasm'];
@@ -682,18 +692,24 @@ export class Toolchain {
     const tasks: Promise<void>[] = [];
     const out: { vfs?: string; sql?: string; worker?: string; sqlite?: Uint8Array; process?: string; threads?: string } = {};
     if (capabilities.storage !== null) {
-      this.vfsSources ??= Promise.all([
-        text('titan-browser-vfs.mjs'),
-        text('titan-storage-worker.mjs'),
-      ]).then(([vfs, worker]) => ({ vfs, worker }));
-      this.vfsSources.catch(() => { this.vfsSources = null; });
+      if (!this.vfsSources) {
+        const pending = Promise.all([
+          text('titan-browser-vfs.mjs'),
+          text('titan-storage-worker.mjs'),
+        ]).then(([vfs, worker]) => ({ vfs, worker }));
+        this.vfsSources = pending;
+        pending.catch(() => { if (this.vfsSources === pending) this.vfsSources = null; });
+      }
       tasks.push(this.vfsSources.then(sources => { Object.assign(out, sources); }));
       if (capabilities.storage === 'sql') {
-        this.sqlSources ??= Promise.all([
-          text('titan-browser-sql.mjs'),
-          this.assets.bytes('titan-sqlite3-service.wasm'),
-        ]).then(([sql, sqlite]) => ({ sql, sqlite }));
-        this.sqlSources.catch(() => { this.sqlSources = null; });
+        if (!this.sqlSources) {
+          const pending = Promise.all([
+            text('titan-browser-sql.mjs'),
+            this.assets.bytes('titan-sqlite3-service.wasm'),
+          ]).then(([sql, sqlite]) => ({ sql, sqlite }));
+          this.sqlSources = pending;
+          pending.catch(() => { if (this.sqlSources === pending) this.sqlSources = null; });
+        }
         tasks.push(this.sqlSources.then(sources => { Object.assign(out, sources); }));
       } else {
         // `titanc.mjs` expects all four storage fields when passing the 'storage'
@@ -703,13 +719,19 @@ export class Toolchain {
       }
     }
     if (capabilities.process) {
-      this.processSource ??= text('titan-browser-process.mjs');
-      this.processSource.catch(() => { this.processSource = null; });
+      if (!this.processSource) {
+        const pending = text('titan-browser-process.mjs');
+        this.processSource = pending;
+        pending.catch(() => { if (this.processSource === pending) this.processSource = null; });
+      }
       tasks.push(this.processSource.then(source => { out.process = source; }));
     }
     if (capabilities.threads) {
-      this.threadsSource ??= text('titan-browser-thread.mjs');
-      this.threadsSource.catch(() => { this.threadsSource = null; });
+      if (!this.threadsSource) {
+        const pending = text('titan-browser-thread.mjs');
+        this.threadsSource = pending;
+        pending.catch(() => { if (this.threadsSource === pending) this.threadsSource = null; });
+      }
       tasks.push(this.threadsSource.then(source => { out.threads = source; }));
     }
     if (tasks.length > 0) await Promise.all(tasks);
@@ -833,11 +855,16 @@ export class Builder {
   }
 
   /** Returns a previously built image matching `files` (in-memory or persisted) without opening extra compilers or Toolchain. */
-  async cachedBuild(files: Files): Promise<Build | null> {
+  async cachedBuild(files: Files, options: BuildOptions = {}): Promise<Build | null> {
+    const checkCancelled = () => {
+      if (options.isCancelled?.()) throw options.onCancelled ? options.onCancelled() : new ToolchainError('build cancelled');
+    };
+    checkCancelled();
     const sources = compilerSources(files);
     const profile = analysisProfile(files);
     const requiresDts = hasDtsFiles(sources);
     const identity = await imageIdentity(this.version, sources, profile);
+    checkCancelled();
     if (this.last?.identity === identity) {
       if (isValidGeneratedBindings(this.last.build.generatedBindings, requiresDts) &&
           isValidBuildProviders(this.last.build.providers)) {
@@ -846,6 +873,8 @@ export class Builder {
       this.last = null;
     }
     const persisted = await this.store?.getBuild(identity);
+    // Re-check cancellation AFTER awaiting IDB so a superseded sync/clear never repopulates `this.last` (`P4C-4`).
+    checkCancelled();
     if (!persisted) return null;
     if (!isValidGeneratedBindings(persisted.build.generatedBindings, requiresDts) ||
         !isValidBuildProviders(persisted.build.providers)) return null;
@@ -870,7 +899,7 @@ export class Builder {
       onStage(stage, 'end', ms);
       return [value, ms];
     };
-    const cached = await this.cachedBuild(files);
+    const cached = await this.cachedBuild(files, options);
     if (cached) return cached;
     checkCancelled();
     const sources = compilerSources(files);
@@ -919,13 +948,13 @@ export class Builder {
         let object = this.objects.get(cacheKey);
         if (!object) {
           object = await this.store?.getObject(cacheKey);
-          if (object) this.objects.set(cacheKey, object);
+          if (object && !options.isCancelled?.()) this.objects.set(cacheKey, object);
         }
         if (object) resolved.set(key, object);
         else missing.push({ key, cacheKey });
       }));
+      checkCancelled();
       for (const key of emit.units) if (resolved.has(key)) reused.push(key);
-      // Overlap missing TU compilation with lazy provider archive download (`P4D-5`).
       const compileTask = missing.length > 0
         ? toolchain.compileMany(emit.files, missing.map(item => item.key))
         : Promise.resolve(new Map<string, Uint8Array>());
@@ -938,6 +967,7 @@ export class Builder {
       if (archiveSettled.status === 'rejected') throw archiveSettled.reason;
       const compiled = compileSettled.value;
       for (const { key, cacheKey } of missing) {
+        checkCancelled();
         const object = compiled.get(key);
         if (!object) throw new ToolchainError(`clang produced no object for ${key}`);
         resolved.set(key, object);
@@ -980,8 +1010,10 @@ export class Builder {
       ...(linkPlan.extraIds.length > 0 ? { providers: linkPlan.extraIds } : {}),
       ...(cuiHud ? { cuiHud: true } : {}),
     };
-    this.last = { identity, units: emit.units, build };
+    checkCancelled();
     await this.store?.putBuild(identity, { units: emit.units, build });
+    checkCancelled();
+    this.last = { identity, units: emit.units, build };
     return build;
   }
 }

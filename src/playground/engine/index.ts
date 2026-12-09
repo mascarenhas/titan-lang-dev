@@ -73,8 +73,11 @@ let pageProgressListener: (event: Progress) => void = () => {};
 
 function pageAssets(onProgress?: (event: Progress) => void): Promise<AssetManager> {
   if (onProgress) pageProgressListener = onProgress;
-  pageAssetsPromise ??= loadManifest().then(manifest => new AssetManager(manifest, assetBase(), event => pageProgressListener(event)));
-  pageAssetsPromise.catch(() => { pageAssetsPromise = null; });
+  if (!pageAssetsPromise) {
+    const pending = loadManifest().then(manifest => new AssetManager(manifest, assetBase(), event => pageProgressListener(event)));
+    pageAssetsPromise = pending;
+    pending.catch(() => { if (pageAssetsPromise === pending) pageAssetsPromise = null; });
+  }
   return pageAssetsPromise;
 }
 
@@ -85,11 +88,14 @@ const cuiBindingTextCache = new Map<string, Promise<string>>();
 let storageAssetsPromise: Promise<AuthenticatedStorageAssets> | null = null;
 
 function threeSources(): Promise<ThreeSources> {
-  threeSourcesPromise ??= pageAssets().then(async assets => {
-    const [module, core] = await Promise.all([assets.bytes('vendor/three.module.js'), assets.bytes('vendor/three.core.js')]);
-    return { module: text.decode(module), core: text.decode(core) };
-  });
-  threeSourcesPromise.catch(() => { threeSourcesPromise = null; });
+  if (!threeSourcesPromise) {
+    const pending = pageAssets().then(async assets => {
+      const [module, core] = await Promise.all([assets.bytes('vendor/three.module.js'), assets.bytes('vendor/three.core.js')]);
+      return { module: text.decode(module), core: text.decode(core) };
+    });
+    threeSourcesPromise = pending;
+    pending.catch(() => { if (threeSourcesPromise === pending) threeSourcesPromise = null; });
+  }
   return threeSourcesPromise;
 }
 
@@ -110,9 +116,10 @@ function hasWebGl2Support(): boolean {
 function loadCuiBindingText(path: string): Promise<string> {
   let cached = cuiBindingTextCache.get(path);
   if (!cached) {
-    cached = pageAssets().then(async assets => text.decode(await assets.bytes(path)));
-    cached.catch(() => cuiBindingTextCache.delete(path));
-    cuiBindingTextCache.set(path, cached);
+    const pending = pageAssets().then(async assets => text.decode(await assets.bytes(path)));
+    cuiBindingTextCache.set(path, pending);
+    pending.catch(() => { if (cuiBindingTextCache.get(path) === pending) cuiBindingTextCache.delete(path); });
+    cached = pending;
   }
   return cached;
 }
@@ -131,8 +138,11 @@ async function cuiBindingsSources(options: { includeWebgl: boolean; includeHud: 
 }
 
 function hostStorageSources(): Promise<AuthenticatedStorageAssets> {
-  storageAssetsPromise ??= pageAssets().then(assets => loadAuthenticatedStorageAssets(assets));
-  storageAssetsPromise.catch(() => { storageAssetsPromise = null; });
+  if (!storageAssetsPromise) {
+    const pending = pageAssets().then(assets => loadAuthenticatedStorageAssets(assets));
+    storageAssetsPromise = pending;
+    pending.catch(() => { if (storageAssetsPromise === pending) storageAssetsPromise = null; });
+  }
   return storageAssetsPromise;
 }
 

@@ -232,7 +232,7 @@ async function start(message) {
     const customKeys = nativeObjectKeys(bindings).filter(name => !name.startsWith('__dts_'));
     const labels = [];
     if (isCui) {
-      labels.push(hasWebglMod ? 'cui (WebGL2)' : 'cui (Canvas 2D)');
+      labels.push(hasWebglMod ? 'cui (WebGL2 bindings)' : 'cui (Canvas 2D)');
       if (hasHudMod) labels.push('cui-hud');
     }
     labels.push(...customKeys);

@@ -91,6 +91,12 @@ export function validateManifestStructure(manifest: unknown): asserts manifest i
       throw new Error(`playground manifest ${digestField} must be a 64-hex lowercase digest`);
     }
   }
+  if (candidate.sdkStorageWorkerSha256 !== undefined) {
+    const relayRow = byPath.get('titan-storage-relay-worker.mjs');
+    if (!relayRow || relayRow.tier !== 2 || relayRow.encoding !== 'identity') {
+      throw new Error('playground manifest with sdkStorageWorkerSha256 must declare tier-2 identity titan-storage-relay-worker.mjs');
+    }
+  }
   if (candidate.providers !== undefined) {
     if (!candidate.providers || typeof candidate.providers !== 'object' || Array.isArray(candidate.providers)) {
       throw new Error('playground manifest providers must be an object');
@@ -231,12 +237,15 @@ export class AssetManager implements AssetSource {
   private persistent: boolean | null = null;
   private readonly rows = new Map<string, PlaygroundAsset>();
   private readonly payloads = new Map<string, Promise<Uint8Array>>();
+  private readonly settledPayloads = new Set<string>();
   private readonly modules = new Map<string, Promise<WebAssembly.Module>>();
+  private readonly settledModules = new Set<string>();
   private readonly digests = new Map<string, Promise<string>>();
+  private generation = 0;
+  private readonly pathEpoch = new Map<string, number>();
   private cache: Promise<Cache | null>;
   private readonly base: string;
   private onProgress: (event: Progress) => void;
-
   constructor(manifest: PlaygroundManifest, base: string, onProgress: (event: Progress) => void) {
     validateManifestStructure(manifest);
     this.manifest = manifest;
@@ -307,6 +316,9 @@ export class AssetManager implements AssetSource {
 
   private async load(row: PlaygroundAsset): Promise<Uint8Array> {
     validateAssetRow(row);
+    const startGen = this.generation;
+    const startPathEpoch = this.pathEpoch.get(row.path) ?? 0;
+    const isCurrent = () => this.generation === startGen && (this.pathEpoch.get(row.path) ?? 0) === startPathEpoch;
     const cacheKey = this.cacheUrl(row.path);
     const cachedResponse = await this.cached(cache => cache.match(cacheKey));
     if (cachedResponse) {
@@ -325,10 +337,15 @@ export class AssetManager implements AssetSource {
         stored = new Uint8Array(0);
       }
       if (stored && stored.length === row.bytes) {
-        this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
+        if (isCurrent()) {
+          this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
+        }
         return stored;
       }
-      await this.cached(cache => cache.delete(cacheKey));
+      if (isCurrent()) await this.cached(cache => cache.delete(cacheKey));
+    }
+    if (isCurrent()) {
+      this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: 0, total: row.wireBytes, cached: false });
     }
     const fetchUrl = this.url(row.path);
     const response = await fetch(fetchUrl, { credentials: 'omit' });
@@ -344,15 +361,23 @@ export class AssetManager implements AssetSource {
       }
     }
     const wire = await readBoundedExact(response.body, row.wireBytes, row.path, 'wire', loaded => {
-      this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded, total: row.wireBytes, cached: false });
+      if (isCurrent()) {
+        this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded, total: row.wireBytes, cached: false });
+      }
     });
-    if (row.wireBytes === 0) {
+    if (row.wireBytes === 0 && isCurrent()) {
       this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: 0, total: 0, cached: false });
     }
     const decoded = row.encoding === 'gzip'
       ? await gunzipBounded(wire, row.bytes, row.path)
       : wire;
-    await this.cached(cache => cache.put(cacheKey, new Response(decoded as Uint8Array<ArrayBuffer>, { headers: { 'Content-Type': row.mime } })));
+    // Never publish a pre-clear / pre-evict fetch into a newly reopened bucket (`P4C-4`).
+    if (isCurrent()) {
+      await this.cached(cache => {
+        if (!isCurrent()) return Promise.resolve();
+        return cache.put(cacheKey, new Response(decoded as Uint8Array<ArrayBuffer>, { headers: { 'Content-Type': row.mime } }));
+      });
+    }
     return decoded;
   }
 
@@ -360,12 +385,26 @@ export class AssetManager implements AssetSource {
     const row = this.row(path);
     let payload = this.payloads.get(path);
     if (payload) {
-      this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
+      // Only settled entries emit `cached: true, loaded: wireBytes`; in-flight joiners
+      // receive truthful live chunk/completion progress from the active load (`P4C-9`).
+      if (this.settledPayloads.has(path)) {
+        this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
+      }
     } else {
-      payload = this.load(row);
-      // A failure is not remembered: the next request retries.
-      payload.catch(() => this.payloads.delete(path));
-      this.payloads.set(path, payload);
+      const pending = this.load(row);
+      this.payloads.set(path, pending);
+      pending.then(
+        () => {
+          if (this.payloads.get(path) === pending) this.settledPayloads.add(path);
+        },
+        () => {
+          if (this.payloads.get(path) === pending) {
+            this.payloads.delete(path);
+            this.settledPayloads.delete(path);
+          }
+        },
+      );
+      payload = pending;
     }
     return payload;
   }
@@ -377,12 +416,15 @@ export class AssetManager implements AssetSource {
   sha256(path: string): Promise<string> {
     let cached = this.digests.get(path);
     if (!cached) {
-      cached = this.bytes(path).then(async data => {
+      const pending = this.bytes(path).then(async data => {
         const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data as Uint8Array<ArrayBuffer>));
         return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
       });
-      cached.catch(() => this.digests.delete(path));
-      this.digests.set(path, cached);
+      this.digests.set(path, pending);
+      pending.catch(() => {
+        if (this.digests.get(path) === pending) this.digests.delete(path);
+      });
+      cached = pending;
     }
     return cached;
   }
@@ -392,11 +434,24 @@ export class AssetManager implements AssetSource {
     const row = this.row(path);
     let module = this.modules.get(path);
     if (module) {
-      this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
+      if (this.settledModules.has(path)) {
+        this.onProgress({ event: 'asset', tier: row.tier, path: row.path, loaded: row.wireBytes, total: row.wireBytes, cached: true });
+      }
     } else {
-      module = this.load(row).then(bytes => WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>));
-      module.catch(() => this.modules.delete(path));
-      this.modules.set(path, module);
+      const pending = this.load(row).then(bytes => WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>));
+      this.modules.set(path, pending);
+      pending.then(
+        () => {
+          if (this.modules.get(path) === pending) this.settledModules.add(path);
+        },
+        () => {
+          if (this.modules.get(path) === pending) {
+            this.modules.delete(path);
+            this.settledModules.delete(path);
+          }
+        },
+      );
+      module = pending;
     }
     return module;
   }
@@ -414,8 +469,11 @@ export class AssetManager implements AssetSource {
 
   /** Evicts one corrupt or mismatched entry from memory and Cache Storage without wiping healthy assets. */
   async evict(path: string): Promise<void> {
+    this.pathEpoch.set(path, (this.pathEpoch.get(path) ?? 0) + 1);
     this.payloads.delete(path);
+    this.settledPayloads.delete(path);
     this.modules.delete(path);
+    this.settledModules.delete(path);
     this.digests.delete(path);
     if (!this.rows.has(path)) return;
     const cacheKey = this.cacheUrl(path);
@@ -424,8 +482,11 @@ export class AssetManager implements AssetSource {
 
   /** Drops the playground's own Cache Storage buckets and the in-memory copies. */
   async clear(): Promise<void> {
+    this.generation++;
     this.payloads.clear();
+    this.settledPayloads.clear();
     this.modules.clear();
+    this.settledModules.clear();
     this.digests.clear();
     try {
       for (const key of await caches.keys()) {
@@ -439,8 +500,11 @@ export class AssetManager implements AssetSource {
 
   /** Drops in-memory copies and reopens Cache Storage after another owner deleted the buckets. */
   async resetMemoryAndCache(): Promise<void> {
+    this.generation++;
     this.payloads.clear();
+    this.settledPayloads.clear();
     this.modules.clear();
+    this.settledModules.clear();
     this.digests.clear();
     this.cache = this.openCache();
     await this.cache;

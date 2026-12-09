@@ -13,10 +13,10 @@ const SOURCE_LABELS: Record<string, true> = {
 // `local NAME = import STRINGLIT` (`titan-compiler/lexer.lua`).
 const KEYWORDS: Record<string, true> = {
   and: true, as: true, break: true, case: true, catch: true, const: true, defer: true, do: true, else: true,
-  elseif: true, end: true, false: true, for: true, foreign: true, function: true, goto: true, if: true,
-  import: true, in: true, interface: true, is: true, local: true, nil: true, not: true, or: true, raise: true,
-  record: true, repeat: true, return: true, then: true, true: true, type: true, union: true, until: true,
-  when: true, while: true,
+  elseif: true, end: true, false: true, finally: true, for: true, foreign: true, function: true, goto: true,
+  if: true, import: true, in: true, interface: true, is: true, local: true, nil: true, not: true, or: true,
+  owned: true, raise: true, record: true, repeat: true, return: true, then: true, true: true, type: true,
+  union: true, until: true, when: true, while: true,
 };
 
 export interface ClassifiedSource {
@@ -44,14 +44,19 @@ export function classifySourceFilename(basename: string): ClassifiedSource | nul
   return { logical: `${base}.titan`, label: lowerLabel };
 }
 
+export interface SelectedTitanFile {
+  path: string;
+  text: string;
+}
+
 /**
  * Selects the `.titan` files active on target `browser`, mirroring
  * `titan-compiler/source_selection.lua`: excludes native/OS-only variants and
  * prefers `<dir>/<stem>.browser.titan` over `<dir>/<stem>.titan`.
  * Returns a map from logical `.titan` path to `{ path, text }`.
  */
-export function browserSelectedTitanFiles(files: Files): Record<string, { path: string; text: string }> {
-  const selected: Record<string, { path: string; text: string; isBrowser: boolean }> = Object.create(null);
+export function browserSelectedTitanFiles(files: Files): Record<string, SelectedTitanFile> {
+  const selected: Record<string, SelectedTitanFile & { isBrowser: boolean }> = Object.create(null);
   for (const [path, text] of Object.entries(files)) {
     const slash = path.lastIndexOf('/');
     const dir = slash === -1 ? '' : path.slice(0, slash + 1);
@@ -108,8 +113,13 @@ function matchLongOpen(src: string, pos: number): number {
 /** Reads a long string starting at `pos` with `eq` equals signs; returns `{ value, next }` or `null` if unclosed. */
 function readLongString(src: string, pos: number, eq: number): { value: string; next: number } | null {
   let start = pos + eq + 2;
-  if (start < src.length && src.charCodeAt(start) === 13 && src.charCodeAt(start + 1) === 10) start += 2;
-  else if (start < src.length && (src.charCodeAt(start) === 10 || src.charCodeAt(start) === 13)) start += 1;
+  if (start < src.length) {
+    const c0 = src.charCodeAt(start);
+    const c1 = src.charCodeAt(start + 1);
+    // Mirror `titan-compiler/lexer.lua:52-63`: linebreak matches `\n\r`, `\r\n`, `\n`, or `\r`.
+    if ((c0 === 10 && c1 === 13) || (c0 === 13 && c1 === 10)) start += 2;
+    else if (c0 === 10 || c0 === 13) start += 1;
+  }
   const closer = `]${'='.repeat(eq)}]`;
   const end = src.indexOf(closer, start);
   if (end === -1) return null;
@@ -179,13 +189,23 @@ type Token =
   | { kind: 'string'; value: string }
   | { kind: 'sym'; text: string };
 
+const MAX_IMPORT_CACHE_ENTRIES = 256;
+const importScanCache = new Map<string, readonly ScannedImport[]>();
+
 /**
  * Single-pass $O(n)$ Titan lexical import scanner matching `parser.scan_imports`
  * (`titan-compiler/parser.lua:81-139`): recognizes `local NAME = import STRINGLIT`
  * and `local NAME = import ( STRINGLIT )`, properly stepping over comments,
- * strings, numbers, and `foreign import`.
+ * strings, numbers, and `foreign import`. Results are cached per source string (`P4C-7`).
  */
 export function scanTitanImports(source: string): ScannedImport[] {
+  const cached = importScanCache.get(source);
+  if (cached) {
+    // Refresh LRU recency.
+    importScanCache.delete(source);
+    importScanCache.set(source, cached);
+    return cached.map(imp => ({ ...imp }));
+  }
   const tokens: Token[] = [];
   let i = 0;
   const n = source.length;
@@ -315,53 +335,97 @@ export function scanTitanImports(source: string): ScannedImport[] {
       imports.push({ name, sourceRequired });
     }
   }
+  if (importScanCache.size >= MAX_IMPORT_CACHE_ENTRIES) {
+    const oldest = importScanCache.keys().next().value;
+    if (oldest !== undefined) importScanCache.delete(oldest);
+  }
+  importScanCache.set(source, imports.map(imp => Object.freeze({ ...imp })));
   return imports;
 }
+
+const profileCache = new WeakMap<Files, { keys: string[]; values: string[]; profile: ProfileKey }>();
 
 /**
  * Determines which compiler profile (`'base'` or `'cui'`) analyzes `files`.
  * Local `cui` filenames (including sentinels per Addendum A2) always win over
  * the installed `cui` provider so user projects with local `cui.*` stay valid.
+ * Memoized per `Files` snapshot object while validating exact keys/values (`P4C-7`).
  */
 export function analysisProfile(files: Files): ProfileKey {
-  if (detectLocalCuiShadow(files)) return 'base';
-  const active = browserSelectedTitanFiles(files);
-  for (const entry of Object.values(active)) {
-    for (const imp of scanTitanImports(entry.text)) {
-      if (!imp.sourceRequired && (imp.name === 'cui' || imp.name.startsWith('cui.'))) {
-        return 'cui';
+  const keys = Object.keys(files);
+  const cached = profileCache.get(files);
+  if (cached && cached.keys.length === keys.length) {
+    let same = true;
+    for (let i = 0; i < keys.length; i++) {
+      if (cached.keys[i] !== keys[i] || cached.values[i] !== files[keys[i]]) {
+        same = false;
+        break;
       }
     }
+    if (same) return cached.profile;
   }
-  return 'base';
+  let profile: ProfileKey = 'base';
+  if (!detectLocalCuiShadow(files)) {
+    const active = browserSelectedTitanFiles(files);
+    for (const entry of Object.values(active)) {
+      for (const imp of scanTitanImports(entry.text)) {
+        if (!imp.sourceRequired && (imp.name === 'cui' || imp.name.startsWith('cui.'))) {
+          profile = 'cui';
+          break;
+        }
+      }
+      if (profile === 'cui') break;
+    }
+  }
+  profileCache.set(files, { keys, values: keys.map(k => files[k]), profile });
+  return profile;
+}
+/**
+ * Resolves the exact selected source files belonging to emitted unit `stem`
+ * following `doc/implementation/folder-modules.md:8-15,47-68` (`P4C-7`):
+ * 1. If the folder main `<stem>/<base>.titan` (selected for target `browser`)
+ *    exists, the unit is a folder module containing that main plus all immediate
+ *    selected sibling `.titan` files directly under `<stem>/`.
+ * 2. Otherwise, if the flat file `<stem>.titan` exists, the unit contains ONLY
+ *    that flat file (never pulling in unrelated files under `<stem>/`).
+ */
+function selectedFilesForEmittedStem(
+  stem: string,
+  active: Record<string, SelectedTitanFile>,
+): SelectedTitanFile[] {
+  const slash = stem.lastIndexOf('/');
+  const base = slash >= 0 ? stem.slice(slash + 1) : stem;
+  const folderMain = `${stem}/${base}.titan`;
+  if (Object.hasOwn(active, folderMain)) {
+    const prefix = `${stem}/`;
+    const out: SelectedTitanFile[] = [active[folderMain]];
+    for (const [logicalPath, entry] of Object.entries(active)) {
+      if (logicalPath === folderMain) continue;
+      if (logicalPath.startsWith(prefix) && !logicalPath.slice(prefix.length).includes('/')) {
+        out.push(entry);
+      }
+    }
+    return out;
+  }
+  const flatLogical = `${stem}.titan`;
+  if (Object.hasOwn(active, flatLogical)) return [active[flatLogical]];
+  return [];
 }
 
 /**
  * Computes whether the reached emitted units of a CUI build import `cui.web`
  * (which activates the optional `cui-hud.bindings.mjs` host contract).
- * Unreferenced project files never trigger HUD bindings.
+ * Unreferenced project files and non-folder nested files never trigger HUD bindings (`P4C-7`).
  */
 export function detectReachedCuiHud(files: Files, units: readonly string[]): boolean {
   const active = browserSelectedTitanFiles(files);
-  const stems = new Set<string>();
   for (const unit of units) {
-    if (unit.endsWith('.c')) stems.add(unit.slice(0, -2));
-  }
-  if (stems.size === 0) return false;
-  for (const [logicalPath, entry] of Object.entries(active)) {
-    // Match either single-file `<stem>.titan` or direct folder-module child `<stem>/<leaf>.titan`.
-    let matched = false;
-    if (logicalPath.endsWith('.titan') && stems.has(logicalPath.slice(0, -'.titan'.length))) {
-      matched = true;
-    } else {
-      const slash = logicalPath.lastIndexOf('/');
-      if (slash > 0 && stems.has(logicalPath.slice(0, slash))) {
-        matched = true;
+    if (!unit.endsWith('.c')) continue;
+    const stem = unit.slice(0, -2);
+    for (const entry of selectedFilesForEmittedStem(stem, active)) {
+      for (const imp of scanTitanImports(entry.text)) {
+        if (!imp.sourceRequired && imp.name === 'cui.web') return true;
       }
-    }
-    if (!matched) continue;
-    for (const imp of scanTitanImports(entry.text)) {
-      if (!imp.sourceRequired && imp.name === 'cui.web') return true;
     }
   }
   return false;

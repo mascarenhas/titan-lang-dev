@@ -47,8 +47,13 @@ function requireAssets(): AssetManager {
 /** Tier 1 bytes (`titanc.wasm` as `Uint8Array`, never `WebAssembly.Module`, per A2). */
 function getTier1Assets(): Promise<Tier1Assets> {
   if (!tier1Assets) {
-    tier1Assets = loadTier1Assets(requireAssets());
-    tier1Assets.catch(() => { tier1Assets = null; });
+    const epoch = clearEpoch;
+    const pending = loadTier1Assets(requireAssets()).then(value => {
+      if (clearEpoch !== epoch) throw new StaleError();
+      return value;
+    });
+    tier1Assets = pending;
+    pending.catch(() => { if (tier1Assets === pending) tier1Assets = null; });
   }
   return tier1Assets;
 }
@@ -58,14 +63,15 @@ function loadBaseCompiler(): Promise<Compiler> {
   if (!baseCompiler) {
     const source = requireAssets();
     const epoch = clearEpoch;
-    baseCompiler = getTier1Assets().then(t1 => openCompiler(source, { tier1: t1 })).then(compiler => {
+    const pending = getTier1Assets().then(t1 => openCompiler(source, { tier1: t1 })).then(compiler => {
       if (clearEpoch !== epoch) {
         try { compiler.dispose(); } catch { /* ignore */ }
         throw new StaleError();
       }
       return compiler;
     });
-    baseCompiler.catch(() => { baseCompiler = null; });
+    baseCompiler = pending;
+    pending.catch(() => { if (baseCompiler === pending) baseCompiler = null; });
   }
   return baseCompiler;
 }
@@ -75,7 +81,7 @@ function loadCuiCompiler(): Promise<Compiler> {
   if (!cuiCompiler) {
     const source = requireAssets();
     const epoch = clearEpoch;
-    cuiCompiler = Promise.all([getTier1Assets(), loadProviderCatalog(source, 'cui')])
+    const pending = Promise.all([getTier1Assets(), loadProviderCatalog(source, 'cui')])
       .then(([t1, cui]) => openCompiler(source, { tier1: t1, providers: [cui] }))
       .then(compiler => {
         if (clearEpoch !== epoch) {
@@ -84,7 +90,8 @@ function loadCuiCompiler(): Promise<Compiler> {
         }
         return compiler;
       });
-    cuiCompiler.catch(() => { cuiCompiler = null; });
+    cuiCompiler = pending;
+    pending.catch(() => { if (cuiCompiler === pending) cuiCompiler = null; });
   }
   return cuiCompiler;
 }
@@ -164,22 +171,28 @@ async function perform(request: Request): Promise<unknown> {
       return requireBuilder().emit(rawFiles);
     case 'generate_dts':
       return (await compilerForProfile(analysisProfile(rawFiles))).generate_dts(files);
-    case 'cachedBuild':
-      return requireBuilder().cachedBuild(rawFiles);
+    case 'cachedBuild': {
+      const startEpoch = clearEpoch;
+      return requireBuilder().cachedBuild(rawFiles, {
+        isCancelled: () => clearEpoch !== startEpoch || request.revision !== latestSyncRevision,
+        onCancelled: () => new StaleError(),
+      });
+    }
     case 'build': {
       const startEpoch = clearEpoch;
+      const isCancelled = () => clearEpoch !== startEpoch || request.revision !== latestSyncRevision;
       const activeBuilder = requireBuilder();
-      const cached = await activeBuilder.cachedBuild(rawFiles);
+      const cached = await activeBuilder.cachedBuild(rawFiles, { isCancelled, onCancelled: () => new StaleError() });
       if (cached) return cached;
       const tools = await loadToolchain();
-      if (clearEpoch !== startEpoch || request.revision !== snapshot.revision) throw new StaleError();
+      if (isCancelled()) throw new StaleError();
       const { id, revision } = request;
       return activeBuilder.build(
         rawFiles,
         tools,
         (stage, state, ms) => progress({ event: 'stage', id, revision, stage, state, ms }),
         {
-          isCancelled: () => clearEpoch !== startEpoch || request.revision !== snapshot.revision,
+          isCancelled,
           onCancelled: () => new StaleError(),
         },
       );
@@ -189,8 +202,9 @@ async function perform(request: Request): Promise<unknown> {
       return JSON.parse(new TextDecoder().decode(bytes)) as Files;
     }
     case 'clearCache': {
-      clearEpoch++;
-      cancelAllBuildPreflights();
+      // `clearEpoch++` and `cancelAllBuildPreflights()` already ran synchronously on receipt
+      // in `self.onmessage`; incrementing a second time here would spuriously stale pipelined
+      // post-clear `cachedBuild`/`build` requests (`#455`).
       const oldCui = cuiCompiler;
       cuiCompiler = null;
       if (oldCui) oldCui.then(c => { try { c.dispose(); } catch { /* ignore */ } }, () => {});
@@ -409,17 +423,21 @@ self.onmessage = (event: MessageEvent<Request>) => {
     controlChain = p.then(() => {}, () => {});
     respond(request, p);
   } else if (request.op === 'warm' || request.op === 'stdlib') {
-    // Downloads and stdlib reads wait only on `init`, never behind check/hover/build.
-    respond(request, initGate.promise.then(() => perform(request)));
+    // Downloads and stdlib reads wait on `init` plus already-queued controls (e.g. `clearCache`),
+    // never behind check/hover/complete/build (`#455`).
+    const waitControls = controlChain;
+    respond(request, initGate.promise.then(() => waitControls).then(() => perform(request)));
   } else if (request.op === 'cachedBuild') {
     if (request.revision < latestSyncRevision) {
       respond(request, Promise.reject(new StaleError()));
       return;
     }
+    const startEpoch = clearEpoch;
     // Fast non-blocking IDB/memory lookup after queued controls (never waits for Tier 2 or CUI catalog).
     respond(request, controlChain.then(async () => {
-      if (request.revision !== snapshot.revision) throw new StaleError();
-      return requireBuilder().cachedBuild(snapshot.files);
+      const isCancelled = () => clearEpoch !== startEpoch || request.revision !== latestSyncRevision;
+      if (isCancelled() || request.revision !== snapshot.revision) throw new StaleError();
+      return requireBuilder().cachedBuild(snapshot.files, { isCancelled, onCancelled: () => new StaleError() });
     }));
   } else if (request.op === 'build') {
     if (request.revision < latestSyncRevision) {
@@ -428,7 +446,7 @@ self.onmessage = (event: MessageEvent<Request>) => {
     }
     // Revision- and clearEpoch-tagged preflight: check cachedBuild BEFORE opening
     // the CUI compiler or Tier 2 toolchain, release the lane during cold fetches,
-    // and cancel immediately on newer sync or clearCache (`PG-6`, `P4D-5`).
+    // and cancel immediately on newer sync or clearCache (`PG-6`, `P4D-5`, `P4C-4`).
     const waitControls = controlChain;
     const startEpoch = clearEpoch;
     const cancelGate = Promise.withResolvers<never>();
@@ -446,11 +464,15 @@ self.onmessage = (event: MessageEvent<Request>) => {
     };
     buildPreflights.set(request.id, preflight);
     const raceCancel = <T>(p: Promise<T>): Promise<T> => Promise.race([p, cancelGate.promise]);
+    const isStale = () => preflight.cancelled || clearEpoch !== startEpoch || request.revision !== latestSyncRevision;
     const outcome = raceCancel(waitControls).then(async () => {
-      if (preflight.cancelled || clearEpoch !== startEpoch || request.revision !== snapshot.revision) throw new StaleError();
+      if (isStale() || request.revision !== snapshot.revision) throw new StaleError();
       const activeBuilder = requireBuilder();
-      const hit = await raceCancel(activeBuilder.cachedBuild(snapshot.files));
-      if (preflight.cancelled || clearEpoch !== startEpoch || request.revision !== snapshot.revision) throw new StaleError();
+      const hit = await raceCancel(activeBuilder.cachedBuild(snapshot.files, {
+        isCancelled: isStale,
+        onCancelled: () => new StaleError(),
+      }));
+      if (isStale() || request.revision !== snapshot.revision) throw new StaleError();
       if (!hit) {
         const profile = analysisProfile(snapshot.files);
         if (!toolchainReady || (profile === 'cui' && !cuiCompiler)) {
@@ -460,7 +482,7 @@ self.onmessage = (event: MessageEvent<Request>) => {
         const fetches: Promise<unknown>[] = [loadToolchain()];
         if (profile === 'cui') fetches.push(loadCuiCompiler());
         await raceCancel(Promise.all(fetches));
-        if (preflight.cancelled || clearEpoch !== startEpoch || request.revision !== snapshot.revision) throw new StaleError();
+        if (isStale() || request.revision !== snapshot.revision) throw new StaleError();
       }
       buildPreflights.delete(request.id);
       preflight.holdingLane = false;
