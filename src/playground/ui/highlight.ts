@@ -19,7 +19,15 @@ const cassiniHighlightStyle = HighlightStyle.define([
   { tag: [t.operator, t.separator, t.derefOperator, t.logicOperator], color: "var(--syntax-operator)" },
   { tag: [t.bracket, t.punctuation], color: "var(--syntax-punctuation)" },
   { tag: [t.variableName, t.propertyName, t.definition(t.variableName)], color: "var(--syntax-fg)" },
-  { tag: t.processingInstruction, color: "var(--syntax-comment)" },
+  { tag: [t.processingInstruction, t.meta], color: "var(--syntax-comment)" },
+  { tag: t.heading, color: "var(--syntax-keyword)", fontWeight: "600" },
+  { tag: t.strong, color: "var(--syntax-function)", fontWeight: "600" },
+  { tag: t.emphasis, color: "var(--syntax-special)", fontStyle: "italic" },
+  { tag: t.monospace, color: "var(--syntax-string)" },
+  { tag: t.link, color: "var(--syntax-type)", textDecoration: "underline" },
+  { tag: t.url, color: "var(--syntax-comment)" },
+  { tag: t.quote, color: "var(--syntax-comment)", fontStyle: "italic" },
+  { tag: [t.list, t.contentSeparator], color: "var(--syntax-operator)" },
   { tag: t.invalid, color: "var(--syntax-invalid)", textDecoration: "underline" },
 ]);
 

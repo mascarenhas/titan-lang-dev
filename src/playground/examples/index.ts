@@ -2,23 +2,31 @@ import type { ExampleDefinition } from "../types";
 
 import saturnsMoonsMain from "./language/saturns-moons/main.titan?raw";
 import saturnsMoonsMoons from "./language/saturns-moons/moons.titan?raw";
+import saturnsMoonsReadme from "./language/saturns-moons/README.md?raw";
 import optionsAndMapsMain from "./language/options-and-maps/main.titan?raw";
+import optionsAndMapsReadme from "./language/options-and-maps/README.md?raw";
 import genericsMain from "./language/generics/main.titan?raw";
+import genericsReadme from "./language/generics/README.md?raw";
 
 import errorsAndTracesMain from "./runtime/errors-and-traces/main.titan?raw";
+import errorsAndTracesReadme from "./runtime/errors-and-traces/README.md?raw";
 import tasksAndTimersMain from "./runtime/tasks-and-timers/main.titan?raw";
+import tasksAndTimersReadme from "./runtime/tasks-and-timers/README.md?raw";
 import jsonRoundtripMain from "./runtime/json-roundtrip/main.titan?raw";
+import jsonRoundtripReadme from "./runtime/json-roundtrip/README.md?raw";
 
 import miniReactMain from "./browser/mini-react/main.titan?raw";
 import miniReactRuntime from "./browser/mini-react/react.titan?raw";
 import miniReactStyles from "./browser/mini-react/styles.titan?raw";
 import miniReactDomDts from "./browser/mini-react/dom.d.ts?raw";
+import miniReactReadme from "./browser/mini-react/README.md?raw";
 
 import huygensLanderMain from "./browser/huygens-lander/main.titan?raw";
 import huygensLanderPhysics from "./browser/huygens-lander/physics.titan?raw";
 import huygensLanderAssets from "./browser/huygens-lander/assets.titan?raw";
 import huygensLanderRender from "./browser/huygens-lander/render.titan?raw";
 import huygensLanderCanvasDts from "./browser/huygens-lander/canvas.d.ts?raw";
+import huygensLanderReadme from "./browser/huygens-lander/README.md?raw";
 
 import gravityAssistMain from "./browser/gravity-assist/main.titan?raw";
 import gravityAssistOrbit from "./browser/gravity-assist/orbit.titan?raw";
@@ -27,36 +35,46 @@ import gravityAssistScene from "./browser/gravity-assist/scene.titan?raw";
 import gravityAssistHud from "./browser/gravity-assist/hud.titan?raw";
 import gravityAssistDomDts from "./browser/gravity-assist/dom.d.ts?raw";
 import gravityAssistThreeDts from "./browser/gravity-assist/three.d.ts?raw";
+import gravityAssistReadme from "./browser/gravity-assist/README.md?raw";
 import fetchJsonMain from "./browser/fetch-json/main.titan?raw";
+import fetchJsonReadme from "./browser/fetch-json/README.md?raw";
 
 import vfsSqliteMain from "./browser/vfs-sqlite/main.titan?raw";
 import vfsSqliteStore from "./browser/vfs-sqlite/store.titan?raw";
+import vfsSqliteReadme from "./browser/vfs-sqlite/README.md?raw";
 
 import parallelThreadsMain from "./browser/parallel-threads/main.titan?raw";
 import parallelThreadsKernel from "./browser/parallel-threads/kernel.titan?raw";
+import parallelThreadsReadme from "./browser/parallel-threads/README.md?raw";
 
 import virtualProcessesMain from "./browser/virtual-processes/main.titan?raw";
 import virtualProcessesPipeline from "./browser/virtual-processes/pipeline.titan?raw";
+import virtualProcessesReadme from "./browser/virtual-processes/README.md?raw";
 
 import helloCuiMain from "./cui/hello-cui/main.titan?raw";
+import helloCuiReadme from "./cui/hello-cui/README.md?raw";
 
 import todoCuiMain from "./cui/todo-cui/main.titan?raw";
 import todoCuiStore from "./cui/todo-cui/store.titan?raw";
 import todoCuiWriter from "./cui/todo-cui/writer.titan?raw";
 import todoCuiView from "./cui/todo-cui/view.titan?raw";
+import todoCuiReadme from "./cui/todo-cui/README.md?raw";
 
 import caffeineMain from "./cui/caffeine-instrument/main.titan?raw";
 import caffeineModel from "./cui/caffeine-instrument/model.titan?raw";
 import caffeineView from "./cui/caffeine-instrument/view.titan?raw";
+import caffeineReadme from "./cui/caffeine-instrument/README.md?raw";
 
 import asyncDashboardMain from "./cui/async-dashboard/main.titan?raw";
 import asyncDashboardTelemetry from "./cui/async-dashboard/telemetry.titan?raw";
 import asyncDashboardModel from "./cui/async-dashboard/model.titan?raw";
 import asyncDashboardView from "./cui/async-dashboard/view.titan?raw";
+import asyncDashboardReadme from "./cui/async-dashboard/README.md?raw";
 
 import orbitalHudMain from "./cui/orbital-hud/main.titan?raw";
 import orbitalHudOrbit from "./cui/orbital-hud/orbit.titan?raw";
 import orbitalHudScene from "./cui/orbital-hud/scene.titan?raw";
+import orbitalHudReadme from "./cui/orbital-hud/README.md?raw";
 
 import workbenchMain from "./cui/workbench-studio/main.titan?raw";
 import workbenchProject from "./cui/workbench-studio/project.titan?raw";
@@ -64,6 +82,7 @@ import workbenchAssistant from "./cui/workbench-studio/assistant.titan?raw";
 import workbenchWorkspace from "./cui/workbench-studio/workspace.titan?raw";
 import workbenchBoard from "./cui/workbench-studio/board.titan?raw";
 import workbenchView from "./cui/workbench-studio/view.titan?raw";
+import workbenchReadme from "./cui/workbench-studio/README.md?raw";
 /**
  * Curated Playground gallery. The first entry (`saturns-moons`) is the default project.
  * Every source file is imported verbatim with `?raw` so the browser UI and Node CI
@@ -79,6 +98,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": saturnsMoonsMain,
+      "README.md": saturnsMoonsReadme,
       "moons.titan": saturnsMoonsMoons,
     },
   },
@@ -91,6 +111,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": optionsAndMapsMain,
+      "README.md": optionsAndMapsReadme,
     },
   },
   {
@@ -102,6 +123,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": genericsMain,
+      "README.md": genericsReadme,
     },
   },
   {
@@ -113,6 +135,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": errorsAndTracesMain,
+      "README.md": errorsAndTracesReadme,
     },
   },
   {
@@ -124,6 +147,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": tasksAndTimersMain,
+      "README.md": tasksAndTimersReadme,
     },
   },
   {
@@ -135,6 +159,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": jsonRoundtripMain,
+      "README.md": jsonRoundtripReadme,
     },
   },
   {
@@ -146,6 +171,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "dom",
     files: {
       "main.titan": miniReactMain,
+      "README.md": miniReactReadme,
       "react.titan": miniReactRuntime,
       "styles.titan": miniReactStyles,
       "dom.d.ts": miniReactDomDts,
@@ -160,6 +186,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "canvas2d",
     files: {
       "main.titan": huygensLanderMain,
+      "README.md": huygensLanderReadme,
       "physics.titan": huygensLanderPhysics,
       "assets.titan": huygensLanderAssets,
       "render.titan": huygensLanderRender,
@@ -175,6 +202,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "three",
     files: {
       "main.titan": gravityAssistMain,
+      "README.md": gravityAssistReadme,
       "orbit.titan": gravityAssistOrbit,
       "textures.titan": gravityAssistTextures,
       "scene.titan": gravityAssistScene,
@@ -192,6 +220,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": fetchJsonMain,
+      "README.md": fetchJsonReadme,
     },
   },
   {
@@ -203,6 +232,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": vfsSqliteMain,
+      "README.md": vfsSqliteReadme,
       "store.titan": vfsSqliteStore,
     },
   },
@@ -215,6 +245,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": parallelThreadsMain,
+      "README.md": parallelThreadsReadme,
       "kernel.titan": parallelThreadsKernel,
     },
   },
@@ -227,6 +258,7 @@ export const examples: readonly ExampleDefinition[] = [
     previewMode: "console",
     files: {
       "main.titan": virtualProcessesMain,
+      "README.md": virtualProcessesReadme,
       "pipeline.titan": virtualProcessesPipeline,
     },
   },
@@ -241,6 +273,7 @@ export const examples: readonly ExampleDefinition[] = [
     providers: ["cui"],
     files: {
       "main.titan": helloCuiMain,
+      "README.md": helloCuiReadme,
     },
   },
   {
@@ -259,6 +292,7 @@ export const examples: readonly ExampleDefinition[] = [
     },
     files: {
       "main.titan": todoCuiMain,
+      "README.md": todoCuiReadme,
       "store.titan": todoCuiStore,
       "writer.titan": todoCuiWriter,
       "view.titan": todoCuiView,
@@ -275,6 +309,7 @@ export const examples: readonly ExampleDefinition[] = [
     providers: ["cui"],
     files: {
       "main.titan": caffeineMain,
+      "README.md": caffeineReadme,
       "model.titan": caffeineModel,
       "view.titan": caffeineView,
     },
@@ -290,6 +325,7 @@ export const examples: readonly ExampleDefinition[] = [
     providers: ["cui"],
     files: {
       "main.titan": asyncDashboardMain,
+      "README.md": asyncDashboardReadme,
       "telemetry.titan": asyncDashboardTelemetry,
       "model.titan": asyncDashboardModel,
       "view.titan": asyncDashboardView,
@@ -306,6 +342,7 @@ export const examples: readonly ExampleDefinition[] = [
     providers: ["cui"],
     files: {
       "main.titan": orbitalHudMain,
+      "README.md": orbitalHudReadme,
       "orbit.titan": orbitalHudOrbit,
       "scene.titan": orbitalHudScene,
     },
@@ -321,6 +358,7 @@ export const examples: readonly ExampleDefinition[] = [
     providers: ["cui"],
     files: {
       "main.titan": workbenchMain,
+      "README.md": workbenchReadme,
       "project.titan": workbenchProject,
       "assistant.titan": workbenchAssistant,
       "workspace.titan": workbenchWorkspace,

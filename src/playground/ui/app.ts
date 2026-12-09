@@ -6,6 +6,7 @@ import {
   encodeShare,
   exportBundle,
   hasDtsFiles,
+  isCompilerSourcePath,
   isDtsPath,
   loadManifest,
   SHARE_WARN_BYTES,
@@ -140,8 +141,8 @@ export function startPlayground(app: HTMLElement): void {
   let lastBuilt: Built | null = null;
   /** Whether a build has already run on this page's loaded toolchain. */
   let toolchainWarm = false;
-  let lastRun: { revision: number; at: number; headers: HTMLElement[] } | null = null;
-  let runtimeFault: { message: string; frame: Frame | null; revision: number } | null = null;
+  let lastRun: { revision: number; runtimeRevision: number; at: number; headers: HTMLElement[] } | null = null;
+  let runtimeFault: { message: string; frame: Frame | null; revision: number; runtimeRevision: number } | null = null;
   const lamps: Record<Stage, { state: LampState; note: string }> = {
     check: { state: "warming", note: "" },
     compile: { state: "queued", note: "" },
@@ -197,7 +198,9 @@ export function startPlayground(app: HTMLElement): void {
     onChange(path, text) {
       if (!Object.hasOwn(project.files, path)) return;
       project.edit(path, text);
-      afterEdit();
+      const affectsCompiler = isCompilerSourcePath(path);
+      const affectsRuntime = affectsCompiler || path === BINDINGS;
+      afterEdit(affectsCompiler, affectsRuntime);
       scheduleFiles();
     },
     onCursor(path, line, column) {
@@ -431,11 +434,11 @@ export function startPlayground(app: HTMLElement): void {
     // Hosts that print no line numbers name only the file; open it without inventing a line.
     if (frame.line !== null) editor.reveal(frame.path, frame.line);
   }
-  function afterEdit() {
+  function afterEdit(affectsCompiler = true, affectsRuntime = true) {
     forgetLink();
     renderReset();
-    markStale();
-    scheduleCheck();
+    if (affectsCompiler || affectsRuntime) markStale();
+    if (affectsCompiler) scheduleCheck();
   }
 
   function afterStructureChange() {
@@ -907,7 +910,7 @@ export function startPlayground(app: HTMLElement): void {
   /** Labels output, Problems and Inspect from an earlier revision as stale. */
   function markStale() {
     renderInspectStale();
-    if (!lastRun || lastRun.revision === project.revision) return;
+    if (!lastRun || lastRun.runtimeRevision === project.runtimeRevision) return;
     const stale = `${copy.output.header("main")} · ${copy.output.stale(formatAgo(performance.now() - lastRun.at))}`;
     for (const header of lastRun.headers) header.textContent = stale;
     renderProblems();
@@ -925,6 +928,7 @@ export function startPlayground(app: HTMLElement): void {
     // Everything the run needs comes from one snapshot, whatever is edited meanwhile.
     const snapshot = project.project();
     let revision = project.revision;
+    const runtimeRevision = project.runtimeRevision;
     let build: Build | null = null;
 
     if (tier2 !== "ready") {
@@ -1059,7 +1063,7 @@ export function startPlayground(app: HTMLElement): void {
       setLamp("link", "ready", `${Math.round(build.ms.link)} ms`);
     }
     runStarted = performance.now();
-    lastRun = { revision, at: runStarted, headers };
+    lastRun = { revision, runtimeRevision, at: runStarted, headers };
     previewHost.replaceChildren();
     previewLive = frame;
     renderPreviewEmpty();
@@ -1071,7 +1075,7 @@ export function startPlayground(app: HTMLElement): void {
       preview: previewHost,
       stdin,
       onEvent: (event) => {
-        if (epoch === runEpoch) onRunEvent(event, build, revision, cold);
+        if (epoch === runEpoch) onRunEvent(event, build, revision, runtimeRevision, cold);
       },
     });
     markStale();
@@ -1092,7 +1096,7 @@ export function startPlayground(app: HTMLElement): void {
     renderPreviewEmpty();
   }
 
-  function onRunEvent(event: RunEvent, build: Build, revision: number, cold: boolean) {
+  function onRunEvent(event: RunEvent, build: Build, revision: number, runtimeRevision: number, cold: boolean) {
     switch (event.type) {
       case "stream":
         for (const term of runTerminals) term.stream(event.channel, event.bytes);
@@ -1123,12 +1127,12 @@ export function startPlayground(app: HTMLElement): void {
         renderStatus(copy.output.chipFailed, "err");
         return;
       case "result":
-        void showResult(event, build, revision, cold);
+        void showResult(event, build, revision, runtimeRevision, cold);
         return;
     }
   }
 
-  async function showResult(event: Extract<RunEvent, { type: "result" }>, build: Build, revision: number, cold: boolean) {
+  async function showResult(event: Extract<RunEvent, { type: "result" }>, build: Build, revision: number, runtimeRevision: number, cold: boolean) {
     const epoch = runEpoch;
     const runMs = performance.now() - runStarted;
     const frame = runTerminals.includes(previewConsole);
@@ -1155,7 +1159,7 @@ export function startPlayground(app: HTMLElement): void {
     renderReceipt(receipt, build, runMs, cold);
     if (event.kind === "failed") {
       const location = faultLocation(message, trace, traceHooks.sources());
-      runtimeFault = { message, frame: location, revision };
+      runtimeFault = { message, frame: location, revision, runtimeRevision };
       if (location?.line != null) editor.setRuntimeMark(location.path, location.line, message);
       renderStatus(copy.output.chipFailed, "err");
     } else {
@@ -1239,7 +1243,7 @@ export function startPlayground(app: HTMLElement): void {
     }
     if (runtimeFault) {
       const fault = runtimeFault;
-      const stale = fault.revision !== project.revision;
+      const stale = fault.runtimeRevision !== project.runtimeRevision;
       const where = fault.frame ? (fault.frame.line === null ? fault.frame.path : `${fault.frame.path}:${fault.frame.line}`) : "";
       const row = el(
         "li",
@@ -1369,11 +1373,13 @@ export function startPlayground(app: HTMLElement): void {
   async function download() {
     if (!engine) return;
     try {
-      // The zip pairs an image with the exact sources it was built from.
-      let built = lastBuilt?.revision === project.revision ? lastBuilt : null;
+      // The zip pairs an image with the current sources matching its compiled revision.
+      const snapshot = project.project();
+      let built = lastBuilt?.revision === project.revision
+        ? { revision: lastBuilt.revision, project: snapshot, build: lastBuilt.build }
+        : null;
       if (!built) {
         if (tier1 !== "ready") return;
-        const snapshot = project.project();
         const revision = await ensureSynced();
         const cached = await engine.request("cachedBuild", null, revision).catch(() => null);
         if (cached) {

@@ -9,16 +9,18 @@
  *
  * Environment fallback: `TITAN_CUI_DIR` when `--cui-dir` is omitted.
  *
- * Discovery policy (`P4D-10`):
+ * Discovery policy (`P4D-10`, editable playground READMEs):
  *   - Walks `<cui-dir>/examples/<slug>/` dynamically for each curated slug.
+ *   - Syncs eligible browser-target `.titan` sources AND the required root
+ *     `README.md` (`relPrefix === "" && entry.name === "README.md"`).
  *   - Explicitly accounts for excluded upstream paths:
  *       * `<slug>/tests/**` (example test suites)
  *       * `orbital-hud/hud_main.browser.titan` (separate custom-WebGL2 HUD entry, Q3)
  *       * non-browser target variants (`*.native|linux|darwin|windows.titan`)
  *     (`examples/web/**` lives outside `<slug>/` and is not synced.)
- *   - Fails closed on symlinks, mis-cased/stacked target labels, or unexpected
- *     non-`.titan` files inside `<slug>/` so new upstream files are never
- *     silently dropped.
+ *   - Fails closed on symlinks, mis-cased/stacked target labels, missing root
+ *     `README.md`, or any other unexpected non-`.titan` file inside `<slug>/`
+ *     so new upstream files are never silently dropped.
  *   - `--check` compares normalized POSIX relative paths and exact bytes with
  *     zero missing files, zero extra files, and zero diffs (no durable hashes).
  *   - Write mode refuses to overwrite uncommitted local changes in
@@ -68,7 +70,7 @@ function classifyTitanFilename(basename) {
   return { logical: `${base}.titan`, label: lower };
 }
 
-/** Dynamically discovers all eligible browser-target `.titan` sources under `<cuiDir>/examples/<slug>/`. */
+/** Dynamically discovers all eligible browser-target `.titan` sources and required root `README.md` under `<cuiDir>/examples/<slug>/`. */
 export function discoverUpstreamExamples(cuiDir) {
   const examplesRoot = path.join(path.resolve(cuiDir), "examples");
   if (!fs.statSync(examplesRoot, { throwIfNoEntry: false })?.isDirectory()) {
@@ -84,6 +86,7 @@ export function discoverUpstreamExamples(cuiDir) {
       fail(`missing curated upstream example directory: ${slugRoot}`);
     }
     let hasEntry = false;
+    let hasReadme = false;
 
     const walk = (absDir, relPrefix) => {
       const entries = fs.readdirSync(absDir, { withFileTypes: true })
@@ -111,6 +114,11 @@ export function discoverUpstreamExamples(cuiDir) {
           excluded.push(rel);
           continue;
         }
+        if (relPrefix === "" && entry.name === "README.md") {
+          hasReadme = true;
+          files.set(rel, fs.readFileSync(abs));
+          continue;
+        }
         const classified = classifyTitanFilename(entry.name);
         if (!classified) {
           fail(`unexpected non-.titan file in upstream example (account for or remove it): ${rel}`);
@@ -129,6 +137,9 @@ export function discoverUpstreamExamples(cuiDir) {
     walk(slugRoot, "");
     if (!hasEntry) {
       fail(`upstream example '${slug}' is missing main.titan (or main.browser.titan)`);
+    }
+    if (!hasReadme) {
+      fail(`upstream example '${slug}' is missing root README.md`);
     }
   }
 

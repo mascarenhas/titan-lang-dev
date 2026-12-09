@@ -1,9 +1,10 @@
 // The editable project: files, preview mode, revision, per-example local
 // persistence of user edits, dirty tracking, and Reset support.
-import { compilerSources, hasDtsFiles, isDtsPath, isPreviewMode, projectProblem } from "../engine";
+import { compilerSources, hasDtsFiles, isCompilerSourcePath, isDtsPath, isPreviewMode, isTitanPath, projectProblem } from "../engine";
 import type { BundleStorageProfile, ExampleDefinition, Files, PreviewMode, Project } from "../types";
 
 export const ENTRY = "main.titan";
+export const README = "README.md";
 export const BINDINGS = "bindings.js";
 export const BINDINGS_TEMPLATE = "export default function createBindings(host) {\n  return {};\n}\n";
 
@@ -143,9 +144,10 @@ export class ProjectStore {
   files: Files;
   previewMode: PreviewMode;
   origin: Origin;
-  /** Snapshot identity, unique in this page; the compiler echoes it so late replies can be discarded. */
+  /** Compiler snapshot identity, unique in this page; the compiler echoes it so late replies can be discarded. */
   revision = nextRevision();
-  /** Whether anything differs from the base example (or was edited from a shared link). */
+  /** Runtime snapshot identity; advances on compiler edits, structural file changes, and `bindings.js` edits. */
+  runtimeRevision = nextRevision();
   changed = false;
   /** Files whose text differs from the base example (or changed in a custom project). */
   readonly dirty = new Set<string>();
@@ -282,9 +284,20 @@ export class ProjectStore {
     this.activeFile = path;
     if (this.changed) this.scheduleSave();
   }
-  /** Project files in display order: entry first, then .titan modules, then .d.ts declarations, then bindings.js. */
+  /** Project files in display order: entry, README.md, other .titan modules, .d.ts declarations, bindings.js, then other files. */
   paths(): string[] {
-    const rank = (path: string) => (path === ENTRY ? 0 : path === BINDINGS ? 3 : isDtsPath(path) ? 2 : 1);
+    const rank = (path: string) =>
+      path === ENTRY
+        ? 0
+        : path === README
+          ? 1
+          : isTitanPath(path)
+            ? 2
+            : isDtsPath(path)
+              ? 3
+              : path === BINDINGS
+                ? 4
+                : 5;
     return Object.keys(this.files).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
   }
 
@@ -313,7 +326,9 @@ export class ProjectStore {
     if (this.files[path] === text) return;
     this.files[path] = text;
     if (!this.baseFiles) this.dirty.add(path);
-    this.touch(true);
+    const affectsCompiler = isCompilerSourcePath(path);
+    const affectsRuntime = affectsCompiler || path === BINDINGS;
+    this.touch(true, affectsCompiler, affectsRuntime);
   }
 
   add(path: string, text: string): void {
@@ -349,8 +364,9 @@ export class ProjectStore {
     this.changed = filesDifferFromBase(this.files, this.previewMode, this.baseFiles, this.basePreviewMode);
   }
 
-  private touch(debounce: boolean): void {
-    this.revision = nextRevision();
+  private touch(debounce: boolean, bumpCompiler = true, bumpRuntime = true): void {
+    if (bumpCompiler) this.revision = nextRevision();
+    if (bumpCompiler || bumpRuntime) this.runtimeRevision = nextRevision();
     if (this.baseFiles && this.basePreviewMode) {
       this.recomputeDiff();
     } else {
