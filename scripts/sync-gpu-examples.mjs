@@ -33,17 +33,25 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 export const GPU_EXAMPLES = Object.freeze([
-  Object.freeze({ upstream: "gravity-assist", slug: "gravity-assist-gpu" }),
+  Object.freeze({ upstream: "gravity-assist", slug: "gravity-assist-gpu", sourceSubdir: "" }),
+  Object.freeze({ upstream: "arcane-library", slug: "arcane-library", sourceSubdir: "src" }),
 ]);
 
 const NON_BROWSER_LABELS = new Set(["native", "linux", "darwin", "windows"]);
 const ALL_TARGET_LABELS = new Set(["browser", ...NON_BROWSER_LABELS]);
+const EXCLUDED_DIRS = new Set([
+  "arcane-library/assets",
+  "arcane-library/tools",
+  "arcane-library/web",
+]);
 const EXCLUDED_FILES = new Set([
   "gravity-assist/host.html",
   "gravity-assist/host.mjs",
   "gravity-assist/verify-gravity.mjs",
+  "arcane-library/build-browser.sh",
+  "arcane-library/build-native.sh",
+  "arcane-library/lint.sh",
 ]);
-
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_DEST_DIR = path.join(ROOT, "src/playground/examples/gpu");
 
@@ -78,7 +86,7 @@ export function discoverUpstreamExamples(gpuDir) {
   const files = new Map();
   const excluded = [];
 
-  for (const { upstream, slug } of GPU_EXAMPLES) {
+  for (const { upstream, slug, sourceSubdir } of GPU_EXAMPLES) {
     const slugRoot = path.join(examplesRoot, upstream);
     if (!fs.statSync(slugRoot, { throwIfNoEntry: false })?.isDirectory()) {
       fail(`missing curated upstream example directory: ${slugRoot}`);
@@ -86,6 +94,7 @@ export function discoverUpstreamExamples(gpuDir) {
     let hasEntry = false;
     let hasReadme = false;
 
+    const srcPrefix = sourceSubdir ? `${sourceSubdir}/` : "";
     const walk = (absDir, relPrefix) => {
       const entries = fs.readdirSync(absDir, { withFileTypes: true })
         .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -93,13 +102,12 @@ export function discoverUpstreamExamples(gpuDir) {
         const abs = path.join(absDir, entry.name);
         const relInsideSlug = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         const upstreamRel = `${upstream}/${relInsideSlug}`;
-        const destRel = `${slug}/${relInsideSlug}`;
 
         if (entry.isSymbolicLink()) {
           fail(`unexpected symlink in upstream example: ${upstreamRel}`);
         }
         if (entry.isDirectory()) {
-          if (relPrefix === "" && entry.name === "tests") {
+          if ((relPrefix === "" && entry.name === "tests") || EXCLUDED_DIRS.has(upstreamRel)) {
             excluded.push(`${upstreamRel}/`);
             continue;
           }
@@ -115,9 +123,14 @@ export function discoverUpstreamExamples(gpuDir) {
         }
         if (relPrefix === "" && entry.name === "README.md") {
           hasReadme = true;
-          files.set(destRel, fs.readFileSync(abs));
+          files.set(`${slug}/README.md`, fs.readFileSync(abs));
           continue;
         }
+        if (srcPrefix && !relInsideSlug.startsWith(srcPrefix)) {
+          fail(`unexpected file outside '${sourceSubdir}/' in upstream example: ${upstreamRel}`);
+        }
+        const destInsideSlug = srcPrefix ? relInsideSlug.slice(srcPrefix.length) : relInsideSlug;
+        const destRel = `${slug}/${destInsideSlug}`;
         const classified = classifyTitanFilename(entry.name);
         if (!classified) {
           fail(`unexpected non-.titan file in upstream example (account for or remove it): ${upstreamRel}`);
@@ -126,7 +139,7 @@ export function discoverUpstreamExamples(gpuDir) {
           excluded.push(upstreamRel);
           continue;
         }
-        if (relPrefix === "" && classified.logical === "main.titan") {
+        if (destInsideSlug === "main.titan" || (destInsideSlug.indexOf("/") === -1 && classified.logical === "main.titan")) {
           hasEntry = true;
         }
         files.set(destRel, fs.readFileSync(abs));

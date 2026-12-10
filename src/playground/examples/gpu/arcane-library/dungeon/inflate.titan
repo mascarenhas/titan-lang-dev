@@ -1,0 +1,276 @@
+--- Pure-Titan decoders for data embedded in source: base64 and raw DEFLATE (RFC 1951), so the
+-- example's atlas needs no file system, image library or JavaScript on either target.
+-- The DEFLATE decoder follows zlib's `puff.c`: canonical Huffman codes decoded a bit at a time,
+-- a 32 KiB window, output gathered in chunks.
+-- @module dungeon.inflate
+local strings = import "string"
+
+local const ALPHABET: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+-- Base64 digit of each byte value + 1 (-1: not a digit).
+local digits: {integer} = {}
+
+-- `string.char` takes at most 200 arguments (the variadic limit).
+local const CHUNK: integer = 200
+
+-- Collects output bytes and turns them into strings CHUNK at a time.
+local record Sink
+  local const writer: strings.StringWriter
+  local const batch: {integer}
+  local count: integer
+end
+
+local function new_sink(): Sink
+  const batch: {integer} = {}
+  for i = 1, CHUNK do batch[i] = 0 end
+  return Sink { writer = strings.writer(), batch = batch, count = 0 }
+end
+
+local function Sink:flush()
+  if self.count == 0 then return end
+  self.writer:write(strings.char(...self.batch[1, self.count]))
+  self.count = 0
+end
+
+local function Sink:put(b: integer)
+  const n = self.count + 1
+  self.batch[n] = b
+  self.count = n
+  if n == CHUNK then self:flush() end
+end
+
+local function Sink:drain(): string
+  self:flush()
+  return self.writer:drain()
+end
+
+--- Decodes base64 `text` (standard alphabet, optional `=` padding, no whitespace).
+function base64(text: string): string
+  const out = new_sink()
+  local acc, bits = 0, 0
+  for i = 1, #text do
+    const c: integer = strings.byte(text, i) or 0
+    if c == 61 then break end -- '='
+    const d = digits[c + 1] or -1
+    if d < 0 then raise "dungeon.inflate.base64: invalid character at " .. i end
+    acc = (acc << 6) | d
+    bits = bits + 6
+    if bits >= 8 then
+      bits = bits - 8
+      out:put((acc >> bits) & 0xFF)
+    end
+  end
+  return out:drain()
+end
+
+--- Joins and decodes base64 chunks.
+function base64_chunks(chunks: const? {string}): string
+  const parts = strings.writer()
+  for i = 1, #chunks do parts:write(chunks[i]) end
+  return base64(parts:drain())
+end
+
+-- DEFLATE ---------------------------------------------------------------------------------
+
+local const WINDOW: integer = 32768
+
+local record Inflater
+  local const data: string
+  local pos: integer
+  local bitbuf: integer
+  local bitcnt: integer
+  local const window: {integer}
+  local written: integer
+  local const out: Sink
+  local const limit: integer
+end
+
+-- A canonical Huffman code: `counts[len + 1]` codes of each length, symbols by code.
+local record Huffman
+  local const counts: {integer}
+  local const symbols: {integer}
+end
+
+local const LENGTH_BASE: const {integer} = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+                                              67, 83, 99, 115, 131, 163, 195, 227, 258 }
+local const LENGTH_EXTRA: const {integer} = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4,
+                                               5, 5, 5, 5, 0 }
+local const DIST_BASE: const {integer} = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513,
+                                            769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 }
+local const DIST_EXTRA: const {integer} = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10,
+                                             11, 11, 12, 12, 13, 13 }
+local const ORDER: const {integer} = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }
+
+local function fail(message: string)
+  raise "dungeon.inflate: " .. message
+end
+
+local function Inflater:bits(n: integer): integer
+  while self.bitcnt < n do
+    if self.pos > #self.data then fail("input ends early") end
+    const b: integer = strings.byte(self.data, self.pos) or 0
+    self.pos = self.pos + 1
+    self.bitbuf = self.bitbuf | (b << self.bitcnt)
+    self.bitcnt = self.bitcnt + 8
+  end
+  const v = self.bitbuf & ((1 << n) - 1)
+  self.bitbuf = self.bitbuf >> n
+  self.bitcnt = self.bitcnt - n
+  return v
+end
+
+local function Inflater:emit(b: integer)
+  if self.written >= self.limit then fail("output larger than expected") end
+  self.window[(self.written & (WINDOW - 1)) + 1] = b
+  self.written = self.written + 1
+  self.out:put(b)
+end
+
+-- `lengths[first + 1 .. first + n]` are the code lengths of symbols 0 .. n - 1.
+local function build(lengths: {integer}, first: integer, n: integer): Huffman
+  const counts: {integer} = {}
+  for i = 1, 16 do counts[i] = 0 end
+  for s = 1, n do
+    const len = lengths[first + s]
+    counts[len + 1] = counts[len + 1] + 1
+  end
+  counts[1] = 0
+  const offsets: {integer} = { 0 }
+  for len = 1, 14 do offsets[len + 1] = offsets[len] + counts[len + 1] end
+  const symbols: {integer} = {}
+  for s = 1, n do
+    const len = lengths[first + s]
+    if len ~= 0 then
+      offsets[len] = offsets[len] + 1
+      symbols[offsets[len]] = s - 1
+    end
+  end
+  return Huffman { counts = counts, symbols = symbols }
+end
+
+local function Inflater:decode(h: Huffman): integer
+  local code, first, index = 0, 0, 0
+  for len = 1, 15 do
+    code = code | self:bits(1)
+    const count = h.counts[len + 1]
+    if code - count < first then return h.symbols[index + (code - first) + 1] end
+    index = index + count
+    first = (first + count) << 1
+    code = code << 1
+  end
+  fail("invalid Huffman code")
+  return 0
+end
+
+local function Inflater:codes(lengths: Huffman, distances: Huffman)
+  while true do
+    const sym = self:decode(lengths)
+    if sym < 256 then
+      self:emit(sym)
+    elseif sym == 256 then
+      return
+    else
+      const li = sym - 257 + 1
+      if li > 29 then fail("invalid length symbol") end
+      const len = LENGTH_BASE[li] + self:bits(LENGTH_EXTRA[li])
+      const di = self:decode(distances) + 1
+      if di > 30 then fail("invalid distance symbol") end
+      const dist = DIST_BASE[di] + self:bits(DIST_EXTRA[di])
+      if dist > self.written then fail("distance before the start") end
+      for _ = 1, len do
+        self:emit(self.window[((self.written - dist) & (WINDOW - 1)) + 1])
+      end
+    end
+  end
+end
+
+local function Inflater:stored()
+  self.bitbuf = 0
+  self.bitcnt = 0
+  if self.pos + 3 > #self.data then fail("input ends early") end
+  const a, b, c, d = strings.byte(self.data, self.pos, self.pos + 3)
+  self.pos = self.pos + 4
+  const len = (a or 0) | ((b or 0) << 8)
+  if len ~= ((~((c or 0) | ((d or 0) << 8))) & 0xFFFF) then fail("stored block length mismatch") end
+  if self.pos + len - 1 > #self.data then fail("input ends early") end
+  for i = 0, len - 1 do self:emit(strings.byte(self.data, self.pos + i) or 0) end
+  self.pos = self.pos + len
+end
+
+local function Inflater:fixed()
+  const lengths: {integer} = {}
+  for s = 0, 287 do
+    local len = 8
+    if s >= 144 and s < 256 then len = 9 elseif s >= 256 and s < 280 then len = 7 end
+    lengths[s + 1] = len
+  end
+  for s = 0, 29 do lengths[288 + s + 1] = 5 end
+  self:codes(build(lengths, 0, 288), build(lengths, 288, 30))
+end
+
+local function Inflater:dynamic()
+  const nlen = self:bits(5) + 257
+  const ndist = self:bits(5) + 1
+  const ncode = self:bits(4) + 4
+  if nlen > 286 or ndist > 30 then fail("bad counts") end
+  const lengths: {integer} = {}
+  for i = 1, 320 do lengths[i] = 0 end
+  for i = 1, ncode do lengths[ORDER[i] + 1] = self:bits(3) end
+  const lencode = build(lengths, 0, 19)
+  local index = 0
+  while index < nlen + ndist do
+    const sym = self:decode(lencode)
+    if sym < 16 then
+      index = index + 1
+      lengths[index] = sym
+    else
+      local len = 0
+      local rep = 0
+      if sym == 16 then
+        if index == 0 then fail("repeat with no previous length") end
+        len = lengths[index]
+        rep = 3 + self:bits(2)
+      elseif sym == 17 then
+        rep = 3 + self:bits(3)
+      else
+        rep = 11 + self:bits(7)
+      end
+      if index + rep > nlen + ndist then fail("too many lengths") end
+      for _ = 1, rep do
+        index = index + 1
+        lengths[index] = len
+      end
+    end
+  end
+  if lengths[257] == 0 then fail("no end-of-block code") end
+  self:codes(build(lengths, 0, nlen), build(lengths, nlen, ndist))
+end
+
+--- Inflates raw DEFLATE `data` (no zlib or gzip header) into exactly `size` bytes.
+function inflate(data: string, size: integer): string
+  const window: {integer} = {}
+  for i = 1, WINDOW do window[i] = 0 end
+  const z = Inflater { data = data, pos = 1, bitbuf = 0, bitcnt = 0, window = window, written = 0,
+                       out = new_sink(), limit = size }
+  local last = 0
+  repeat
+    last = z:bits(1)
+    const kind = z:bits(2)
+    if kind == 0 then
+      z:stored()
+    elseif kind == 1 then
+      z:fixed()
+    elseif kind == 2 then
+      z:dynamic()
+    else
+      fail("invalid block type")
+    end
+  until last == 1
+  if z.written ~= size then fail("output has " .. z.written .. " bytes, expected " .. size) end
+  return z.out:drain()
+end
+
+do
+  for i = 1, 256 do digits[i] = -1 end
+  for i = 1, #ALPHABET do digits[(strings.byte(ALPHABET, i) or 0) + 1] = i - 1 end
+end

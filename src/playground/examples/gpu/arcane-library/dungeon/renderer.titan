@@ -1,0 +1,792 @@
+--- The live renderer. Nothing is pre-rendered: every frame it depth-sorts and batches every
+-- visible floor tile, carpet, wall piece, prop and the explorer's current animation frame into
+-- one dynamic vertex buffer, and draws the lighting from scratch:
+--
+-- 1. **World lightmap** (`Target`, top-down, 48 texels per tile): cleared to the ambient
+--    color; every light's visibility polygon is drawn as an indexed triangle fan with a radial
+--    falloff and warm flicker, blended additively. Walls and tall props bound the polygons, so
+--    shadows have hard edges.
+-- 2. **Screen light buffer** (`Target` the size of the viewport): the same sprite batch, drawn
+--    with a shader that writes, for each visible texel, the lightmap value at the ground point
+--    under it (floors: the texel's own ground point; upright sprites: their base line).
+-- 3. **Picture** (the viewport's opaque target): the sprite batch with its own colors (premultiplied
+--    over), then the light buffer multiplied over it (`gpu.BLEND_MULTIPLY`), then additive flame
+--    halos, then the optional sightline overlay (lines).
+--
+-- Walls, columns and tall props in front of the explorer fade per tile (cutaway) but still
+-- block light, because the visibility polygons ignore fading.
+-- @module dungeon.renderer
+local gpu = import "gpu"
+local gbatch = import "gpu.batch"
+local math = import "math"
+local iteration = import "iteration"
+local atlas = import "dungeon.atlas"
+local map = import "dungeon.map"
+local sight = import "dungeon.sight"
+local explorer = import "dungeon.explorer"
+
+-- Limits of the dynamic buffers.
+local const MAX_QUADS: integer = 2048
+local const SPRITE_FLOATS: integer = 7
+local const LIGHT_FLOATS: integer = 8
+local const MAX_LIGHT_VERTICES: integer = 16384
+local const MAX_LIGHT_INDICES: integer = 49152
+local const GLOW_FLOATS: integer = 7
+local const MAX_GLOWS: integer = 64
+local const LINE_FLOATS: integer = 6
+local const MAX_LINE_VERTICES: integer = 8192
+--- Lightmap texels per tile.
+const LIGHTMAP_TEXELS: integer = 48
+--- Opacity of a wall piece cut away in front of the explorer.
+const CUTAWAY_ALPHA: float = 0.28
+
+-- The per-frame uniform block: u_view = iso-plane center (x, y) and clip units per iso pixel
+-- (x, y); u_world = 1 / map width, 1 / map height (tiles), time, unused.
+local const VIEW: gpu.UniformLayout = gpu.uniform_block("View", { gpu.field("u_view", gpu.UNIFORM_VEC4),
+                                                                  gpu.field("u_world", gpu.UNIFORM_VEC4) })
+local const VIEW_BLOCK: string = VIEW.glsl
+
+local const SPRITE_VS: string = VIEW_BLOCK .. [[
+in vec2 a_pos;
+in vec2 a_uv;
+in vec2 a_ground;
+in float a_alpha;
+out vec2 v_uv;
+out vec2 v_light;
+out float v_alpha;
+void main() {
+  v_uv = a_uv;
+  v_light = a_ground * u_world.xy;
+  v_alpha = a_alpha;
+  gl_Position = vec4((a_pos - u_view.xy) * u_view.zw, 0.0, 1.0);
+}
+]]
+
+local const ALBEDO_FS: string = [[
+uniform sampler2D u_atlas;
+in vec2 v_uv;
+in vec2 v_light;
+in float v_alpha;
+out vec4 frag;
+void main() {
+  frag = texture(u_atlas, v_uv) * v_alpha;
+}
+]]
+
+local const LIGHT_FS: string = [[
+uniform sampler2D u_atlas;
+uniform sampler2D u_lightmap;
+in vec2 v_uv;
+in vec2 v_light;
+in float v_alpha;
+out vec4 frag;
+void main() {
+  float a = texture(u_atlas, v_uv).a * v_alpha;
+  frag = vec4(texture(u_lightmap, v_light).rgb * a, a);
+}
+]]
+
+local const FULLSCREEN_VS: string = [[
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+]]
+
+local const COMPOSITE_FS: string = [[
+uniform sampler2D u_light;
+out vec4 frag;
+void main() {
+  frag = vec4(texelFetch(u_light, ivec2(gl_FragCoord.xy), 0).rgb, 1.0);
+}
+]]
+
+local const LIGHTMAP_VS: string = VIEW_BLOCK .. [[
+in vec2 a_pos;
+in vec2 a_center;
+in vec3 a_color;
+in float a_radius;
+out vec2 v_pos;
+out vec2 v_center;
+out vec3 v_color;
+out float v_radius;
+void main() {
+  v_pos = a_pos;
+  v_center = a_center;
+  v_color = a_color;
+  v_radius = a_radius;
+  gl_Position = vec4(a_pos * u_world.xy * 2.0 - 1.0, 0.0, 1.0);
+}
+]]
+
+local const LIGHTMAP_FS: string = [[
+in vec2 v_pos;
+in vec2 v_center;
+in vec3 v_color;
+in float v_radius;
+out vec4 frag;
+void main() {
+  float d = length(v_pos - v_center) / v_radius;
+  float f = clamp(1.0 - d, 0.0, 1.0);
+  frag = vec4(v_color * (f * (2.0 - f)), 1.0);
+}
+]]
+
+local const GLOW_VS: string = VIEW_BLOCK .. [[
+in vec2 a_pos;
+in vec2 a_local;
+in vec3 a_color;
+out vec2 v_local;
+out vec3 v_color;
+void main() {
+  v_local = a_local;
+  v_color = a_color;
+  gl_Position = vec4((a_pos - u_view.xy) * u_view.zw, 0.0, 1.0);
+}
+]]
+
+local const GLOW_FS: string = [[
+in vec2 v_local;
+in vec3 v_color;
+out vec4 frag;
+void main() {
+  float r2 = dot(v_local, v_local);
+  float f = exp(-r2 * 4.0) * clamp(1.0 - r2, 0.0, 1.0);
+  frag = vec4(v_color * f, 1.0);
+}
+]]
+
+local const LINE_VS: string = VIEW_BLOCK .. [[
+in vec2 a_pos;
+in vec4 a_color;
+out vec4 v_color;
+void main() {
+  v_color = a_color;
+  gl_Position = vec4((a_pos - u_view.xy) * u_view.zw, 0.0, 1.0);
+}
+]]
+
+local const LINE_FS: string = [[
+in vec4 v_color;
+out vec4 frag;
+void main() {
+  frag = v_color;
+}
+]]
+
+--- What one frame shows (set by the UI).
+record Frame
+  --- Iso-plane point at the viewport's center (atlas level-0 pixels).
+  const cam_x: float
+  const cam_y: float
+  --- 1.0: a tile is 64 screen pixels wide.
+  const zoom: float
+  --- Ambient light level, 0 .. 1 (squared, so the low end is finely adjustable).
+  const ambient: float
+  --- Lantern reach, tiles.
+  const lantern_radius: float
+  const cutaway: boolean
+  const debug: boolean
+  --- Multiply the lightmap in (false: unlit colors, for checking sprites).
+  const lighting: boolean
+  --- Seconds since start, and since the last frame.
+  const time: float
+  const dt: float
+end
+
+--- Counters of the last frame, for the overlay.
+record Stats
+  draw_calls: integer
+  quads: integer
+  floors: integer
+  pieces: integer
+  faded: integer
+  light_points: integer
+  level: integer
+  dropped_quads: integer
+  dropped_light_vertices: integer
+  dropped_glows: integer
+  dropped_lines: integer
+end
+
+-- A light's visibility polygon, kept between frames (static lights) or remade (the lantern).
+local record Fan
+  const points: {float}
+  count: integer
+end
+
+--- Everything drawn with one device.
+record Renderer
+  local const dev: gpu.Device
+  local const cat: atlas.Catalog
+  local const world: map.World
+  local const tex: atlas.Textures
+  local const linear: gpu.Sampler
+  local const nearest: gpu.Sampler
+  local const shaders: {gpu.Shader}
+  local const albedo: gpu.Pipeline
+  local const lighting: gpu.Pipeline
+  local const composite: gpu.Pipeline
+  local const lightfan: gpu.Pipeline
+  local const glow: gpu.Pipeline
+  local const lines: gpu.Pipeline
+  local const view: gpu.Buffer
+  local const sprites: gpu.Buffer
+  local const quad_indices: gpu.Buffer
+  local const fan_vertices: gpu.Buffer
+  local const fan_indices: gpu.Buffer
+  local const glow_vertices: gpu.Buffer
+  local const line_vertices: gpu.Buffer
+  local const lightmap_tex: gpu.Texture
+  local const lightmap: gpu.Target
+  local light_tex: gpu.Texture?
+  local light_target: gpu.Target?
+  -- CPU staging.
+  local const view_data: gpu.Floats
+  local const sprite_data: gpu.Floats
+  local const fan_data: gpu.Floats
+  local const fan_index_data: gpu.Indices
+  local const glow_data: gpu.Floats
+  local const line_data: gpu.Floats
+  local const scratch: sight.Scratch
+  local const fans: {Fan}
+  local const lantern: Fan
+  -- Per piece (same order as world.pieces): the base lines its columns are lit along.
+  local const left_spans: {Span}
+  local const right_spans: {Span}
+  local const splits: {float}
+  local closed: boolean
+  --- The last frame's counters.
+  const stats: Stats
+end
+
+local function sprite_layout(): gpu.VertexLayout
+  return gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_uv", gpu.ATTR_FLOAT2),
+                              gpu.attr("a_ground", gpu.ATTR_FLOAT2), gpu.attr("a_alpha", gpu.ATTR_FLOAT) })
+end
+
+--- Builds the renderer on `dev`: atlas levels from `pixels`, pipelines, buffers, the lightmap,
+-- and the static lights' visibility polygons.
+function new(dev: gpu.Device, cat: atlas.Catalog, pixels: atlas.Pixels, world: map.World): Renderer
+  const made: {gpu.Shader} = {}
+  local ok = false
+  const tex = atlas.upload(dev, pixels)
+  defer if not ok then tex:close() end
+  defer if not ok then
+    for i = 1, #made do made[i]:close() end
+  end
+  const shader = function(vs: string, fs: string): gpu.Shader
+    const s = dev:create_shader(vs, fs)
+    made[#made + 1] = s
+    return s
+  end
+  const view_block = { VIEW.block }
+  const sprite = sprite_layout()
+  const albedo = dev:create_pipeline { shader = shader(SPRITE_VS, ALBEDO_FS), vertices = sprite,
+                                       uniform_blocks = view_block, samplers = { "u_atlas" },
+                                       blend = gpu.BLEND_PREMULTIPLIED }
+  const lighting = dev:create_pipeline { shader = shader(SPRITE_VS, LIGHT_FS), vertices = sprite,
+                                         uniform_blocks = view_block, samplers = { "u_atlas", "u_lightmap" },
+                                         blend = gpu.BLEND_PREMULTIPLIED }
+  const composite = dev:create_pipeline { shader = shader(FULLSCREEN_VS, COMPOSITE_FS), samplers = { "u_light" },
+                                          blend = gpu.BLEND_MULTIPLY }
+  const lightfan = dev:create_pipeline {
+    shader = shader(LIGHTMAP_VS, LIGHTMAP_FS),
+    vertices = gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_center", gpu.ATTR_FLOAT2),
+                                    gpu.attr("a_color", gpu.ATTR_FLOAT3), gpu.attr("a_radius", gpu.ATTR_FLOAT) }),
+    uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE }
+  const glow = dev:create_pipeline {
+    shader = shader(GLOW_VS, GLOW_FS),
+    vertices = gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_local", gpu.ATTR_FLOAT2),
+                                    gpu.attr("a_color", gpu.ATTR_FLOAT3) }),
+    uniform_blocks = view_block, blend = gpu.BLEND_ADDITIVE }
+  const lines = dev:create_pipeline {
+    shader = shader(LINE_VS, LINE_FS),
+    vertices = gpu.vertex_layout({ gpu.attr("a_pos", gpu.ATTR_FLOAT2), gpu.attr("a_color", gpu.ATTR_FLOAT4) }),
+    uniform_blocks = view_block, blend = gpu.BLEND_ALPHA, topology = gpu.TOPOLOGY_LINES }
+  const quad_indices = dev:create_buffer(gpu.BUFFER_INDEX, MAX_QUADS * 6 * 4)
+  quad_indices:write_indices(0, gbatch.quad_indices(MAX_QUADS))
+  const lightmap_tex = dev:create_texture(world.width * LIGHTMAP_TEXELS, world.height * LIGHTMAP_TEXELS)
+  const r = Renderer {
+    dev = dev, cat = cat, world = world, tex = tex,
+    linear = dev:create_sampler(gpu.FILTER_LINEAR, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP),
+    nearest = dev:create_sampler(gpu.FILTER_NEAREST, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP),
+    shaders = made, albedo = albedo, lighting = lighting, composite = composite, lightfan = lightfan, glow = glow,
+    lines = lines,
+    view = dev:create_buffer(gpu.BUFFER_UNIFORM, VIEW.byte_size, true),
+    sprites = dev:create_buffer(gpu.BUFFER_VERTEX, MAX_QUADS * 4 * SPRITE_FLOATS * 4, true),
+    quad_indices = quad_indices,
+    fan_vertices = dev:create_buffer(gpu.BUFFER_VERTEX, MAX_LIGHT_VERTICES * LIGHT_FLOATS * 4, true),
+    fan_indices = dev:create_buffer(gpu.BUFFER_INDEX, MAX_LIGHT_INDICES * 4, true),
+    glow_vertices = dev:create_buffer(gpu.BUFFER_VERTEX, MAX_GLOWS * 6 * GLOW_FLOATS * 4, true),
+    line_vertices = dev:create_buffer(gpu.BUFFER_VERTEX, MAX_LINE_VERTICES * LINE_FLOATS * 4, true),
+    lightmap_tex = lightmap_tex, lightmap = dev:create_target(lightmap_tex, false, false),
+    light_tex = nil, light_target = nil,
+    view_data = VIEW:floats(), sprite_data = gpu.floats(MAX_QUADS * 4 * SPRITE_FLOATS),
+    fan_data = gpu.floats(MAX_LIGHT_VERTICES * LIGHT_FLOATS), fan_index_data = gpu.indices(MAX_LIGHT_INDICES),
+    glow_data = gpu.floats(MAX_GLOWS * 6 * GLOW_FLOATS), line_data = gpu.floats(MAX_LINE_VERTICES * LINE_FLOATS),
+    scratch = sight.scratch(), fans = {}, lantern = Fan { points = {}, count = 0 }, left_spans = {}, right_spans = {},
+    splits = {}, closed = false,
+    stats = Stats { draw_calls = 0, quads = 0, floors = 0, pieces = 0, faded = 0, light_points = 0, level = 1,
+                    dropped_quads = 0, dropped_light_vertices = 0, dropped_glows = 0, dropped_lines = 0 } }
+  for _, l in iteration.ipairs(world.lights) do
+    const f = Fan { points = {}, count = 0 }
+    f.count = sight.polygon(r.scratch, world.sight, l.x, l.y, l.radius, f.points)
+    r.fans[#r.fans + 1] = f
+  end
+  for i, p in iteration.ipairs(world.pieces) do
+    const a, b, split = piece_spans(p)
+    r.left_spans[i] = a
+    r.right_spans[i] = b
+    r.splits[i] = split
+  end
+  ok = true
+  return r
+end
+
+--- The device it draws with.
+function Renderer:device(): gpu.Device
+  return self.dev
+end
+
+--- Idempotent. (Closing the device also frees everything.)
+function Renderer:close()
+  if self.closed then return end
+  self.closed = true
+  const t? = self.light_target
+  if t ~= nil then t:close() end
+  const lt? = self.light_tex
+  if lt ~= nil then lt:close() end
+  self.lightmap:close()
+  self.lightmap_tex:close()
+  for _, b in iteration.ipairs({ self.view, self.sprites, self.quad_indices, self.fan_vertices, self.fan_indices,
+                                 self.glow_vertices, self.line_vertices }) do
+    b:close()
+  end
+  for _, p in iteration.ipairs({ self.albedo, self.lighting, self.composite, self.lightfan, self.glow, self.lines }) do
+    p:close()
+  end
+  for i = 1, #self.shaders do self.shaders[i]:close() end
+  self.linear:close()
+  self.nearest:close()
+  self.tex:close()
+end
+
+-- Sprite batch ------------------------------------------------------------------------------
+
+local record Batch
+  local const data: gpu.Floats
+  quads: integer
+  dropped: integer
+end
+
+local function Batch:vertex(i: integer, x: float, y: float, u: float, v: float, gx: float, gy: float, a: float)
+  self.data:set4(i, x, y, u, v)
+  self.data:set3(i + 4, gx, gy, a)
+end
+
+-- One axis-aligned quad: iso rectangle (x0, y0)-(x1, y1), texture rectangle, ground points of
+-- the top-left, top-right, bottom-right and bottom-left corners.
+local function Batch:quad(x0: float, y0: float, x1: float, y1: float, u0: float, v0: float, u1: float, v1: float,
+                          g1x: float, g1y: float, g2x: float, g2y: float, g3x: float, g3y: float, g4x: float,
+                          g4y: float, a: float)
+  if self.quads >= MAX_QUADS then
+    self.dropped = self.dropped + 1
+    return
+  end
+  const i = self.quads * 4 * SPRITE_FLOATS
+  self:vertex(i, x0, y0, u0, v0, g1x, g1y, a)
+  self:vertex(i + SPRITE_FLOATS, x1, y0, u1, v0, g2x, g2y, a)
+  self:vertex(i + 2 * SPRITE_FLOATS, x1, y1, u1, v1, g3x, g3y, a)
+  self:vertex(i + 3 * SPRITE_FLOATS, x0, y1, u0, v1, g4x, g4y, a)
+  self.quads = self.quads + 1
+end
+
+-- A flat sprite: every corner's ground point is the point under it.
+local function Batch:flat(s: atlas.Sprite, cx: integer, cy: integer)
+  const px, py = map.iso(cx * 1.0, cy * 1.0)
+  const x0, y0 = px + s.ox, py + s.oy
+  const x1, y1 = x0 + s.w, y0 + s.h
+  const ax, ay = map.ground(x0, y0)
+  const bx, by = map.ground(x1, y0)
+  const cx2, cy2 = map.ground(x1, y1)
+  const dx, dy = map.ground(x0, y1)
+  self:quad(x0, y0, x1, y1, s.u0, s.v0, s.u1, s.v1, ax, ay, bx, by, cx2, cy2, dx, dy, 1.0)
+end
+
+-- Ground mapping of an upright sprite's columns: iso x -> ground point along segment A -> B
+-- (by iso x), offset by (nx, ny).
+local record Span
+  const ax: float
+  const ay: float
+  const bx: float
+  const by: float
+  const nx: float
+  const ny: float
+end
+
+local function Span:at(x: float): (float, float)
+  const xa = (self.ax - self.ay) * map.HALF_W
+  const xb = (self.bx - self.by) * map.HALF_W
+  local t = 0.0
+  -- Clamped: where pieces overlap past a corner, their columns stay lit like the corner.
+  if xb ~= xa then t = math.max(0.0, math.min(1.0, (x - xa) / (xb - xa))) end
+  return self.ax + (self.bx - self.ax) * t + self.nx, self.ay + (self.by - self.ay) * t + self.ny
+end
+
+local function Batch:upright_part(s: atlas.Sprite, left: float, top: float, x0: float, x1: float, span: Span, a: float)
+  if x1 <= x0 then return end
+  const ua = s.u0 + (s.u1 - s.u0) * ((x0 - left) / s.w)
+  const ub = s.u0 + (s.u1 - s.u0) * ((x1 - left) / s.w)
+  const gax, gay = span:at(x0)
+  const gbx, gby = span:at(x1)
+  self:quad(x0, top, x1, top + s.h, ua, s.v0, ub, s.v1, gax, gay, gbx, gby, gbx, gby, gax, gay, a)
+end
+
+-- An upright sprite whose columns left of `split` map through `left_span`, the rest through
+-- `right_span`.
+local function Batch:upright(s: atlas.Sprite, px: float, py: float, left_span: Span, right_span: Span, split: float,
+                             a: float)
+  const left, top = px + s.ox, py + s.oy
+  const right = left + s.w
+  const mid = math.max(left, math.min(right, split))
+  self:upright_part(s, left, top, left, mid, left_span, a)
+  self:upright_part(s, left, top, mid, right, right_span, a)
+end
+
+local const EDGE: float = 0.1
+
+local function span(ax: float, ay: float, bx: float, by: float, nx: float, ny: float): Span
+  return Span { ax = ax, ay = ay, bx = bx, by = by, nx = nx, ny = ny }
+end
+
+-- The base line along which a piece's columns are lit.
+local function piece_spans(p: map.Piece): (Span, Span, float)
+  const x, y = p.x * 1.0, p.y * 1.0
+  const s_span = span(x - 0.5, y - 0.5, x + 0.5, y - 0.5, 0.0, EDGE)
+  const e_span = span(x - 0.5, y + 0.5, x - 0.5, y - 0.5, EDGE, 0.0)
+  const n_span = span(x - 0.5, y + 0.5, x + 0.5, y + 0.5, 0.0, -EDGE)
+  const w_span = span(x + 0.5, y + 0.5, x + 0.5, y - 0.5, -EDGE, 0.0)
+  const k = p.kind
+  const far = 1.0e9
+  if k == map.SIDE_S then return s_span, s_span, far end
+  if k == map.SIDE_E then return e_span, e_span, far end
+  if k == map.SIDE_N then return n_span, n_span, far end
+  if k == map.SIDE_W then return w_span, w_span, far end
+  if k == map.CORNER_S then return e_span, s_span, (x - y) * map.HALF_W end
+  if k == map.CORNER_N then return n_span, w_span, (x - y) * map.HALF_W end
+  if k == map.COLUMN_TOP then
+    const c = span(x - 0.5 + 0.12, y - 0.5 + 0.12, x - 0.5 + 0.12, y - 0.5 + 0.12, 0.0, 0.0)
+    return c, c, far
+  end
+  if k == map.COLUMN_LEFT then
+    const c = span(x - 0.5 + 0.12, y + 0.5 - 0.12, x - 0.5 + 0.12, y + 0.5 - 0.12, 0.0, 0.0)
+    return c, c, far
+  end
+  if k == map.COLUMN_RIGHT then
+    const c = span(x + 0.5 - 0.12, y - 0.5 + 0.12, x + 0.5 - 0.12, y - 0.5 + 0.12, 0.0, 0.0)
+    return c, c, far
+  end
+  -- Props and pillars: the horizontal screen line through the pivot, moved toward the viewer
+  -- past the prop's own light-blocking box (at most 0.42 tiles), which is dark inside.
+  const b = span(x - 1.0, y + 1.0, x + 1.0, y - 1.0, 0.45, 0.45)
+  return b, b, far
+end
+
+-- Whether piece `p` stands in front of a figure at ground point (px, py).
+local function in_front(p: map.Piece, px: float, py: float): boolean
+  const x, y = p.x * 1.0, p.y * 1.0
+  const k = p.kind
+  if k == map.SIDE_S then return py < y - 0.5 end
+  if k == map.SIDE_E then return px < x - 0.5 end
+  if k == map.SIDE_N then return py < y + 0.5 end
+  if k == map.SIDE_W then return px < x + 0.5 end
+  if k == map.CORNER_S then return py < y - 0.5 or px < x - 0.5 end
+  if k == map.CORNER_N then return py < y + 0.5 and px < x + 0.5 end
+  if k == map.COLUMN_TOP then return px + py < x + y - 1.0 end
+  return px + py < x + y
+end
+
+-- Frame ----------------------------------------------------------------------------------------
+
+local function overlaps(ax0: float, ay0: float, ax1: float, ay1: float, bx0: float, by0: float, bx1: float,
+                        by1: float): boolean
+  return ax0 < bx1 and bx0 < ax1 and ay0 < by1 and by0 < ay1
+end
+
+-- Rewrites the light buffer's target when the viewport size changed.
+local function Renderer:light_buffer(width: integer, height: integer): gpu.Target
+  const cur? = self.light_target
+  if cur ~= nil and cur.width == width and cur.height == height then return cur end
+  if cur ~= nil then cur:close() end
+  const old? = self.light_tex
+  if old ~= nil then old:close() end
+  self.light_target = nil
+  self.light_tex = nil
+  const t = self.dev:create_texture(width, height)
+  self.light_tex = t
+  const target = self.dev:create_target(t, false, false)
+  self.light_target = target
+  return target
+end
+
+local function flicker(t: float, phase: float): float
+  return 0.92 + 0.05 * math.sin(t * 11.3 + phase) + 0.03 * math.sin(t * 23.7 + phase * 2.1)
+end
+
+local function Renderer:fan(f: Fan, lx: float, ly: float, r: float, g: float, b: float, radius: float,
+                            nv: integer, ni: integer): (integer, integer)
+  if f.count < 2 then return nv, ni end
+  if nv + f.count + 1 > MAX_LIGHT_VERTICES or ni + f.count * 3 > MAX_LIGHT_INDICES then
+    self.stats.dropped_light_vertices = self.stats.dropped_light_vertices + f.count + 1
+    return nv, ni
+  end
+  const d = self.fan_data
+  const center = nv
+  d:set4(nv * LIGHT_FLOATS, lx, ly, lx, ly)
+  d:set4(nv * LIGHT_FLOATS + 4, r, g, b, radius)
+  for i = 0, f.count - 1 do
+    const o = (nv + 1 + i) * LIGHT_FLOATS
+    d:set4(o, f.points[2 * i + 1], f.points[2 * i + 2], lx, ly)
+    d:set4(o + 4, r, g, b, radius)
+  end
+  const idx = self.fan_index_data
+  for i = 0, f.count - 1 do
+    const j = (i + 1) % f.count
+    idx:set3(ni + 3 * i, center, center + 1 + i, center + 1 + j)
+  end
+  return nv + f.count + 1, ni + f.count * 3
+end
+
+local const CORNERS: const {float} = { -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0 }
+
+local function Renderer:glow_quad(n: integer, x: float, y: float, size: float, r: float, g: float, b: float): integer
+  if n >= MAX_GLOWS then
+    self.stats.dropped_glows = self.stats.dropped_glows + 1
+    return n
+  end
+  const d = self.glow_data
+  const o = n * 6 * GLOW_FLOATS
+  for k = 0, 5 do
+    const lx, ly = CORNERS[2 * k + 1], CORNERS[2 * k + 2]
+    d:set4(o + k * GLOW_FLOATS, x + lx * size, y + ly * size * 0.8, lx, ly)
+    d:set3(o + k * GLOW_FLOATS + 4, r, g, b)
+  end
+  return n + 1
+end
+
+local function Renderer:line(n: integer, ax: float, ay: float, bx: float, by: float, r: float, g: float, b: float,
+                             a: float): integer
+  if n + 2 > MAX_LINE_VERTICES then
+    self.stats.dropped_lines = self.stats.dropped_lines + 1
+    return n
+  end
+  const d = self.line_data
+  const pax, pay = map.iso(ax, ay)
+  const pbx, pby = map.iso(bx, by)
+  d:set2(n * LINE_FLOATS, pax, pay)
+  d:set4(n * LINE_FLOATS + 2, r, g, b, a)
+  d:set2((n + 1) * LINE_FLOATS, pbx, pby)
+  d:set4((n + 1) * LINE_FLOATS + 2, r, g, b, a)
+  return n + 2
+end
+
+--- Draws the frame into `target` (the viewport's).
+function Renderer:render(target: gpu.Target, f: Frame, who: explorer.Explorer)
+  const dev = self.dev
+  const world = self.world
+  const cat = self.cat
+  const st = self.stats
+  -- View: iso-plane center and clip units per iso pixel. Screen pixels per atlas pixel = zoom / 2.
+  const s = f.zoom * 0.5
+  const sx, sy = 2.0 * s / target.width, -2.0 * s / target.height
+  VIEW:set_vec4(self.view_data, "u_view", f.cam_x, f.cam_y, sx, sy)
+  VIEW:set_vec4(self.view_data, "u_world", 1.0 / world.width, 1.0 / world.height, f.time, 0.0)
+  -- Visible iso rectangle (plus a margin for tall sprites).
+  const hw, hh = target.width / (2.0 * s), target.height / (2.0 * s)
+  const vx0, vy0, vx1, vy1 = f.cam_x - hw - 8.0, f.cam_y - hh - 8.0, f.cam_x + hw + 8.0, f.cam_y + hh + 8.0
+  -- Atlas level: the one sampled closest to 1:1.
+  local level = 1
+  if s < 0.375 then level = 3 elseif s < 0.75 then level = 2 end
+  st.level = level
+
+  -- Sprite batch.
+  st.dropped_quads = 0
+  st.dropped_light_vertices = 0
+  st.dropped_glows = 0
+  st.dropped_lines = 0
+  const batch = Batch { data = self.sprite_data, quads = 0, dropped = 0 }
+  st.floors = 0
+  for _, fl in iteration.ipairs(world.floors) do
+    const sp = cat:sprite(fl.sprite)
+    const px, py = map.iso(fl.x * 1.0, fl.y * 1.0)
+    if overlaps(px + sp.ox, py + sp.oy, px + sp.ox + sp.w, py + sp.oy + sp.h, vx0, vy0, vx1, vy1) then
+      batch:flat(sp, fl.x, fl.y)
+      st.floors = st.floors + 1
+    end
+  end
+  for _, fl in iteration.ipairs(world.flats) do batch:flat(cat:sprite(fl.sprite), fl.x, fl.y) end
+  -- The explorer: its frame, and where it goes in the depth order.
+  const ex, ey = who.x, who.y
+  const es = cat:sprite(cat:id(who:frame_name()))
+  const epx, epy = map.iso(ex, ey)
+  const ex0, ey0, ex1, ey1 = epx + es.ox, epy + es.oy, epx + es.ox + es.w, epy + es.oy + es.h
+  const pieces = world.pieces
+  local lo, hi, default = 0, #pieces + 1, 0
+  st.faded = 0
+  const fade = math.min(1.0, f.dt * 9.0)
+  for i = 1, #pieces do
+    const p = pieces[i]
+    if p.key <= ex + ey then default = i end
+    local want = 1.0
+    if overlaps(p.left, p.top, p.right, p.bottom, ex0 - 6.0, ey0 - 6.0, ex1 + 6.0, ey1 + 6.0) then
+      if in_front(p, ex, ey) then
+        if i < hi then hi = i end
+        if f.cutaway and p.tall then want = CUTAWAY_ALPHA end
+      elseif i > lo then
+        lo = i
+      end
+    end
+    p.alpha = p.alpha + (want - p.alpha) * fade
+    if p.alpha < 0.99 then st.faded = st.faded + 1 end
+  end
+  local place = default
+  if place < lo then place = lo end
+  if place > hi - 1 then place = hi - 1 end
+  const figure = function()
+    const fs = span(ex - 1.0, ey + 1.0, ex + 1.0, ey - 1.0, 0.12, 0.12)
+    batch:upright(es, epx, epy, fs, fs, 1.0e9, 1.0)
+  end
+  if place == 0 then figure() end
+  st.pieces = 0
+  for i = 1, #pieces do
+    const p = pieces[i]
+    if overlaps(p.left, p.top, p.right, p.bottom, vx0, vy0, vx1, vy1) then
+      const sp = cat:sprite(p.sprite)
+      const px, py = map.iso(p.x * 1.0, p.y * 1.0)
+      batch:upright(sp, px, py, self.left_spans[i], self.right_spans[i], self.splits[i], p.alpha)
+      st.pieces = st.pieces + 1
+    end
+    if i == place then figure() end
+  end
+  st.quads = batch.quads
+  st.dropped_quads = batch.dropped
+
+  -- Lights: static fans flicker in color, the lantern is remade where the explorer stands.
+  local nv, ni = 0, 0
+  local glows = 0
+  local points = 0
+  for i, l in iteration.ipairs(world.lights) do
+    const k = flicker(f.time, l.phase)
+    const fan = self.fans[i]
+    nv, ni = self:fan(fan, l.x, l.y, l.r * k, l.g * k, l.b * k, l.radius, nv, ni)
+    points = points + fan.count
+    const gx, gy = map.iso(l.x, l.y)
+    glows = self:glow_quad(glows, gx, gy - l.height, 34.0 + 6.0 * k, 0.55 * l.r * k, 0.55 * l.g * k, 0.55 * l.b * k)
+  end
+  const lk = flicker(f.time * 1.3, 0.7)
+  const lr = f.lantern_radius * (0.97 + 0.03 * lk)
+  const sway = 0.025 * math.sin(f.time * 3.1)
+  const lx, ly = ex + sway, ey - sway
+  self.lantern.count = sight.polygon(self.scratch, world.sight, lx, ly, lr, self.lantern.points)
+  nv, ni = self:fan(self.lantern, lx, ly, 1.0 * lk, 0.82 * lk, 0.52 * lk, lr, nv, ni)
+  points = points + self.lantern.count
+  glows = self:glow_quad(glows, epx + 7.0, epy - 30.0, 26.0, 0.42 * lk, 0.33 * lk, 0.18 * lk)
+  st.light_points = points
+
+  -- Sightline overlay: blocking segments, polygon outlines, the walking route.
+  local nl = 0
+  if f.debug then
+    const sg = world.sight
+    for i = 1, #sg, 4 do nl = self:line(nl, sg[i], sg[i + 1], sg[i + 2], sg[i + 3], 1.0, 0.25, 0.2, 0.9) end
+    const outline = function(fan: Fan, r: float, g: float, b: float, a: float)
+      for i = 0, fan.count - 1 do
+        const j = (i + 1) % fan.count
+        nl = self:line(nl, fan.points[2 * i + 1], fan.points[2 * i + 2], fan.points[2 * j + 1], fan.points[2 * j + 2],
+                       r, g, b, a)
+      end
+    end
+    for _, fan in iteration.ipairs(self.fans) do outline(fan, 1.0, 0.6, 0.2, 0.45) end
+    outline(self.lantern, 1.0, 0.95, 0.35, 0.95)
+    const route, at = who:route_points()
+    local px, py = ex, ey
+    for i = at, #route - 1, 2 do
+      nl = self:line(nl, px, py, route[i], route[i + 1], 0.3, 0.9, 1.0, 0.95)
+      px, py = route[i], route[i + 1]
+    end
+  end
+
+  -- Uploads (never inside a pass).
+  self.view:write_floats(0, self.view_data)
+  if batch.quads > 0 then self.sprites:write_floats(0, self.sprite_data, 0, batch.quads * 4 * SPRITE_FLOATS) end
+  if nv > 0 then
+    self.fan_vertices:write_floats(0, self.fan_data, 0, nv * LIGHT_FLOATS)
+    self.fan_indices:write_indices(0, self.fan_index_data, 0, ni)
+  end
+  if glows > 0 then self.glow_vertices:write_floats(0, self.glow_data, 0, glows * 6 * GLOW_FLOATS) end
+  if nl > 0 then self.line_vertices:write_floats(0, self.line_data, 0, nl * LINE_FLOATS) end
+  const light_target = self:light_buffer(target.width, target.height)
+  const atlas_tex = self.tex.levels[level]
+  local calls = 0
+
+  -- 1. World lightmap.
+  const amb = f.ambient
+  dev:pass(self.lightmap, function (pass: gpu.Pass)
+    if ni > 0 then
+      pass:set_pipeline(self.lightfan)
+      pass:set_uniforms(0, self.view)
+      pass:set_vertices(self.fan_vertices)
+      pass:set_indices(self.fan_indices)
+      pass:draw_indexed(0, ni)
+      calls = calls + 1
+    end
+  end, gpu.rgba(0.85 * amb * amb, 0.8 * amb * amb, 1.0 * amb * amb, 1.0))
+
+  -- 2. Screen light buffer.
+  dev:pass(light_target, function (pass: gpu.Pass)
+    if batch.quads > 0 then
+      pass:set_pipeline(self.lighting)
+      pass:set_uniforms(0, self.view)
+      pass:set_texture(0, atlas_tex, self.linear)
+      pass:set_texture(1, self.lightmap_tex, self.linear)
+      pass:set_vertices(self.sprites)
+      pass:set_indices(self.quad_indices)
+      pass:draw_indexed(0, batch.quads * 6)
+      calls = calls + 1
+    end
+  end, gpu.rgba(0.0, 0.0, 0.0, 0.0))
+
+  -- 3. The picture.
+  dev:pass(target, function (pass: gpu.Pass)
+    if batch.quads > 0 then
+      pass:set_pipeline(self.albedo)
+      pass:set_uniforms(0, self.view)
+      pass:set_texture(0, atlas_tex, self.linear)
+      pass:set_vertices(self.sprites)
+      pass:set_indices(self.quad_indices)
+      pass:draw_indexed(0, batch.quads * 6)
+      calls = calls + 1
+      if f.lighting then
+        pass:set_pipeline(self.composite)
+        pass:set_texture(0, light_target.color, self.nearest)
+        pass:draw(0, 3)
+        calls = calls + 1
+      end
+    end
+    if glows > 0 then
+      pass:set_pipeline(self.glow)
+      pass:set_uniforms(0, self.view)
+      pass:set_vertices(self.glow_vertices)
+      pass:draw(0, glows * 6)
+      calls = calls + 1
+    end
+    if nl > 0 then
+      pass:set_pipeline(self.lines)
+      pass:set_uniforms(0, self.view)
+      pass:set_vertices(self.line_vertices)
+      pass:draw(0, nl)
+      calls = calls + 1
+    end
+  end, gpu.rgba(0.012, 0.012, 0.02, 1.0))
+  st.draw_calls = calls
+end

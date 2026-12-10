@@ -1,0 +1,553 @@
+--- The dungeon as data: cells and regions, the wall piece of every tile edge, props, lights, the
+-- segments that block sight and movement, and walking routes. Built once from `dungeon.level`.
+--
+-- Walls stand on tile edges. A cell draws its upper edges (`S`, `E`: back walls) whenever the
+-- neighbor there belongs to another region or is solid rock, and its lower edges (`N`, `W`:
+-- front walls) only when the neighbor is rock; so a wall between two rooms is drawn once, as the
+-- back wall of the lower one, and openings (`open`) are declared on that cell.
+-- @module dungeon.map
+local strings = import "string"
+local math = import "math"
+local iteration = import "iteration"
+local atlas = import "dungeon.atlas"
+local level = import "dungeon.level"
+
+--- Piece kinds: what a static upright sprite is, for depth order, lighting and cutaway.
+const SIDE_S: integer = 1
+const SIDE_E: integer = 2
+const SIDE_N: integer = 3
+const SIDE_W: integer = 4
+const CORNER_S: integer = 5
+const CORNER_N: integer = 6
+const COLUMN_TOP: integer = 7
+const COLUMN_LEFT: integer = 8
+const COLUMN_RIGHT: integer = 9
+const PROP: integer = 10
+const PILLAR: integer = 11
+
+--- One upright sprite: a wall piece, a column, a prop or a pillar.
+record Piece
+  const sprite: integer
+  const kind: integer
+  --- Its cell.
+  const x: integer
+  const y: integer
+  --- Depth order: drawn in increasing key (x + y of what it stands on).
+  const key: float
+  --- Fades when it hides the explorer (walls, columns, pillars, tall props).
+  const tall: boolean
+  --- Its screen rectangle in atlas level-0 pixels of the iso plane.
+  const left: float
+  const top: float
+  const right: float
+  const bottom: float
+  --- Cutaway opacity now (animated toward 1 or the cutaway level).
+  alpha: float
+end
+
+--- A flat sprite: a floor tile or a carpet.
+record Flat
+  const sprite: integer
+  const x: integer
+  const y: integer
+end
+
+--- A flame: a candle stand's light.
+record Light
+  const x: float
+  const y: float
+  --- Flame height above the ground, atlas level-0 pixels.
+  const height: float
+  const r: float
+  const g: float
+  const b: float
+  const radius: float
+  const phase: float
+end
+
+local record Region
+  const name: string
+  const floors: {integer}
+  const back: string
+  const front: string
+end
+
+--- The whole level.
+record World
+  const width: integer
+  const height: integer
+  local const region: {integer}
+  local const solid: {boolean}
+  -- Walls on cell edges that stop walking: S edge (y - 0.5) and E edge (x - 0.5) of each cell.
+  local const wall_s: {boolean}
+  local const wall_e: {boolean}
+  --- Floors in depth order, then carpets.
+  const floors: {Flat}
+  const flats: {Flat}
+  --- Upright pieces in depth order.
+  const pieces: {Piece}
+  const lights: {Light}
+  --- Segments (x1, y1, x2, y2) that block light, and those that block walking.
+  const sight: {float}
+  const blocks: {float}
+  const spawn_x: float
+  const spawn_y: float
+  --- Patrol waypoints (x, y pairs).
+  const patrol: {float}
+end
+
+-- Half a diamond in atlas level-0 pixels: a tile is 128 x 64 on the ground plane.
+const HALF_W: float = 64.0
+const HALF_H: float = 32.0
+
+--- The iso-plane position (atlas level-0 pixels) of ground point (`x`, `y`).
+function iso(x: float, y: float): (float, float)
+  return (x - y) * HALF_W, (x + y) * HALF_H
+end
+
+--- The ground point under iso-plane position (`px`, `py`).
+function ground(px: float, py: float): (float, float)
+  const a, b = px / HALF_W, py / HALF_H
+  return (a + b) * 0.5, (b - a) * 0.5
+end
+
+--- The same deterministic per-cell hash as tools/preview_level.py.
+function cell_hash(x: integer, y: integer): integer
+  local h = (x * 73856093) ~ (y * 19349663)
+  h = ((h ~ (h >> 13)) * 0x5bd1e995) & 0xFFFFFFFF
+  return h ~ (h >> 15)
+end
+
+-- Tokenizing ------------------------------------------------------------------------------
+
+local function split(line: string, sep: integer): {string}
+  const out: {string} = {}
+  local start = 1
+  local i = 1
+  const n = #line
+  while i <= n + 1 do
+    const c: integer = (i <= n) and (strings.byte(line, i) or 0) or sep
+    if c == sep or (sep == 32 and c == 9) then
+      if i > start then out[#out + 1] = strings.sub(line, start, i - 1) end
+      start = i + 1
+    end
+    i = i + 1
+  end
+  return out
+end
+
+local function lines(text: string): {string}
+  return split(text, 10)
+end
+
+local function int_of(s: string, line: string): integer
+  const v? = math.tointeger(math.tonumber(s))
+  if v == nil then raise "dungeon.level: not an integer '" .. s .. "' in: " .. line end
+  return v
+end
+
+local function float_of(s: string, line: string): float
+  const v? = math.tonumber(s)
+  if v is integer then return (v as integer) * 1.0 end
+  if v is float then return v as float end
+  raise "dungeon.level: not a number '" .. s .. "' in: " .. line
+end
+
+local function has(t: {string}, flag: string, from: integer): boolean
+  for i = from, #t do
+    if t[i] == flag then return true end
+  end
+  return false
+end
+
+-- Building --------------------------------------------------------------------------------
+
+local record Opening
+  const x: integer
+  const y: integer
+  const side: string
+  const family: string
+end
+
+local function opening_family(kind: string, line: string): string
+  if kind == "arch" then return "stoneWallArchway" end
+  if kind == "door" then return "wallDoorway" end
+  if kind == "gate" then return "stoneWallGateOpen" end
+  raise "dungeon.level: unknown opening '" .. kind .. "' in: " .. line
+end
+
+local function is_stone(family: string): boolean
+  return family == "stoneWall" or family == "stoneWallAged"
+end
+
+-- Builds a Piece of sprite `name` at cell (x, y), pivot at the cell's ground point.
+local function piece(cat: atlas.Catalog, name: string, kind: integer, x: integer, y: integer, key: float,
+                     tall: boolean): Piece
+  const id = cat:id(name)
+  const s = cat:sprite(id)
+  const px, py = iso(x * 1.0, y * 1.0)
+  return Piece { sprite = id, kind = kind, x = x, y = y, key = key, tall = tall, left = px + s.ox,
+                 top = py + s.oy, right = px + s.ox + s.w, bottom = py + s.oy + s.h, alpha = 1.0 }
+end
+
+-- Stable insertion sort of pieces by key (a few hundred, once).
+local function sort_pieces(p: {Piece})
+  for i = 2, #p do
+    const v = p[i]
+    local j = i
+    while j > 1 and p[j - 1].key > v.key do
+      p[j] = p[j - 1]
+      j = j - 1
+    end
+    p[j] = v
+  end
+end
+
+local function sort_flats(f: {Flat})
+  for i = 2, #f do
+    const v = f[i]
+    local j = i
+    while j > 1 and f[j - 1].x + f[j - 1].y > v.x + v.y do
+      f[j] = f[j - 1]
+      j = j - 1
+    end
+    f[j] = v
+  end
+end
+
+-- Appends segment (x1, y1, x2, y2) to `segs`.
+local function seg(segs: {float}, x1: float, y1: float, x2: float, y2: float)
+  const n = #segs
+  segs[n + 1] = x1
+  segs[n + 2] = y1
+  segs[n + 3] = x2
+  segs[n + 4] = y2
+end
+
+local function box(segs: {float}, cx: float, cy: float, hx: float, hy: float)
+  seg(segs, cx - hx, cy - hy, cx + hx, cy - hy)
+  seg(segs, cx + hx, cy - hy, cx + hx, cy + hy)
+  seg(segs, cx + hx, cy + hy, cx - hx, cy + hy)
+  seg(segs, cx - hx, cy + hy, cx - hx, cy - hy)
+end
+
+-- Merges the unit wall edges of one orientation into maximal runs: `on[(line) * stride + i]`.
+local function runs(segs: {float}, on: {boolean}, lines_count: integer, cells: integer, horizontal: boolean)
+  for l = 0, lines_count - 1 do
+    local i = 0
+    while i < cells do
+      if on[l * cells + i + 1] == true then
+        local j = i
+        while j + 1 < cells and on[l * cells + j + 2] == true do j = j + 1 end
+        if horizontal then
+          seg(segs, i - 0.5, l - 0.5, j + 0.5, l - 0.5)
+        else
+          seg(segs, l - 0.5, i - 0.5, l - 0.5, j + 0.5)
+        end
+        i = j + 1
+      else
+        i = i + 1
+      end
+    end
+  end
+end
+
+--- Parses `dungeon.level` and builds the world, resolving sprite names in `cat`.
+function build(cat: atlas.Catalog): World
+  local width, height = 0, 0
+  const regions: {Region} = {}
+  const region_index: {string: integer} = {}
+  const rooms: {{string}} = {}
+  const openings: {Opening} = {}
+  const props: {{string}} = {}
+  const lights: {Light} = {}
+  local spawn_x, spawn_y = 1.0, 1.0
+  const patrol: {float} = {}
+  for _, line in iteration.ipairs(lines(level.TEXT)) do
+    const t = split(line, 32)
+    if #t > 0 and strings.sub(t[1], 1, 1) ~= "#" then
+      const k = t[1]
+      if k == "size" then
+        width, height = int_of(t[2], line), int_of(t[3], line)
+      elseif k == "region" then
+        const floors: {integer} = {}
+        for _, f in iteration.ipairs(split(t[3], 44)) do
+          const parts = split(f, 42)
+          local weight = 1
+          if #parts > 1 then weight = int_of(parts[2], line) end
+          const id = cat:id(parts[1])
+          for _ = 1, weight do floors[#floors + 1] = id end
+        end
+        regions[#regions + 1] = Region { name = t[2], floors = floors, back = t[4], front = t[5] }
+        region_index[t[2]] = #regions
+      elseif k == "room" or k == "prop" or k == "pillar" then
+        if k == "room" then rooms[#rooms + 1] = t else props[#props + 1] = t end
+      elseif k == "open" then
+        openings[#openings + 1] = Opening { x = int_of(t[3], line), y = int_of(t[4], line), side = t[5],
+                                            family = opening_family(t[2], line) }
+      elseif k == "light" then
+        const n = #lights
+        lights[n + 1] = Light { x = float_of(t[2], line), y = float_of(t[3], line), height = float_of(t[4], line),
+                                r = float_of(t[5], line), g = float_of(t[6], line), b = float_of(t[7], line),
+                                radius = float_of(t[8], line), phase = n * 1.7 }
+      elseif k == "spawn" then
+        spawn_x, spawn_y = float_of(t[2], line), float_of(t[3], line)
+      elseif k == "patrol" then
+        for i = 2, #t do patrol[#patrol + 1] = float_of(t[i], line) end
+      else
+        raise "dungeon.level: unknown line: " .. line
+      end
+    end
+  end
+  if width < 1 or height < 1 then raise "dungeon.level: missing size" end
+
+  const cells = width * height
+  const region: {integer} = {}
+  const solid: {boolean} = {}
+  for i = 1, cells do
+    region[i] = 0
+    solid[i] = false
+  end
+  for _, t in iteration.ipairs(rooms) do
+    const line = "room " .. t[2]
+    const r? = region_index[t[2]]
+    if r == nil then raise "dungeon.level: unknown region " .. t[2] end
+    for y = int_of(t[4], line), int_of(t[6], line) do
+      for x = int_of(t[3], line), int_of(t[5], line) do region[y * width + x + 1] = r end
+    end
+  end
+  const at = function(x: integer, y: integer): integer
+    if x < 0 or y < 0 or x >= width or y >= height then return 0 end
+    return region[y * width + x + 1]
+  end
+  const opening_at = function(x: integer, y: integer, side: string): string?
+    for _, o in iteration.ipairs(openings) do
+      if o.x == x and o.y == y and o.side == side then return o.family end
+    end
+    return nil
+  end
+
+  const floors: {Flat} = {}
+  const flats: {Flat} = {}
+  const pieces: {Piece} = {}
+  const wall_s: {boolean} = {}
+  const wall_e: {boolean} = {}
+  -- Unit wall edges that block light: horizontal line l = y (edge y - 0.5), vertical line l = x.
+  const sight_h: {boolean} = {}
+  const sight_v: {boolean} = {}
+  for i = 1, (width + 1) * (height + 1) do
+    sight_h[i] = false
+    sight_v[i] = false
+  end
+  for i = 1, cells do
+    wall_s[i] = false
+    wall_e[i] = false
+  end
+  const sight: {float} = {}
+  const blocks: {float} = {}
+  -- Two short posts beside an opening (x, y, side).
+  const posts = function(x: integer, y: integer, side: string)
+    const p = 0.22
+    if side == "S" then
+      seg(sight, x - 0.5, y - 0.5, x - 0.5 + p, y - 0.5)
+      seg(sight, x + 0.5 - p, y - 0.5, x + 0.5, y - 0.5)
+    else
+      seg(sight, x - 0.5, y - 0.5, x - 0.5, y - 0.5 + p)
+      seg(sight, x - 0.5, y + 0.5 - p, x - 0.5, y + 0.5)
+    end
+  end
+
+  for y = 0, height - 1 do
+    for x = 0, width - 1 do
+      const r = at(x, y)
+      if r ~= 0 then
+        const reg = regions[r]
+        const h = cell_hash(x, y)
+        floors[#floors + 1] = Flat { sprite = reg.floors[h % #reg.floors + 1], x = x, y = y }
+        const has_s = at(x, y - 1) ~= r
+        const has_e = at(x - 1, y) ~= r
+        const has_n = at(x, y + 1) == 0
+        const has_w = at(x + 1, y) == 0
+        local open_s: string? = nil
+        local open_e: string? = nil
+        if has_s then open_s = opening_at(x, y, "S") end
+        if has_e then open_e = opening_at(x, y, "E") end
+        -- Walking and sight blockers.
+        if has_s then
+          if open_s == nil then
+            wall_s[y * width + x + 1] = true
+            sight_h[y * width + x + 1] = true
+          else
+            posts(x, y, "S")
+          end
+        end
+        if has_e then
+          if open_e == nil then
+            wall_e[y * width + x + 1] = true
+            sight_v[x * height + y + 1] = true
+          else
+            posts(x, y, "E")
+          end
+        end
+        if has_n then sight_h[(y + 1) * width + x + 1] = true end
+        if has_w then sight_v[(x + 1) * height + y + 1] = true end
+        -- Sprites.
+        const plain_s = has_s and open_s == nil and is_stone(reg.back)
+        const plain_e = has_e and open_e == nil and is_stone(reg.back)
+        const plain_n = has_n and is_stone(reg.front)
+        const plain_w = has_w and is_stone(reg.front)
+        const fx, fy = x * 1.0, y * 1.0
+        local done_s, done_e, done_n, done_w = false, false, false, false
+        if plain_s and plain_e then
+          pieces[#pieces + 1] = piece(cat, "stoneWallCorner_S", CORNER_S, x, y, fx + fy - 0.5, true)
+          done_s, done_e = true, true
+        end
+        if plain_n and plain_w then
+          pieces[#pieces + 1] = piece(cat, "stoneWallCorner_N", CORNER_N, x, y, fx + fy + 0.5, true)
+          done_n, done_w = true, true
+        end
+        const wall = function(side: string, family: string, opened: boolean, kind: integer, dk: float)
+          local fam = family
+          if not opened and is_stone(fam) and h % 3 == 0 then fam = "stoneWallAged" end
+          pieces[#pieces + 1] = piece(cat, fam .. "_" .. side, kind, x, y, fx + fy + dk, true)
+        end
+        if has_s and not done_s then wall("S", open_s or reg.back, open_s ~= nil, SIDE_S, -0.5) end
+        if has_e and not done_e then wall("E", open_e or reg.back, open_e ~= nil, SIDE_E, -0.5) end
+        if has_n and not done_n then wall("N", reg.front, false, SIDE_N, 0.5) end
+        if has_w and not done_w then wall("W", reg.front, false, SIDE_W, 0.5) end
+        if has_e and has_n then pieces[#pieces + 1] = piece(cat, "stoneWallColumn_E", COLUMN_LEFT, x, y, fx + fy, true) end
+        if has_s and has_w then pieces[#pieces + 1] = piece(cat, "stoneWallColumn_W", COLUMN_RIGHT, x, y, fx + fy, true) end
+        if has_s and has_e and not (plain_s and plain_e) then
+          pieces[#pieces + 1] = piece(cat, "stoneWallColumn_S", COLUMN_TOP, x, y, fx + fy - 1.0, true)
+        end
+      end
+    end
+  end
+  runs(sight, sight_h, height + 1, width, true)
+  -- Vertical runs: line l = x, cells along y.
+  runs(sight, sight_v, width + 1, height, false)
+  -- Walking: every wall and post blocks walking too (props add their own boxes below).
+  for i = 1, #sight do blocks[i] = sight[i] end
+
+  for _, t in iteration.ipairs(props) do
+    const line = t[1] .. " " .. t[2]
+    const x, y = int_of(t[3], line), int_of(t[4], line)
+    const name = t[2]
+    if t[1] == "pillar" then
+      pieces[#pieces + 1] = piece(cat, name, PILLAR, x, y, x + y * 1.0, true)
+      box(sight, x * 1.0, y * 1.0, 0.17, 0.17)
+      box(blocks, x * 1.0, y * 1.0, 0.24, 0.24)
+      solid[y * width + x + 1] = true
+    elseif strings.sub(name, 1, 11) == "floorCarpet" then
+      flats[#flats + 1] = Flat { sprite = cat:id(name), x = x, y = y }
+    else
+      const tall = has(t, "tall", 5)
+      pieces[#pieces + 1] = piece(cat, name, PROP, x, y, x + y * 1.0, tall)
+      if tall then box(sight, x * 1.0, y * 1.0, 0.42, 0.22) end
+      if has(t, "solid", 5) then
+        box(blocks, x * 1.0, y * 1.0, 0.4, 0.4)
+        solid[y * width + x + 1] = true
+      end
+    end
+  end
+  sort_flats(floors)
+  sort_flats(flats)
+  sort_pieces(pieces)
+  return World { width = width, height = height, region = region, solid = solid, wall_s = wall_s, wall_e = wall_e,
+                 floors = floors, flats = flats, pieces = pieces, lights = lights, sight = sight, blocks = blocks,
+                 spawn_x = spawn_x, spawn_y = spawn_y, patrol = patrol }
+end
+
+-- Queries ---------------------------------------------------------------------------------
+
+--- Whether cell (x, y) is floor nobody stands on.
+function World:walkable(x: integer, y: integer): boolean
+  if x < 0 or y < 0 or x >= self.width or y >= self.height then return false end
+  const i = y * self.width + x + 1
+  return self.region[i] ~= 0 and not self.solid[i]
+end
+
+--- Whether a step from cell (x, y) to its neighbor (x + dx, y + dy), |dx|, |dy| <= 1, crosses
+-- no wall and ends on walkable floor (a diagonal step needs both straight routes open).
+function World:step_open(x: integer, y: integer, dx: integer, dy: integer): boolean
+  const nx, ny = x + dx, y + dy
+  if not self:walkable(nx, ny) then return false end
+  if dx ~= 0 and dy ~= 0 then
+    return self:step_open(x, y, dx, 0) and self:step_open(x + dx, y, 0, dy)
+       and self:step_open(x, y, 0, dy) and self:step_open(x, y + dy, dx, 0)
+  end
+  const w = self.width
+  if dy == -1 then return not self.wall_s[y * w + x + 1] end
+  if dy == 1 then return not self.wall_s[ny * w + nx + 1] end
+  if dx == -1 then return not self.wall_e[y * w + x + 1] end
+  return not self.wall_e[ny * w + nx + 1]
+end
+
+--- A walking route from cell (sx, sy) to cell (tx, ty): cell centers as x, y pairs (excluding
+-- the start), or nil when there is none. Breadth-first over 8 neighbors.
+function World:route(sx: integer, sy: integer, tx: integer, ty: integer): {float}?
+  if not self:walkable(tx, ty) then return nil end
+  const w = self.width
+  const n = w * self.height
+  const prev: {integer} = {}
+  for i = 1, n do prev[i] = 0 end
+  const start = sy * w + sx + 1
+  const goal = ty * w + tx + 1
+  prev[start] = start
+  const queue: {integer} = { start }
+  local head = 1
+  while head <= #queue do
+    const c = queue[head]
+    head = head + 1
+    if c == goal then break end
+    const cx, cy = (c - 1) % w, (c - 1) // w
+    for dy = -1, 1 do
+      for dx = -1, 1 do
+        if (dx ~= 0 or dy ~= 0) and self:step_open(cx, cy, dx, dy) then
+          const nc = (cy + dy) * w + cx + dx + 1
+          if prev[nc] == 0 then
+            prev[nc] = c
+            queue[#queue + 1] = nc
+          end
+        end
+      end
+    end
+  end
+  if prev[goal] == 0 then return nil end
+  const cellsr: {integer} = {}
+  local c = goal
+  while c ~= start do
+    cellsr[#cellsr + 1] = c
+    c = prev[c]
+  end
+  const out: {float} = {}
+  for i = #cellsr, 1, -1 do
+    const cc = cellsr[i]
+    out[#out + 1] = ((cc - 1) % w) * 1.0
+    out[#out + 1] = ((cc - 1) // w) * 1.0
+  end
+  return out
+end
+
+--- Whether a circle of `radius` at (x, y) overlaps a walking blocker or leaves the floor.
+function World:collides(x: float, y: float, radius: float): boolean
+  const cx = math.tointeger(math.floor(x + 0.5)) or -1
+  const cy = math.tointeger(math.floor(y + 0.5)) or -1
+  if cx < 0 or cy < 0 or cx >= self.width or cy >= self.height then return true end
+  if self.region[cy * self.width + cx + 1] == 0 then return true end
+  const segs = self.blocks
+  const r2 = radius * radius
+  for i = 1, #segs, 4 do
+    const ax, ay, bx, by = segs[i], segs[i + 1], segs[i + 2], segs[i + 3]
+    if math.min(ax, bx) - radius <= x and math.max(ax, bx) + radius >= x
+       and math.min(ay, by) - radius <= y and math.max(ay, by) + radius >= y then
+      const ex, ey = bx - ax, by - ay
+      const len2 = ex * ex + ey * ey
+      local t = 0.0
+      if len2 > 0.0 then t = math.max(0.0, math.min(1.0, ((x - ax) * ex + (y - ay) * ey) / len2)) end
+      const qx, qy = ax + ex * t - x, ay + ey * t - y
+      if qx * qx + qy * qy < r2 then return true end
+    end
+  end
+  return false
+end

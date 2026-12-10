@@ -491,6 +491,23 @@ const PREVIEW = {
       expect(await canvas.count() === 1, `${label}: Escape closes Help sheet without stopping preview`);
     }
   },
+  'arcane-library': async (frame, label, expect) => {
+    const canvas = frame.locator('canvas').first();
+    const a0 = await waitForCanvasDrawn(frame, 30_000);
+    expect(a0 !== null && pngColorCount(a0) > 60, `${label}: arcane-library WebGL2 + CUI canvas rendered`);
+    if (!a0) return;
+    const moved = await waitForCanvasDiff(frame, a0, 80, 5_000);
+    expect(moved > 80, `${label}: arcane-library flickers dynamic lights live (${moved} px)`);
+    const box = await canvas.boundingBox();
+    expect(box !== null && box.width >= 300 && box.height >= 200, `${label}: arcane-library canvas has non-zero layout box`);
+    if (box) {
+      const beforeClick = decodePng(await canvas.screenshot());
+      await canvas.click({ position: { x: Math.round(box.width * 0.45), y: Math.round(box.height * 0.52) } });
+      await frame.waitForTimeout(350);
+      const walked = await waitForCanvasDiff(frame, beforeClick, 100, 4_000);
+      expect(walked > 100, `${label}: clicking inside arcane-library moves character / updates view (${walked} px)`);
+    }
+  },
 };
 
 function rgbNear(a, b, tol) {
@@ -663,6 +680,7 @@ const EXPECTED_CUI_SLUGS = [
 ];
 const EXPECTED_CUI_GPU_SLUGS = [
   'gravity-assist-gpu',
+  'arcane-library',
 ];
 const NON_CUI_SLUG_SET = new Set(EXPECTED_NON_CUI_SLUGS);
 const CUI_SLUG_SET = new Set(EXPECTED_CUI_SLUGS);

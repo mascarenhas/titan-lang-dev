@@ -89,6 +89,16 @@ import gravityGpuTextures from "./gpu/gravity-assist-gpu/textures.titan?raw";
 import gravityGpuScene from "./gpu/gravity-assist-gpu/scene.titan?raw";
 import gravityGpuHud from "./gpu/gravity-assist-gpu/hud.titan?raw";
 import gravityGpuReadme from "./gpu/gravity-assist-gpu/README.md?raw";
+import arcaneMain from "./gpu/arcane-library/main.titan?raw";
+import arcaneReadme from "./gpu/arcane-library/README.md?raw";
+import arcaneAtlas from "./gpu/arcane-library/dungeon/atlas.titan?raw";
+import arcaneAtlasData from "./gpu/arcane-library/dungeon/atlas_data.titan?raw";
+import arcaneExplorer from "./gpu/arcane-library/dungeon/explorer.titan?raw";
+import arcaneInflate from "./gpu/arcane-library/dungeon/inflate.titan?raw";
+import arcaneLevel from "./gpu/arcane-library/dungeon/level.titan?raw";
+import arcaneMap from "./gpu/arcane-library/dungeon/map.titan?raw";
+import arcaneRenderer from "./gpu/arcane-library/dungeon/renderer.titan?raw";
+import arcaneSight from "./gpu/arcane-library/dungeon/sight.titan?raw";
 /**
  * Curated Playground gallery. The first entry (`saturns-moons`) is the default project.
  * Every source file is imported verbatim with `?raw` so the browser UI and Node CI
@@ -376,7 +386,8 @@ export const examples: readonly ExampleDefinition[] = [
     title: "3D Gravity Assist (GPU)",
     category: "CUI",
     summary: "Same orbital physics as Gravity Assist rendered via portable titan-gpu 3D WebGL2 + titan-cui HUD — one Titan source for native OpenGL and browser.",
-    bookLink: "/book/browser-target/",
+    bookLink: "https://github.com/mascarenhas/titan-gpu",
+    bookLabel: "Read in titan-gpu docs",
     previewMode: "cui",
     providers: ["cui", "gpu"],
     files: {
@@ -386,6 +397,28 @@ export const examples: readonly ExampleDefinition[] = [
       "textures.titan": gravityGpuTextures,
       "scene.titan": gravityGpuScene,
       "hud.titan": gravityGpuHud,
+    },
+  },
+  {
+    slug: "arcane-library",
+    title: "Arcane Library (GPU)",
+    category: "CUI",
+    summary: "Zoomable 24×24 isometric dungeon & arcane library with dynamic 2D sightline shadows, flickering torchlight, wall cutaway, and click-to-walk character.",
+    bookLink: "https://github.com/mascarenhas/titan-gpu",
+    bookLabel: "Read in titan-gpu docs",
+    previewMode: "cui",
+    providers: ["cui", "gpu"],
+    files: {
+      "main.titan": arcaneMain,
+      "README.md": arcaneReadme,
+      "dungeon/atlas.titan": arcaneAtlas,
+      "dungeon/atlas_data.titan": arcaneAtlasData,
+      "dungeon/explorer.titan": arcaneExplorer,
+      "dungeon/inflate.titan": arcaneInflate,
+      "dungeon/level.titan": arcaneLevel,
+      "dungeon/map.titan": arcaneMap,
+      "dungeon/renderer.titan": arcaneRenderer,
+      "dungeon/sight.titan": arcaneSight,
     },
   },
 ];

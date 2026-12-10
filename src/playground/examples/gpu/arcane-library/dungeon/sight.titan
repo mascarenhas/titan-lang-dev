@@ -1,0 +1,137 @@
+--- Visibility polygons for 2D sightline lighting: the region a point light sees, bounded by wall
+-- segments and by a square of the light's radius, as a fan of points in angle order (rays cast
+-- at every segment endpoint and just beside it, the classic "2D visibility" construction).
+-- Coordinates are world tile units.
+-- @module dungeon.sight
+local math = import "math"
+
+local const EPSILON_ANGLE: float = 0.00012
+local const HUGE: float = 1.0e30
+
+-- Sorts `keys[1 .. n]` ascending (Shell sort; a few hundred keys per light).
+local function sort_floats(keys: {float}, n: integer)
+  local gap = 1
+  while gap < n // 3 do gap = gap * 3 + 1 end
+  while gap >= 1 do
+    for i = gap + 1, n do
+      const k = keys[i]
+      local j = i
+      while j > gap and keys[j - gap] > k do
+        keys[j] = keys[j - gap]
+        j = j - gap
+      end
+      keys[j] = k
+    end
+    gap = gap // 3
+  end
+end
+
+--- Scratch space reused from one polygon to the next (no allocation per frame).
+record Scratch
+  local const near: {float}
+  local const angles: {float}
+end
+
+function scratch(): Scratch
+  return Scratch { near = {}, angles = {} }
+end
+
+local function push4(a: {float}, n: integer, x1: float, y1: float, x2: float, y2: float): integer
+  a[n + 1] = x1
+  a[n + 2] = y1
+  a[n + 3] = x2
+  a[n + 4] = y2
+  return n + 4
+end
+
+--- Computes the visibility polygon of a light at (`lx`, `ly`) reaching `radius` tiles, against
+-- `segments` (x1, y1, x2, y2 quadruples). Writes the boundary points as x, y pairs into `out`
+-- from index 1, in increasing angle, and returns how many points it wrote.
+--
+-- Segments are first clipped to the light's square (Liang-Barsky), so that the points where a
+-- wall leaves the square are sampled too: every vertex of the polygon is then a clipped
+-- endpoint or the hit of a ray cast just beside one.
+function polygon(s: Scratch, segments: const? {float}, lx: float, ly: float, radius: float, out: {float}): integer
+  const near = s.near
+  local nn = 0
+  const x0, y0, x1, y1 = lx - radius, ly - radius, lx + radius, ly + radius
+  for i = 1, #segments, 4 do
+    const ax, ay, bx, by = segments[i], segments[i + 1], segments[i + 2], segments[i + 3]
+    const ex, ey = bx - ax, by - ay
+    local t0, t1 = 0.0, 1.0
+    local inside = true
+    -- p * t <= q for each side of the square.
+    for side = 1, 4 do
+      local p, q = 0.0, 0.0
+      if side == 1 then
+        p, q = -ex, ax - x0
+      elseif side == 2 then
+        p, q = ex, x1 - ax
+      elseif side == 3 then
+        p, q = -ey, ay - y0
+      else
+        p, q = ey, y1 - ay
+      end
+      if p == 0.0 then
+        if q < 0.0 then inside = false end
+      else
+        const r = q / p
+        if p < 0.0 then
+          if r > t0 then t0 = r end
+        elseif r < t1 then
+          t1 = r
+        end
+      end
+    end
+    if inside and t0 <= t1 then
+      nn = push4(near, nn, ax + ex * t0, ay + ey * t0, ax + ex * t1, ay + ey * t1)
+    end
+  end
+  nn = push4(near, nn, x0, y0, x1, y0)
+  nn = push4(near, nn, x1, y0, x1, y1)
+  nn = push4(near, nn, x1, y1, x0, y1)
+  nn = push4(near, nn, x0, y1, x0, y0)
+  const angles = s.angles
+  local na = 0
+  for i = 1, nn, 2 do
+    const px, py = near[i], near[i + 1]
+    if px >= x0 - 1.0e-6 and px <= x1 + 1.0e-6 and py >= y0 - 1.0e-6 and py <= y1 + 1.0e-6 then
+      const a = math.atan(py - ly, px - lx)
+      angles[na + 1] = a - EPSILON_ANGLE
+      angles[na + 2] = a
+      angles[na + 3] = a + EPSILON_ANGLE
+      na = na + 3
+    end
+  end
+  sort_floats(angles, na)
+  local count = 0
+  local last_x, last_y = HUGE, HUGE
+  for k = 1, na do
+    const a = angles[k]
+    const dx, dy = math.cos(a), math.sin(a)
+    local best = HUGE
+    for i = 1, nn, 4 do
+      const ax, ay = near[i], near[i + 1]
+      const ex, ey = near[i + 2] - ax, near[i + 3] - ay
+      const denom = dx * ey - dy * ex
+      if denom > 1.0e-12 or denom < -1.0e-12 then
+        const wx, wy = ax - lx, ay - ly
+        const t = (wx * ey - wy * ex) / denom
+        if t > 0.0 and t < best then
+          const u = (wx * dy - wy * dx) / denom
+          if u >= -1.0e-9 and u <= 1.0 + 1.0e-9 then best = t end
+        end
+      end
+    end
+    if best < HUGE then
+      const px, py = lx + dx * best, ly + dy * best
+      if math.abs(px - last_x) > 1.0e-5 or math.abs(py - last_y) > 1.0e-5 then
+        out[2 * count + 1] = px
+        out[2 * count + 2] = py
+        count = count + 1
+        last_x, last_y = px, py
+      end
+    end
+  end
+  return count
+end

@@ -1,0 +1,123 @@
+--- The floorplan of the example: a stone entrance hall, a corridor, a candlelit arcane library, a
+-- treasure vault and a reading shrine, as plain text so that it stays readable and diffable (and
+-- `tools/preview_level.py` can draw it without Titan).
+--
+-- Grid: `x` grows toward the lower right of the screen, `y` toward the lower left; a cell's
+-- ground point is its center (x, y). Sides: `S` is a cell's upper-right edge (y - 0.5), `E` its
+-- upper-left edge (x - 0.5), `N` its lower-left edge (y + 0.5), `W` its lower-right edge (x + 0.5)
+-- (the Kenney sprite suffixes).
+--
+-- Lines:
+--   size W H
+--   region NAME FLOORS BACK FRONT     floors: sprite[*weight] list joined by ','; walls: families
+--   room NAME X0 Y0 X1 Y1             fills a rectangle of cells with a region (later wins)
+--   open KIND X Y SIDE                an opening in the wall drawn by cell (X, Y) on SIDE (E or S):
+--                                     arch, door (library doorway), gate (open vault gate)
+--   prop SPRITE X Y [solid] [tall]    solid: blocks walking; tall: blocks light, fades in cutaway
+--   pillar SPRITE X Y                 a free-standing column (solid, tall, small footprint)
+--   light X Y HEIGHT R G B RADIUS     a flame at ground (X, Y), HEIGHT atlas pixels above it
+--   spawn X Y                         where the explorer starts
+--   patrol X Y X Y ...                the patrol loop (cell centers)
+-- @module dungeon.level
+
+--- The level description (see the module documentation for the format).
+const TEXT: string = [[
+size 24 24
+
+region shrine  stoneTile_N*2,stone_N*3,stoneInset_N      stoneWall  stoneWall
+region corridor stoneUneven_N*3,stoneMissingTiles_N,dirtTiles_N  stoneWallAged  stoneWallAged
+region library stone_N*3,stone_E*3,stoneUneven_E*2,stoneTile_N  wallBooks  stoneWall
+region hall    stone_N*4,stone_E*4,stoneTile_N,stoneInset_N  stoneWall  stoneWall
+region passage planks_E*3,planksBroken_N                  stoneWallAged  stoneWallAged
+region vault   dirtTiles_N*3,dirt_N*2,stoneMissingTiles_N  stoneWall  stoneWallAged
+
+room shrine   2 2 7 7
+room corridor 6 8 7 14
+room corridor 8 9 10 10
+room library  11 2 21 12
+room hall     3 15 9 21
+room passage  19 13 20 14
+room passage  10 18 14 19
+room vault    15 15 21 21
+
+open arch 6 8 S
+open arch 6 15 S
+open door 11 10 E
+open arch 19 13 S
+open gate 19 15 S
+open arch 10 18 E
+open arch 15 18 E
+
+# Shrine: a lectern between wooden columns, lit by a double candle stand.
+pillar stoneColumnWood_N 3 4
+pillar stoneColumnWood_N 6 4
+prop bookStand_N 4 5 solid
+prop chestClosed_S 5 2 solid
+prop candleStandDouble_N 2 2 solid
+light 2 2 40 1.00 0.66 0.32 4.5
+
+# Hall: four pillars, a round table, two candle stands by the back wall.
+pillar stoneColumn_N 5 17
+pillar stoneColumn_N 7 17
+pillar stoneColumn_N 5 19
+pillar stoneColumn_N 7 19
+prop tableRoundChairs_N 8 20 solid
+prop barrel_N 3 21 solid
+prop woodenCrates_N 9 15 solid
+prop candleStandDouble_N 3 15 solid
+prop candleStand_N 9 21 solid
+light 3 15 40 1.00 0.68 0.34 5.0
+light 9 21 38 1.00 0.62 0.30 4.0
+
+# Library: shelving walls, two free-standing book stacks, a carpet runner, reading tables.
+prop bookcaseWideBooks_S 13 5 solid tall
+prop bookcaseBooksLadder_S 14 5 solid tall
+prop bookcaseBooks_S 18 5 solid tall
+prop bookcaseWideBooks_S 19 5 solid tall
+prop bookcaseBooks_S 13 8 solid tall
+prop bookcaseWideBooks_S 14 8 solid tall
+prop bookcaseBooksLadder_S 18 8 solid tall
+prop bookcaseBooks_S 19 8 solid tall
+prop floorCarpetEnd_E 16 3
+prop floorCarpet_E 16 4
+prop floorCarpet_E 16 5
+prop floorCarpet_E 16 6
+prop floorCarpet_E 16 7
+prop floorCarpet_E 16 8
+prop floorCarpet_E 16 9
+prop floorCarpet_E 16 10
+prop floorCarpetEnd_W 16 11
+prop displayCaseSword_E 16 2 solid
+prop displayCaseBooks_N 16 7 solid
+prop longTableDecoratedChairsBooks_N 13 11 solid
+prop longTableChairs_N 19 11 solid
+prop libraryChair_N 21 7 solid
+prop bookStand_E 12 7 solid
+prop candleStand_N 12 3 solid
+prop candleStand_N 20 3 solid
+prop candleStandDouble_N 21 10 solid
+light 12 3 38 1.00 0.70 0.36 5.0
+light 20 3 38 1.00 0.70 0.36 5.0
+light 21 10 40 1.00 0.64 0.30 5.5
+light 16 7 30 0.45 0.62 1.00 3.0
+
+# Vault: chests, barrels and crates; one candle.
+prop chestOpen_S 17 15 solid
+prop chestClosed_E 15 16 solid
+prop chestClosed_S 18 15 solid
+prop barrelsStacked_N 21 15 solid
+prop barrels_N 21 17 solid
+prop barrel_N 21 18 solid
+prop woodenCrates_E 16 21 solid
+prop woodenCrate_N 17 21 solid
+prop woodenPile_N 21 21 solid
+prop barrels_E 15 21 solid
+prop candleStand_N 20 15 solid
+light 20 15 38 1.00 0.60 0.28 4.0
+
+# Passages.
+prop barrel_N 14 19 solid
+
+spawn 6 19
+patrol 6 19 6 16 6 11 9 10 12 10 15 11 19 12 19 14 19 17 16 18 12 18 8 18 6 19
+]]

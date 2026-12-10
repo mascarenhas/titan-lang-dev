@@ -1,0 +1,347 @@
+--- Arcane Library: a zoomable isometric dungeon drawn live with `titan-gpu` inside a
+-- `titan-cui` window, from ONE source for a native window and the browser.
+--
+-- Walk with WASD or the arrow keys (click the scene first to give it the keyboard), click a
+-- floor tile to walk there, zoom with the wheel or the slider, drag to pan (free camera).
+--
+--   --frames=N     quit after N frames (fixed 1/60 s steps; CUI_SCREENSHOT=file.png saves a PNG)
+--   --patrol       start walking the patrol loop
+--   --zoom=Z       start zoom (0.4 .. 2.5)          --free     start with the free camera
+--   --debug        start with the sightline overlay  --at=X,Y   start at ground point X, Y
+--   --nocut        start with the wall cutaway off   --ambient=A  start ambient level
+--   --unlit        draw without the lightmap (sprite check)
+--   --freeze=N     fixed 1/60 s steps, then time stops after frame N (the app keeps running and
+--                  drawing the same picture: browser captures, where returning ends the page)
+-- @module main
+local cui = import "cui"
+local app = import "cui.app"
+local layout = import "cui.layout"
+local controls = import "cui.controls"
+local gpu = import "gpu"
+local io = import "io"
+local math = import "math"
+local strings = import "string"
+local timer = import "timer"
+local atlas = import "dungeon.atlas"
+local map = import "dungeon.map"
+local explorer = import "dungeon.explorer"
+local renderer = import "dungeon.renderer"
+local gcui = import "gpu.cui"
+
+local const MIN_ZOOM: float = 0.4
+local const MAX_ZOOM: float = 2.5
+local const VIEW_ID: string = "dungeon"
+
+local function option(args: {string}, prefix: string): string?
+  for i = 1, #args do
+    const a = args[i]
+    if strings.sub(a, 1, #prefix) == prefix then return strings.sub(a, #prefix + 1) end
+  end
+  return nil
+end
+
+local function flag(args: {string}, name: string): boolean
+  for i = 1, #args do
+    if args[i] == name then return true end
+  end
+  return false
+end
+
+local function parse_float(s: string, default: float): float
+  const v? = math.tonumber(s)
+  if v is float then return v as float end
+  if v is integer then return (v as integer) * 1.0 end
+  return default
+end
+
+local function number_option(args: {string}, prefix: string, default: float): float
+  const s? = option(args, prefix)
+  if s == nil then return default end
+  return parse_float(s, default)
+end
+
+local function clamp(v: float, lo: float, hi: float): float
+  return math.max(lo, math.min(hi, v))
+end
+
+--- Everything the UI changes, and what outlives a GPU device.
+local record Demo
+  const host: gcui.Host
+  const view: gcui.Viewport
+  const cat: atlas.Catalog
+  const pixels: atlas.Pixels
+  const world: map.World
+  const who: explorer.Explorer
+  scene: renderer.Renderer?
+  devices: integer
+  cam_x: float
+  cam_y: float
+  zoom: float
+  follow: boolean
+  cutaway: boolean
+  debug: boolean
+  const lighting: boolean
+  ambient: float
+  lantern: float
+  time: float
+  frames: integer
+  -- Print input events (tools/input-test.sh).
+  const input_log: boolean
+  was_focused: boolean
+  was_keys: boolean
+  was_hovered: boolean
+  was_pressed: boolean
+  -- The pointer moved more than a few points while held: a pan, not a click.
+  dragged: boolean
+  drag_distance: float
+end
+
+local function Demo:camera_target(): (float, float)
+  const x, y = map.iso(self.who.x, self.who.y)
+  return x, y - 30.0
+end
+
+local function Demo:panel(ui: cui.Context)
+  layout.column { ui = ui, pad = 14.0, gap = 10.0, width = cui.px(292.0), height = cui.FIT, body = function ()
+    layout.card { ui = ui, id = "hud", width = cui.FILL, pad = 14.0, gap = 8.0, body = function ()
+      controls.heading(ui, "Arcane Library", 3)
+      controls.text(ui, "Live isometric renderer: titan-gpu in a titan-cui window")
+      const zc, z = controls.slider { ui = ui, label = "Zoom", min = MIN_ZOOM, max = MAX_ZOOM, value = self.zoom,
+                                      show_value = true, format = "%.2fx" }
+      if zc then self.zoom = z end
+      layout.row { ui = ui, gap = 6.0, body = function ()
+        if controls.button { ui = ui, label = "-" } then self.zoom = clamp(self.zoom / 1.25, MIN_ZOOM, MAX_ZOOM) end
+        if controls.button { ui = ui, label = "+" } then self.zoom = clamp(self.zoom * 1.25, MIN_ZOOM, MAX_ZOOM) end
+        if controls.button { ui = ui, label = "Overview" } then
+          self.zoom = MIN_ZOOM
+          self.follow = false
+          self.cam_x, self.cam_y = map.iso(self.world.width * 0.5, self.world.height * 0.5)
+        end
+      end }
+      const fc, fv = controls.switch { ui = ui, label = "Follow explorer", value = self.follow }
+      if fc then self.follow = fv end
+      const pc, pv = controls.switch { ui = ui, label = "Patrol", value = self.who.patrol }
+      if pc then
+        self.who.patrol = pv
+        if not pv then self.who:stop() end
+      end
+      const cc, cv = controls.switch { ui = ui, label = "Wall cutaway", value = self.cutaway }
+      if cc then self.cutaway = cv end
+      const dc, dv = controls.switch { ui = ui, label = "Sightline overlay", value = self.debug }
+      if dc then self.debug = dv end
+      const ac, av = controls.slider { ui = ui, label = "Ambient", min = 0.0, max = 1.0, value = self.ambient,
+                                       show_value = true, format = "%.2f" }
+      if ac then self.ambient = av end
+      const lc, lv = controls.slider { ui = ui, label = "Lantern radius", min = 2.0, max = 9.0, value = self.lantern,
+                                       show_value = true, format = "%.1f tiles" }
+      if lc then self.lantern = lv end
+    end }
+    layout.card { ui = ui, id = "stats", width = cui.FILL, pad = 12.0, gap = 4.0, body = function ()
+      const w = self.who
+      controls.text(ui, strings.format("Explorer (%.2f, %.2f)  tile %d, %d", w.x, w.y,
+                                       math.tointeger(math.floor(w.x + 0.5)) or 0,
+                                       math.tointeger(math.floor(w.y + 0.5)) or 0))
+      const sc? = self.scene
+      if sc ~= nil then
+        const st = sc.stats
+        controls.text(ui, strings.format("%d draw calls, %d quads (%d floor tiles, %d upright)", st.draw_calls,
+                                         st.quads, st.floors, st.pieces))
+        controls.text(ui, strings.format("%d light polygon points, %d pieces faded, atlas level %d",
+                                         st.light_points, st.faded, st.level))
+        if st.dropped_quads > 0 or st.dropped_light_vertices > 0 or st.dropped_glows > 0 or st.dropped_lines > 0 then
+          controls.text(ui, strings.format("Cap drops: %d quads, %d light verts, %d glows, %d lines",
+                                           st.dropped_quads, st.dropped_light_vertices, st.dropped_glows,
+                                           st.dropped_lines))
+        end
+      else
+        controls.text(ui, "No GPU context (software renderer)")
+      end
+      controls.text(ui, "WASD / arrows: walk   click: walk there   wheel: zoom   drag: pan")
+    end }
+  end }
+end
+
+local function Demo:render(target: gpu.Target, dt: float)
+  const dev? = self.host:device()
+  if dev == nil then return end
+  local sc? = self.scene
+  if sc == nil or sc:device() ~= dev then
+    if sc ~= nil then sc:close() end
+    const made = renderer.new(dev, self.cat, self.pixels, self.world)
+    self.scene = made
+    self.devices = self.devices + 1
+    io.print(strings.format("dungeon: device %d at frame %d: %s", self.devices, self.frames, dev:describe()))
+    sc = made
+  end
+  sc:render(target, renderer.Frame { cam_x = self.cam_x, cam_y = self.cam_y, zoom = self.zoom, ambient = self.ambient,
+                                     lantern_radius = self.lantern, cutaway = self.cutaway, debug = self.debug,
+                                     lighting = self.lighting, time = self.time, dt = dt }, self.who)
+end
+
+-- One frame of input, simulation and drawing.
+local function Demo:frame(ui: cui.Context, dt: float)
+  self.frames = self.frames + 1
+  self.time = self.time + dt
+  layout.box { ui = ui, id = "stage", dir = cui.STACK, width = cui.FILL, height = cui.FILL, body = function ()
+    const i = self.view:show { ui = ui, id = VIEW_ID, focusable = true,
+                               render = function (target: gpu.Target) self:render(target, dt) end }
+    -- Keyboard: 8-way walking while the scene has the keyboard.
+    local kx, ky = 0.0, 0.0
+    if i.focused then
+      if ui:key_down(cui.KEY_A) or ui:key_down(cui.KEY_LEFT) then kx = kx - 1.0 end
+      if ui:key_down(cui.KEY_D) or ui:key_down(cui.KEY_RIGHT) then kx = kx + 1.0 end
+      if ui:key_down(cui.KEY_W) or ui:key_down(cui.KEY_UP) then ky = ky - 1.0 end
+      if ui:key_down(cui.KEY_S) or ui:key_down(cui.KEY_DOWN) then ky = ky + 1.0 end
+      if ui:key_pressed(cui.KEY_EQUAL) then self.zoom = clamp(self.zoom * 1.25, MIN_ZOOM, MAX_ZOOM) end
+      if ui:key_pressed(cui.KEY_MINUS) then self.zoom = clamp(self.zoom / 1.25, MIN_ZOOM, MAX_ZOOM) end
+    end
+    if kx ~= 0.0 or ky ~= 0.0 then self.follow = true end
+    if self.input_log then
+      if i.focused ~= self.was_focused then io.print("dungeon: input focused=" .. (i.focused and "true" or "false")) end
+      const keys = kx ~= 0.0 or ky ~= 0.0
+      if keys ~= self.was_keys then
+        io.print(strings.format("dungeon: input keys=(%.0f,%.0f) at (%.2f,%.2f)", kx, ky, self.who.x, self.who.y))
+      end
+      if i.hovered ~= self.was_hovered or i.pressed ~= self.was_pressed then
+        io.print(strings.format("dungeon: input hovered=%s pressed=%s clicked=%s at (%.0f,%.0f)",
+                                i.hovered and "true" or "false", i.pressed and "true" or "false",
+                                i.clicked and "true" or "false", i.mouse_x, i.mouse_y))
+      end
+      self.was_focused, self.was_keys, self.was_hovered, self.was_pressed = i.focused, keys, i.hovered, i.pressed
+    end
+    const s = self.zoom * 0.5 / i.scale -- screen points per iso pixel
+    -- Wheel: zoom about the pointer.
+    if i.wheel_y ~= 0.0 then
+      const old = self.zoom
+      self.zoom = clamp(self.zoom * (1.15 ^ i.wheel_y), MIN_ZOOM, MAX_ZOOM)
+      if self.input_log then io.print(strings.format("dungeon: input wheel=%.2f zoom %.2f -> %.2f", i.wheel_y, old, self.zoom)) end
+      if not self.follow and i.hovered then
+        const ax = self.cam_x + (i.mouse_x - i.w * 0.5) / (old * 0.5 / i.scale)
+        const ay = self.cam_y + (i.mouse_y - i.h * 0.5) / (old * 0.5 / i.scale)
+        const ns = self.zoom * 0.5 / i.scale
+        self.cam_x = ax - (i.mouse_x - i.w * 0.5) / ns
+        self.cam_y = ay - (i.mouse_y - i.h * 0.5) / ns
+      end
+    end
+    -- Pointer: a drag pans (and frees the camera), a click walks there.
+    if i.pressed and (i.drag_dx ~= 0.0 or i.drag_dy ~= 0.0) then
+      self.drag_distance = self.drag_distance + math.abs(i.drag_dx) + math.abs(i.drag_dy)
+      if not self.dragged and self.drag_distance > 3.0 then
+        if self.input_log then io.print("dungeon: input drag (camera now free)") end
+        self.dragged = true
+        self.follow = false
+      end
+      if self.dragged then
+        self.cam_x = self.cam_x - i.drag_dx / s
+        self.cam_y = self.cam_y - i.drag_dy / s
+      end
+    end
+    if i.clicked and not self.dragged then
+      const px = self.cam_x + (i.mouse_x - i.w * 0.5) / s
+      const py = self.cam_y + (i.mouse_y - i.h * 0.5) / s
+      const gx, gy = map.ground(px, py)
+      const ok = self.who:walk_to(self.world, gx, gy)
+      if ok then self.follow = true end
+      if self.input_log then
+        io.print(strings.format("dungeon: input click at (%.2f,%.2f) -> walk %s", gx, gy, ok and "ok" or "unreachable"))
+      end
+    end
+    if i.released then
+      self.dragged = false
+      self.drag_distance = 0.0
+    end
+    self.who:update(self.world, dt, kx, ky)
+    if self.follow then
+      const tx, ty = self:camera_target()
+      const k = math.min(1.0, dt * 6.0)
+      self.cam_x = self.cam_x + (tx - self.cam_x) * k
+      self.cam_y = self.cam_y + (ty - self.cam_y) * k
+    end
+    self:panel(ui)
+  end }
+end
+
+function main(args: {string}): integer
+  const limit = math.tointeger(number_option(args, "--frames=", 0.0)) or 0
+  const freeze = math.tointeger(number_option(args, "--freeze=", 0.0)) or 0
+  const window = app.create { title = "Arcane Library - titan-gpu + titan-cui", width = 1280, height = 800,
+                              theme = cui.THEME_DARK, renderer = app.RENDERER_OPENGL, continuous = true }
+  defer window:close()
+  const ui = window:ui()
+  const host = gcui.attach(ui)
+  defer host:close()
+  if host:device() == nil then
+    io.print("dungeon: no GPU context (software renderer); nothing to show")
+    return 3
+  end
+  const t0 = timer.monotonic_ns()
+  const cat = atlas.catalog()
+  const pixels = atlas.decode()
+  const world = map.build(cat)
+  local sx, sy = world.spawn_x, world.spawn_y
+  const at? = option(args, "--at=")
+  if at ~= nil then
+    const comma? = strings.find(at, ",", 1)
+    if comma ~= nil then
+      sx = parse_float(strings.sub(at, 1, comma - 1), sx)
+      sy = parse_float(strings.sub(at, comma + 1), sy)
+    end
+  end
+  const who = explorer.new(sx, sy)
+  who.patrol = flag(args, "--patrol")
+  io.print(strings.format("dungeon: atlas %dx%d, %d sprites, %d floor tiles, %d upright pieces, %d lights, "
+                          .. "%d sight segments; decoded in %.1f ms", pixels.width, pixels.height, #cat.sprites,
+                          #world.floors, #world.pieces, #world.lights, #world.sight // 4,
+                          (timer.monotonic_ns() - t0) / 1.0e6))
+  const view = host:viewport(false)
+  defer view:close()
+  const demo = Demo { host = host, view = view, cat = cat, pixels = pixels, world = world, who = who, scene = nil,
+                      devices = 0, cam_x = 0.0, cam_y = 0.0, zoom = clamp(number_option(args, "--zoom=", 1.0), MIN_ZOOM, MAX_ZOOM),
+                      follow = not flag(args, "--free"), cutaway = not flag(args, "--nocut"), debug = flag(args, "--debug"),
+                      lighting = not flag(args, "--unlit"),
+                      ambient = clamp(number_option(args, "--ambient=", 0.36), 0.0, 1.0), lantern = 5.5, time = 0.0,
+                      frames = 0, input_log = flag(args, "--input-log"), was_focused = false, was_keys = false,
+                      was_hovered = false, was_pressed = false,
+                      dragged = false, drag_distance = 0.0 }
+  if demo.follow then
+    demo.cam_x, demo.cam_y = demo:camera_target()
+  else
+    demo.cam_x, demo.cam_y = map.iso(world.width * 0.5, world.height * 0.5)
+  end
+  local last = timer.monotonic_ns()
+  local focused = false
+  local frame_ns = 0
+  while window:frame() do
+    const now = timer.monotonic_ns()
+    local dt = (now - last) / 1.0e9
+    last = now
+    if limit > 0 or freeze > 0 or dt > 0.1 then dt = 1.0 / 60.0 end
+    if freeze > 0 and demo.frames >= freeze then
+      dt = 0.0
+      if demo.frames == freeze then io.print("dungeon: frozen at frame " .. freeze) end
+    end
+    const f0 = timer.monotonic_ns()
+    demo:frame(window:ui(), dt)
+    frame_ns = frame_ns + (timer.monotonic_ns() - f0)
+    if not focused then
+      view:focus(window:ui(), VIEW_ID)
+      focused = true
+    end
+    if demo.frames % 60 == 0 then
+      const sc? = demo.scene
+      if sc ~= nil then
+        const st = sc.stats
+        io.print(strings.format("dungeon: frame %d pos=(%.2f,%.2f) dir=%d %s walked=%.1f draws=%d quads=%d "
+                                .. "floors=%d pieces=%d faded=%d light_points=%d level=%d frame_cpu=%.2fms",
+                                demo.frames, who.x, who.y, who.dir, who:frame_name(), who.walked, st.draw_calls,
+                                st.quads, st.floors, st.pieces, st.faded, st.light_points, st.level,
+                                frame_ns / 60.0 / 1.0e6))
+      end
+    end
+    if demo.frames % 60 == 0 then frame_ns = 0 end
+    if limit > 0 and demo.frames >= limit then window:quit() end
+  end
+  const sc? = demo.scene
+  if sc ~= nil then sc:close() end
+  return 0
+end
