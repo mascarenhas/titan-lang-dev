@@ -95,8 +95,10 @@ local record SimApp
   pulse_prograde: float
   pulse_retro: float
   cam_hint_timer: float
-  burn_pointer_owned: boolean
-  retro_pointer_owned: boolean
+  -- Pointer burn capture state: 0 = idle, 1 = active on button, 2 = cancelled after pointer leave
+  -- until physical mouse release (prevents re-entry re-ignition and stray release tap pulses, R10).
+  burn_pointer_state: integer
+  retro_pointer_state: integer
   burn_pointer_held: boolean
   retro_pointer_held: boolean
   last_burn_mode: integer
@@ -329,42 +331,46 @@ local function SimApp:frame(window: app.App, u: cui.Context)
     const m_down = u:mouse_down(cui.MOUSE_LEFT)
     const m_pressed = u:mouse_clicked(cui.MOUSE_LEFT)
     if ev.help_open_next then
-      self.burn_pointer_owned = false
-      self.retro_pointer_owned = false
+      self.burn_pointer_state = 0
+      self.retro_pointer_state = 0
       self.burn_pointer_held = false
       self.retro_pointer_held = false
       self.pulse_prograde = 0.0
       self.pulse_retro = 0.0
     else
-      const was_burn_owned = self.burn_pointer_owned
-      if ev.burn_hovered and m_pressed and m_down then
-        self.burn_pointer_owned = true
-      elseif not m_down then
-        self.burn_pointer_owned = false
+      const prev_burn_state = self.burn_pointer_state
+      if not m_down then
+        self.burn_pointer_state = 0
+      elseif prev_burn_state == 0 and ev.burn_hovered and m_pressed then
+        self.burn_pointer_state = 1
+      elseif prev_burn_state == 1 and not ev.burn_hovered then
+        self.burn_pointer_state = 2
       end
-      const next_burn_held = self.burn_pointer_owned and ev.burn_hovered and m_down
+      const next_burn_held = self.burn_pointer_state == 1 and ev.burn_hovered and m_down
       if self.input_log and next_burn_held ~= self.burn_pointer_held then
         io.print("gravity: input btn=burn held=" .. (next_burn_held and "true" or "false"))
       end
       self.burn_pointer_held = next_burn_held
-      if ev.burn_clicked and not was_burn_owned then
+      if ev.burn_clicked and prev_burn_state == 0 then
         self.pulse_prograde = TAP_PULSE_SECS
         self.dirty = true
         if self.input_log then io.print("gravity: input btn=burn pulse") end
       end
 
-      const was_retro_owned = self.retro_pointer_owned
-      if ev.retro_hovered and m_pressed and m_down then
-        self.retro_pointer_owned = true
-      elseif not m_down then
-        self.retro_pointer_owned = false
+      const prev_retro_state = self.retro_pointer_state
+      if not m_down then
+        self.retro_pointer_state = 0
+      elseif prev_retro_state == 0 and ev.retro_hovered and m_pressed then
+        self.retro_pointer_state = 1
+      elseif prev_retro_state == 1 and not ev.retro_hovered then
+        self.retro_pointer_state = 2
       end
-      const next_retro_held = self.retro_pointer_owned and ev.retro_hovered and m_down
+      const next_retro_held = self.retro_pointer_state == 1 and ev.retro_hovered and m_down
       if self.input_log and next_retro_held ~= self.retro_pointer_held then
         io.print("gravity: input btn=retro held=" .. (next_retro_held and "true" or "false"))
       end
       self.retro_pointer_held = next_retro_held
-      if ev.retro_clicked and not was_retro_owned then
+      if ev.retro_clicked and prev_retro_state == 0 then
         self.pulse_retro = TAP_PULSE_SECS
         self.dirty = true
         if self.input_log then io.print("gravity: input btn=retro pulse") end
@@ -640,8 +646,8 @@ function main(args: {string}): integer
     pulse_prograde = 0.0,
     pulse_retro = 0.0,
     cam_hint_timer = 0.0,
-    burn_pointer_owned = false,
-    retro_pointer_owned = false,
+    burn_pointer_state = 0,
+    retro_pointer_state = 0,
     burn_pointer_held = false,
     retro_pointer_held = false,
     last_burn_mode = 0,
