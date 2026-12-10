@@ -4,7 +4,7 @@ import { StreamLanguage, type StreamParser, type StringStream } from "@codemirro
 
 // Sets rather than records: lookups take arbitrary identifiers such as
 // `constructor`, which a plain object would match through its prototype.
-const KEYWORDS = new Set([
+export const TITAN_KEYWORDS = new Set([
   "and", "as", "break", "case", "catch", "const", "defer", "do", "else", "elseif", "end",
   "for", "foreign", "function", "goto", "if", "import", "in", "interface", "is", "local",
   "not", "or", "owned", "raise", "record", "repeat", "return", "then", "type", "union",
@@ -69,7 +69,7 @@ function shortString(stream: StringStream, state: TitanState, quote: string): st
 }
 
 function name(stream: StringStream, state: TitanState, text: string): string {
-  if (KEYWORDS.has(text)) {
+  if (TITAN_KEYWORDS.has(text)) {
     if (CLOSERS.has(text)) state.depth = Math.max(0, state.depth - 1);
     // `function` after `:` is a type annotation, not a block.
     if (OPENERS.has(text) && !(text === "function" && state.lastSignificant === ":")) state.depth++;

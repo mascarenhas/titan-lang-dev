@@ -1,5 +1,6 @@
 // The project editor: one CodeMirror view, one preserved EditorState per file.
 import {
+  acceptCompletion,
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
@@ -8,7 +9,7 @@ import {
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { javascript } from "@codemirror/lang-javascript";
-import { bracketMatching, indentOnInput, indentUnit } from "@codemirror/language";
+import { bracketMatching, indentOnInput, indentUnit, syntaxTree } from "@codemirror/language";
 import { lintKeymap, previousDiagnostic, setDiagnostics, type Diagnostic as CmDiagnostic } from "@codemirror/lint";
 import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import {
@@ -41,7 +42,7 @@ import { el } from "./dom";
 import { cassiniEditorTheme, cassiniHighlighting } from "./highlight";
 import { renderHighlighted } from "./highlight-code";
 import { isMarkdownPath, markdownLanguage } from "./markdown-language";
-import { titanLanguage } from "./titan-language";
+import { TITAN_KEYWORDS, titanLanguage } from "./titan-language";
 
 import { isDtsPath, isTitanPath } from "../engine";
 export { isDtsPath, isMarkdownPath, isTitanPath };
@@ -195,6 +196,33 @@ const COMPLETION_TYPES: Record<string, string> = {
   constant: "constant",
   keyword: "keyword",
 };
+const MEMBER_TRIGGER = /(?:[A-Za-z_][A-Za-z0-9_]*|[)\]}])(?:\.[A-Za-z_][A-Za-z0-9_]*|\.|:[A-Za-z_][A-Za-z0-9_]*|:)$/;
+const IMPORT_TRIGGER = /(?:^|[^\w])import\s+["'][A-Za-z0-9_.-]*$/;
+const IDENT_PREFIX = /(?:^|[^0-9A-Za-z_])([A-Za-z_][A-Za-z0-9_]*)$/;
+const NON_TRIGGER_WORDS = new Set([...TITAN_KEYWORDS, "true", "false", "nil"]);
+
+/**
+ * Decides whether semantic completion should query the compiler at `pos`.
+ * Explicit requests (`Ctrl-Space`) always run; while typing, only member/method
+ * triggers (`.` / `:`), `import "` paths, or non-keyword identifier prefixes
+ * (2+ chars outside comments, strings, and numbers) query the compiler — never
+ * trailing spaces, operators, or line endings.
+ */
+export function shouldAutoComplete(state: EditorState, pos: number, explicit: boolean): boolean {
+  if (explicit) return true;
+  const line = state.doc.lineAt(pos);
+  const before = line.text.slice(0, pos - line.from);
+  if (before.length === 0) return false;
+  if (IMPORT_TRIGGER.test(before)) return true;
+  const nodeName = syntaxTree(state).resolveInner(pos, -1).name;
+  if (nodeName === "lineComment" || nodeName === "blockComment" || nodeName === "string" || nodeName === "number") {
+    return false;
+  }
+  if (MEMBER_TRIGGER.test(before)) return true;
+  const ident = IDENT_PREFIX.exec(before);
+  if (!ident || ident[1].length < 2) return false;
+  return !NON_TRIGGER_WORDS.has(ident[1]);
+}
 
 export interface EditorController {
   readonly view: EditorView;
@@ -236,10 +264,16 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
         return { pos: hover.at.from, end: hover.at.to, create: () => ({ dom: hoverCard(hover, hooks.openLocation) }) };
       }),
       autocompletion({
+        selectOnOpen: false,
+        defaultKeymap: false,
         override: [
           async (context) => {
+            if (!shouldAutoComplete(context.state, context.pos, context.explicit)) return null;
             const result = await hooks.complete(path, context.pos);
             if (!result || result.replace.path !== path || result.items.length === 0) return null;
+            const prevChar =
+              result.replace.from > 0 ? context.state.sliceDoc(result.replace.from - 1, result.replace.from) : "";
+            const validFor = prevChar === '"' || prevChar === "'" ? /^[A-Za-z0-9_.-]*$/ : /^[A-Za-z0-9_]*$/;
             return {
               from: result.replace.from,
               to: result.replace.to,
@@ -257,11 +291,12 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
                     : undefined,
                 }),
               ),
-              validFor: /^[A-Za-z_][A-Za-z0-9_]*$/,
+              validFor,
             };
           },
         ],
       }),
+      Prec.highest(keymap.of([...completionKeymap, { key: "Tab", run: acceptCompletion }])),
     ];
   }
 
@@ -283,8 +318,8 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
       history(),
       drawSelection(),
       dropCursor(),
-      EditorState.tabSize.of(4),
-      indentUnit.of("    "),
+      EditorState.tabSize.of(2),
+      indentUnit.of("  "),
       indentOnInput(),
       bracketMatching(),
       closeBrackets(),
@@ -296,7 +331,6 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
         ...defaultKeymap,
         ...searchKeymap,
         ...historyKeymap,
-        ...completionKeymap,
         ...lintKeymap,
         indentWithTab,
       ]),

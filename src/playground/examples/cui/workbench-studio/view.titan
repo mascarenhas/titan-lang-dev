@@ -40,6 +40,8 @@ record Screen
   --- The last drop on the tree: its nodes, and where they went.
   const dropped: {integer}
   drop_target: integer
+  --- Current keyboard/click cursor in the file tree (1-based; 0 for none).
+  cursor: integer
 end
 
 local function clear<|T|>(items: {T})
@@ -50,12 +52,17 @@ end
 function Screen.new(p: project.Project, w: workspace.Workspace, a: assistant.Assistant, ask: function(string)): Screen
   const none = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
   return { p = p, w = w, a = a, composer = cui.TextBuffer("", 512), ask = ask, ratio = 0.58, tree = none,
-           cards = {}, labels = 0, drop_checks = 0, dropped = {}, drop_target = 0 }
+           cards = {}, labels = 0, drop_checks = 0, dropped = {}, drop_target = 0, cursor = 0 }
 end
 
 local function icon_of(p: project.Project, n: integer): string
-  if p:is_folder(n) then return icons.FOLDER end
-  return icons.FILE
+  case p.nodes[n]
+  when folder() then
+    if p:is_open(n) then return icons.FOLDER_OPEN end
+    return icons.FOLDER
+  when file() then
+    return icons.FILE
+  end
 end
 
 local function Screen:files(ui: cui.Context)
@@ -63,31 +70,36 @@ local function Screen:files(ui: cui.Context)
   layout.column { ui = ui, id = "files-box", width = cui.px(220.0), height = cui.FILL, pad = 8.0, gap = 6.0,
                   bg = cui.COLOR_SURFACE, body = function ()
     controls.text { ui = ui, text = "PROJECT", size = 12.0, color = cui.COLOR_TEXT_MUTED }
-    const events = data.tree_table { ui = ui, id = "files", columns = COLUMNS, nodes = p.nodes, height = cui.FILL,
-                                     draggable = true,
+    const events, cursor = data.tree_table { ui = ui, id = "files", columns = COLUMNS, nodes = p.tree_nodes,
+                                             height = cui.FILL, root = p.root, cursor = self.cursor,
+                                             draggable = true,
       label = function (n: integer): string
         self.labels = self.labels + 1
-        return project.NAMES[n]
+        return p.nodes[n]:name()
       end,
-      -- The top level holds only what is there: dragged files go into a folder or next to
-      -- a file inside one (CUI itself offers "inside" only on folders).
-      can_drop = function (target: integer, where: integer): boolean
+      can_drop = function (_target: integer, _where: integer): boolean
         self.drop_checks = self.drop_checks + 1
-        return where == cui.TREE_DROP_INSIDE or p.nodes[target].parent ~= 0
+        return true
       end,
       body = function ()
         while true do
           const n = data.tree_table_row(ui)
           if n == 0 then break end
-          data.tree_table_name(ui, project.NAMES[n], icon_of(p, n))
+          data.tree_table_name(ui, p.nodes[n]:name(), icon_of(p, n))
         end
       end }
-    if events.activated == project.MAIN or events.activated == project.PLUGIN_LUA then self.w.file = events.activated end
+    p:clear_loading(events.load)
+    const picked = events.activated > 0 and events.activated or (cursor ~= self.cursor and cursor or 0)
+    self.cursor = cursor
+    if picked > 0 then
+      const file? = p:file_at(picked)
+      if file ~= nil then self.w.file = file end
+    end
     if #events.dropped > 0 then
       clear(self.dropped)
       for i = 1, #events.dropped do self.dropped[i] = events.dropped[i] end
       self.drop_target = events.drop_target
-      data.tree_move(p.nodes, 1, events.dropped, events.drop_target, events.drop_where)
+      p:move_nodes(events.dropped, events.drop_target, events.drop_where)
     end
   end }
   self.tree = ui:rect_of(ui:make_id("files-box"))

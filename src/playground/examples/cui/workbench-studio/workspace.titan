@@ -16,35 +16,29 @@ local const TABS: {string} = { "Editor", "Diff" }
 
 --- The open file, its log and which tab shows.
 record Workspace
-  --- The file open in the editor: project.MAIN or project.PLUGIN_LUA.
-  file: integer
+  --- The file open in the editor.
+  file: project.File
   tab: integer
-  const main: cui.TextBuffer
-  const plugin: cui.TextBuffer
   const log: data.LogBuffer
   --- Lines of the assistant's log already copied into `log`.
   copied: integer
 end
 
---- The workspace as the workbench opens it: main.titan edited, in the editor.
-function Workspace.new(): Workspace
-  const w: Workspace = { file = project.MAIN, tab = TAB_EDITOR, main = cui.TextBuffer(project.EDITED, 4096),
-                         plugin = cui.TextBuffer(project.PLUGIN, 4096), log = data.LogBuffer(256, 16384),
-                         copied = 0 }
+--- The workspace as the workbench opens it: `file` open in the editor.
+function Workspace.new(file: project.File): Workspace
+  const w: Workspace = { file = file, tab = TAB_EDITOR, log = data.LogBuffer(256, 16384), copied = 0 }
   w.log:append(cui.LOG_INFO, "workbench: opened src/main.titan", 0.0)
   return w
 end
 
 --- The editor's buffer for the open file.
 function Workspace:buffer(): cui.TextBuffer
-  if self.file == project.PLUGIN_LUA then return self.plugin end
-  return self.main
+  return self.file.edited
 end
 
 --- The open file's language for highlighting.
 function Workspace:lang(): string
-  if self.file == project.PLUGIN_LUA then return "lua" end
-  return "titan"
+  return self.file.lang
 end
 
 --- Copy the assistant's new log lines into the log view's buffer.
@@ -59,8 +53,7 @@ end
 --- The middle pane.
 -- @param ui The frame's context.
 function Workspace:build(ui: cui.Context)
-  local saved = project.SAVED
-  if self.file == project.PLUGIN_LUA then saved = project.PLUGIN end
+  const saved = self.file.saved
   layout.column { ui = ui, width = cui.FILL, height = cui.FILL, gap = 8.0, body = function ()
     const changed, tab = navigation.tabs { ui = ui, id = "tabs", items = TABS, index = self.tab }
     if changed then self.tab = tab end

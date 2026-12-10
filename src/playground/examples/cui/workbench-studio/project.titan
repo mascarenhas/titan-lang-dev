@@ -5,6 +5,32 @@
 local cui = import "cui"
 local data = import "cui.data"
 
+--- An editable source file in the project.
+record File
+  const lang: string
+  const saved: string
+  const edited: cui.TextBuffer
+end
+
+--- New file whose editor buffer starts at `edited` (default `saved`).
+function File.new(lang: string, saved: string, edited: string?): File
+  return { lang = lang, saved = saved, edited = cui.TextBuffer(edited or saved) }
+end
+
+--- A node in the project tree: either a file (optionally editable) or a folder.
+union Node
+  file(name: string, file: File?)
+  folder(name: string, children: {Node})
+end
+
+--- The node's display name.
+function Node:name(): string
+  case self
+  when folder(name) then return name
+  when file(name) then return name
+  end
+end
+
 --- The saved `main.titan`: what the diff compares the editor against.
 const SAVED: string = [[
 --- A greeting, in Titan.
@@ -48,18 +74,6 @@ end
 return M
 ]]
 
---- The tree's nodes, by index.
-const SRC: integer = 1
-const MAIN: integer = 2
-const VIEW: integer = 3
-const PLUGIN_LUA: integer = 4
-const TESTS: integer = 5
-const VIEW_TEST: integer = 6
-const README: integer = 7
-
---- Each node's name, by index.
-const NAMES: {string} = { "src", "main.titan", "view.titan", "plugin.lua", "tests", "view_test.titan", "README.md" }
-
 --- A card on the board.
 record Card
   --- Unique, and what the board identifies the card by.
@@ -73,26 +87,67 @@ const COLUMN_TITLES: {string} = { "Todo", "Doing", "Done" }
 
 --- The project's state.
 record Project
-  --- The file tree (a flat array linked by index, 1-based; 0 is none).
-  const nodes: {data.TreeNode}
+  --- Domain nodes indexed in parallel with `tree_nodes` (1-based).
+  const nodes: {Node}
+  --- The CUI file tree (a flat array linked by 1-based index; 0 is none).
+  const tree_nodes: {data.TreeNode}
+  --- First top-level node in `tree_nodes` (1-based; updated on top-level moves).
+  root: integer
+  --- The two editable sample files in this project.
+  const main_file: File
+  const plugin_file: File
   --- The board's cards, one array per column.
   const columns: {{Card}}
 end
 
-local function folder(first_child: integer, next_sibling: integer): data.TreeNode
-  return data.TreeNode { parent = 0, first_child = first_child, next_sibling = next_sibling,
-                         flags = cui.TREE_HAS_CHILDREN | cui.TREE_OPEN }
-end
-
-local function file(parent: integer, next_sibling: integer): data.TreeNode
-  return data.TreeNode { parent = parent, first_child = 0, next_sibling = next_sibling, flags = 0 }
+local function flatten(parent: integer, items: {Node}, flat: {Node}, tree_nodes: {data.TreeNode})
+  for i = 1, #items do
+    const item = items[i]
+    const idx = #tree_nodes + 1
+    flat[idx] = item
+    case item
+    when folder(_, children) then
+      const tn = data.TreeNode { parent = parent, first_child = 0, next_sibling = 0,
+                                 flags = cui.TREE_HAS_CHILDREN | cui.TREE_OPEN }
+      tree_nodes[idx] = tn
+      flatten(idx, children, flat, tree_nodes)
+      if #children > 0 then tn.first_child = idx + 1 end
+      if i < #items then tn.next_sibling = #tree_nodes + 1 end
+    when file() then
+      const sibling = i < #items and idx + 1 or 0
+      tree_nodes[idx] = data.TreeNode { parent = parent, first_child = 0, next_sibling = sibling, flags = 0 }
+    end
+  end
 end
 
 --- The project as the workbench opens it.
 function Project.new(): Project
+  const main_file = File("titan", SAVED, EDITED)
+  const plugin_file = File("lua", PLUGIN)
+  const tree: {Node} = {
+    Node.file("README.md"),
+    Node.folder {
+      name = "src",
+      children = {
+        Node.file { name = "main.titan", file = main_file },
+        Node.file { name = "plugin.lua", file = plugin_file },
+        Node.file("view.titan"),
+      },
+    },
+    Node.folder {
+      name = "tests",
+      children = { Node.file("view_test.titan") },
+    },
+  }
+  const flat: {Node} = {}
+  const tree_nodes: {data.TreeNode} = {}
+  flatten(0, tree, flat, tree_nodes)
   return {
-    nodes = { folder(MAIN, TESTS), file(SRC, VIEW), file(SRC, PLUGIN_LUA), file(SRC, 0), folder(VIEW_TEST, README),
-              file(TESTS, 0), data.TreeNode { parent = 0, first_child = 0, next_sibling = 0, flags = 0 } },
+    nodes = flat,
+    tree_nodes = tree_nodes,
+    root = 1,
+    main_file = main_file,
+    plugin_file = plugin_file,
     columns = {
       { Card { id = 1, title = "Excited greetings", tag = "feature" }, Card { id = 2, title = "Read the name from args", tag = "feature" } },
       { Card { id = 3, title = "Highlight Lua plugins", tag = "editor" } },
@@ -103,19 +158,62 @@ end
 
 --- Whether node `n` is a folder.
 function Project:is_folder(n: integer): boolean
-  return self.nodes[n].flags & cui.TREE_HAS_CHILDREN ~= 0
+  case self.nodes[n]
+  when folder() then return true
+  when file() then return false
+  end
+end
+
+--- Whether folder `n` is currently expanded.
+function Project:is_open(n: integer): boolean
+  return self.tree_nodes[n].flags & cui.TREE_OPEN ~= 0
+end
+
+--- The editable file at node `n`, or `nil` for folders and read-only placeholders.
+function Project:file_at(n: integer): File?
+  case self.nodes[n]
+  when file(_, f) then return f
+  when folder() then return nil
+  end
+end
+
+--- First node index with `name`, or 0 when absent.
+function Project:find(name: string): integer
+  for i = 1, #self.nodes do
+    if self.nodes[i]:name() == name then return i end
+  end
+  return 0
 end
 
 --- The children of `parent` (0: the top level), in order.
 function Project:children(parent: integer): {integer}
   const out: {integer} = {}
-  local n = 1
-  if parent ~= 0 then n = self.nodes[parent].first_child end
-  while n ~= 0 do
+  local n = parent == 0 and self.root or self.tree_nodes[parent].first_child
+  for _ = 1, #self.tree_nodes do
+    if n == 0 then break end
     out[#out + 1] = n
-    n = self.nodes[n].next_sibling
+    n = self.tree_nodes[n].next_sibling
   end
   return out
+end
+
+--- Clear lazy-load flags on folders whose children are already in memory (such as an emptied folder).
+function Project:clear_loading(loading: {integer})
+  for i = 1, #loading do
+    const tn = self.tree_nodes[loading[i]]
+    tn.flags = tn.flags & ~cui.TREE_LOADING
+  end
+end
+
+--- Move `moved` nodes relative to `target` and keep the destination folder open.
+function Project:move_nodes(moved: {integer}, target: integer, where: integer)
+  if #moved == 0 or target == 0 then return end
+  self.root = data.tree_move(self.tree_nodes, self.root, moved, target, where)
+  const dest_parent = where == cui.TREE_DROP_INSIDE and target or self.tree_nodes[target].parent
+  if dest_parent > 0 then
+    const tn = self.tree_nodes[dest_parent]
+    tn.flags = (tn.flags | cui.TREE_OPEN) & ~cui.TREE_LOADING
+  end
 end
 
 local function Project:take_card(card: integer): Card?
