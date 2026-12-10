@@ -3,7 +3,7 @@
 // `titan-compiler/lexer.lua`, and `titan-compiler/parser.lua` without needing
 // a running Wasm compiler.
 
-import type { Files, ProfileKey } from '../types.ts';
+import type { Diagnostic, Files, ProfileKey, ProviderId } from '../types.ts';
 
 const SOURCE_LABELS: Record<string, true> = {
   windows: true, darwin: true, linux: true, browser: true, native: true,
@@ -79,17 +79,28 @@ export function browserSelectedTitanFiles(files: Files): Record<string, Selected
 }
 
 /**
- * Addendum A2 / `playground.lua:98-113,168-176`: checks EVERY project filename
+ * Addendum A2 / B6.4 / `playground.lua:98-113,168-176`: checks EVERY project filename
  * sent to `titanc.wasm` (including empty-sentinel non-compiler files like
- * `cui.notes` or `cui/asset.txt`). When any key's first path/module component
- * is `'cui'`, local files take precedence and the `cui` provider is NOT loaded.
+ * `cui.notes` or `gpu/asset.txt`). Returns the first matching local path (bytewise
+ * sorted) whose leading component before `/` or `.` equals `pkg`, or `null` if none.
  */
-export function detectLocalCuiShadow(files: Files): boolean {
+export function detectLocalProviderShadow(files: Files, pkg: ProviderId): string | null {
+  let first: string | null = null;
   for (const path of Object.keys(files)) {
     const match = /^[^/.]+/.exec(path);
-    if (match && match[0] === 'cui') return true;
+    if (match && match[0] === pkg && (first === null || path < first)) first = path;
   }
-  return false;
+  return first;
+}
+
+/** Returns true when any project file's leading component shadows the `'cui'` provider. */
+export function detectLocalCuiShadow(files: Files): boolean {
+  return detectLocalProviderShadow(files, 'cui') !== null;
+}
+
+/** Returns true when any project file's leading component shadows the `'gpu'` provider. */
+export function detectLocalGpuShadow(files: Files): boolean {
+  return detectLocalProviderShadow(files, 'gpu') !== null;
 }
 
 export interface ScannedImport {
@@ -343,17 +354,16 @@ export function scanTitanImports(source: string): ScannedImport[] {
   return imports;
 }
 
-const profileCache = new WeakMap<Files, { keys: string[]; values: string[]; profile: ProfileKey }>();
+const analysisProfileCache = new WeakMap<Files, { keys: string[]; values: string[]; profile: ProfileKey }>();
+const buildProfileCache = new WeakMap<Files, { keys: string[]; values: string[]; profile: ProfileKey }>();
 
-/**
- * Determines which compiler profile (`'base'` or `'cui'`) analyzes `files`.
- * Local `cui` filenames (including sentinels per Addendum A2) always win over
- * the installed `cui` provider so user projects with local `cui.*` stay valid.
- * Memoized per `Files` snapshot object while validating exact keys/values (`P4C-7`).
- */
-export function analysisProfile(files: Files): ProfileKey {
+function cachedProfileFor(
+  cache: WeakMap<Files, { keys: string[]; values: string[]; profile: ProfileKey }>,
+  files: Files,
+  compute: (files: Files) => ProfileKey,
+): ProfileKey {
   const keys = Object.keys(files);
-  const cached = profileCache.get(files);
+  const cached = cache.get(files);
   if (cached && cached.keys.length === keys.length) {
     let same = true;
     for (let i = 0; i < keys.length; i++) {
@@ -364,22 +374,11 @@ export function analysisProfile(files: Files): ProfileKey {
     }
     if (same) return cached.profile;
   }
-  let profile: ProfileKey = 'base';
-  if (!detectLocalCuiShadow(files)) {
-    const active = browserSelectedTitanFiles(files);
-    for (const entry of Object.values(active)) {
-      for (const imp of scanTitanImports(entry.text)) {
-        if (!imp.sourceRequired && (imp.name === 'cui' || imp.name.startsWith('cui.'))) {
-          profile = 'cui';
-          break;
-        }
-      }
-      if (profile === 'cui') break;
-    }
-  }
-  profileCache.set(files, { keys, values: keys.map(k => files[k]), profile });
+  const profile = compute(files);
+  cache.set(files, { keys, values: keys.map(k => files[k]), profile });
   return profile;
 }
+
 /**
  * Resolves the exact selected source files belonging to emitted unit `stem`
  * following `doc/implementation/folder-modules.md:8-15,47-68` (`P4C-7`):
@@ -413,6 +412,122 @@ function selectedFilesForEmittedStem(
 }
 
 /**
+ * Returns the browser-selected `.titan` files reachable from `main` via local
+ * module imports (falling back to all browser-selected files when `main` is absent).
+ */
+function reachableSelectedTitanFiles(files: Files): SelectedTitanFile[] {
+  const active = browserSelectedTitanFiles(files);
+  const root = selectedFilesForEmittedStem('main', active);
+  if (root.length === 0) return Object.values(active);
+  const seenPaths = new Set<string>();
+  const queue: SelectedTitanFile[] = [];
+  const enqueue = (entries: readonly SelectedTitanFile[]) => {
+    for (const entry of entries) {
+      if (!seenPaths.has(entry.path)) {
+        seenPaths.add(entry.path);
+        queue.push(entry);
+      }
+    }
+  };
+  enqueue(root);
+  for (let i = 0; i < queue.length; i++) {
+    const entry = queue[i];
+    for (const imp of scanTitanImports(entry.text)) {
+      const stem = imp.name.replace(/\./g, '/');
+      if (!stem) continue;
+      enqueue(selectedFilesForEmittedStem(stem, active));
+    }
+  }
+  return queue;
+}
+
+function classifyEntriesProfile(entries: readonly SelectedTitanFile[], files: Files): ProfileKey {
+  const cuiShadow = detectLocalCuiShadow(files);
+  const gpuShadow = detectLocalGpuShadow(files);
+  let importsCui = false;
+  let importsGpu = false;
+  let importsGpuCui = false;
+  for (const entry of entries) {
+    for (const imp of scanTitanImports(entry.text)) {
+      if (imp.sourceRequired) continue;
+      if (imp.name === 'cui' || imp.name.startsWith('cui.')) importsCui = true;
+      else if (imp.name === 'gpu.cui' || imp.name.startsWith('gpu.cui.')) {
+        importsGpu = true;
+        importsGpuCui = true;
+      } else if (imp.name === 'gpu' || imp.name.startsWith('gpu.')) {
+        importsGpu = true;
+      }
+    }
+  }
+  const wantGpu = !gpuShadow && importsGpu;
+  const wantCui = !cuiShadow && (importsCui || (wantGpu && importsGpuCui));
+  if (wantCui && wantGpu) return 'cui+gpu';
+  if (wantCui) return 'cui';
+  if (wantGpu) return 'gpu';
+  return 'base';
+}
+
+/**
+ * Determines which compiler profile (`'base'`, `'cui'`, `'gpu'`, or `'cui+gpu'`)
+ * analyzes `files` (`check`, `hover`, `complete`, `generate_dts`).
+ * Local `cui` / `gpu` filenames (including sentinels per Addendum A2 / B6.4)
+ * always win over the matching installed provider. `import "gpu.cui"` opens
+ * `'cui+gpu'` unless a local `cui` shadow is present.
+ */
+export function analysisProfile(files: Files): ProfileKey {
+  return cachedProfileFor(analysisProfileCache, files, snapshot =>
+    classifyEntriesProfile(Object.values(browserSelectedTitanFiles(snapshot)), snapshot),
+  );
+}
+
+/**
+ * Determines the minimal compiler profile needed to emit and link `main`:
+ * inspects only browser-selected `.titan` files reachable from `main`, so an
+ * unreached file importing `gpu.cui` or `cui` never pulls `cui.a` into a
+ * `gpu`-only or `base` program (`B6.4`).
+ */
+export function buildProfile(files: Files): ProfileKey {
+  return cachedProfileFor(buildProfileCache, files, snapshot =>
+    classifyEntriesProfile(reachableSelectedTitanFiles(snapshot), snapshot),
+  );
+}
+
+/** Finds the best UTF-16 span for `import "gpu.cui"` inside `text` for diagnostics. */
+function findImportSpan(path: string, text: string, target: string): { path: string; from: number; to: number } {
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`\\bimport\\s*(?:\\(\\s*(?:["']${escaped}["']|\\[=*\\[(?:\\r\\n|\\n\\r|\\r|\\n)?${escaped}\\]=*\\])\\s*\\)|(?:["']${escaped}["']|\\[=*\\[(?:\\r\\n|\\n\\r|\\r|\\n)?${escaped}\\]=*\\]))`);
+  const match = pattern.exec(text);
+  if (match) return { path, from: match.index, to: match.index + match[0].length };
+  return { path, from: 0, to: Math.min(text.length, 1) };
+}
+
+/**
+ * Detects B6.4 provider/shadow conflicts: importing `"gpu.cui"` (which links against
+ * the installed `cui` provider) while a local project file shadows `"cui"`.
+ */
+export function detectProviderConflicts(files: Files, scope: 'all' | 'reached' = 'all'): Diagnostic[] {
+  const cuiShadow = detectLocalProviderShadow(files, 'cui');
+  if (!cuiShadow || detectLocalGpuShadow(files)) return [];
+  const entries = scope === 'reached'
+    ? reachableSelectedTitanFiles(files)
+    : Object.values(browserSelectedTitanFiles(files));
+  const diagnostics: Diagnostic[] = [];
+  for (const entry of entries) {
+    for (const imp of scanTitanImports(entry.text)) {
+      if (!imp.sourceRequired && (imp.name === 'gpu.cui' || imp.name.startsWith('gpu.cui.'))) {
+        diagnostics.push({
+          severity: 'error',
+          message: `cannot import "${imp.name}" while local project file "${cuiShadow}" shadows the "cui" provider; rename or remove "${cuiShadow}" to use "${imp.name}"`,
+          at: findImportSpan(entry.path, entry.text, imp.name),
+        });
+        break;
+      }
+    }
+  }
+  return diagnostics;
+}
+
+/**
  * Computes whether the reached emitted units of a CUI build import `cui.web`
  * (which activates the optional `cui-hud.bindings.mjs` host contract).
  * Unreferenced project files and non-folder nested files never trigger HUD bindings (`P4C-7`).
@@ -425,6 +540,26 @@ export function detectReachedCuiHud(files: Files, units: readonly string[]): boo
     for (const entry of selectedFilesForEmittedStem(stem, active)) {
       for (const imp of scanTitanImports(entry.text)) {
         if (!imp.sourceRequired && imp.name === 'cui.web') return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes whether the reached emitted units of a GPU build actually import `gpu`
+ * or `gpu.cui` (which activates `gpu-webgl.bindings.mjs`). Importing `gpu.math`
+ * alone (or pure CPU helpers without `gpu` / `gpu.cui`) returns `false` so zero
+ * WebGL2 reflection grants are attached (`B6.4`).
+ */
+export function detectReachedGpuWebgl(files: Files, units: readonly string[]): boolean {
+  const active = browserSelectedTitanFiles(files);
+  for (const unit of units) {
+    if (!unit.endsWith('.c')) continue;
+    const stem = unit.slice(0, -2);
+    for (const entry of selectedFilesForEmittedStem(stem, active)) {
+      for (const imp of scanTitanImports(entry.text)) {
+        if (!imp.sourceRequired && (imp.name === 'gpu' || imp.name === 'gpu.cui')) return true;
       }
     }
   }

@@ -28,7 +28,10 @@ import { chromium } from 'playwright-core';
 import { build as viteBuild } from 'vite';
 import { AssetManager, manifestCacheScope, validateManifestStructure } from '../src/playground/engine/assets.ts';
 import { hasDtsFiles, isCompilerSourcePath, isPreviewMode, PREVIEW_MODES } from '../src/playground/engine/paths.ts';
-import { analysisProfile, detectLocalCuiShadow, detectReachedCuiHud, scanTitanImports } from '../src/playground/engine/providers.ts';
+import {
+  analysisProfile, buildProfile, detectLocalCuiShadow, detectLocalGpuShadow, detectProviderConflicts,
+  detectReachedCuiHud, detectReachedGpuWebgl, scanTitanImports,
+} from '../src/playground/engine/providers.ts';
 import { MAX_EPHEMERAL_FILE_BYTES, STORAGE_SQLITE_ASSET, STORAGE_WORKER_ASSET, StorageRelay } from '../src/playground/engine/storage-relay.ts';
 import {
   Builder, compilerSources, loadProviderCatalog, loadTier1Assets, openCompiler, TIER2_PATHS, Toolchain,
@@ -465,6 +468,29 @@ const PREVIEW = {
     const diffChanged = await waitForCanvasDiff(frame, a, 3_000, 4_000);
     expect(diffChanged > 3_000, `${label}: clicking Diff tab switches view (${diffChanged} px)`);
   },
+  'gravity-assist-gpu': async (frame, label, expect) => {
+    const canvas = frame.locator('canvas').first();
+    const a0 = await waitForCanvasDrawn(frame, 30_000);
+    expect(a0 !== null && pngColorCount(a0) > 40, `${label}: gravity-assist-gpu WebGL2 + CUI canvas rendered`);
+    if (!a0) return;
+    // Live mission animation advances spacecraft / plume / trail over time.
+    const moved = await waitForCanvasDiff(frame, a0, 100, 5_000);
+    expect(moved > 100, `${label}: gravity-assist-gpu animates live 3D scene (${moved} px)`);
+    const box = await canvas.boundingBox();
+    expect(box !== null && box.width >= 300 && box.height >= 200, `${label}: gravity-assist-gpu canvas has non-zero layout box`);
+    // Focus viewport and press '?' to open CUI Help sheet, then Escape to close without stopping preview.
+    if (box) {
+      await canvas.click({ position: { x: Math.round(box.width * 0.55), y: Math.round(box.height * 0.5) } });
+      await frame.waitForTimeout(150);
+      const beforeHelp = decodePng(await canvas.screenshot());
+      await frame.page().keyboard.press('Shift+?');
+      const helpOpened = await waitForCanvasDiff(frame, beforeHelp, 800, 4_000);
+      expect(helpOpened > 800, `${label}: pressing '?' opens CUI Help sheet (${helpOpened} px)`);
+      await frame.page().keyboard.press('Escape');
+      await frame.waitForTimeout(300);
+      expect(await canvas.count() === 1, `${label}: Escape closes Help sheet without stopping preview`);
+    }
+  },
 };
 
 function rgbNear(a, b, tol) {
@@ -635,28 +661,38 @@ const EXPECTED_CUI_SLUGS = [
   'orbital-hud',
   'workbench-studio',
 ];
+const EXPECTED_CUI_GPU_SLUGS = [
+  'gravity-assist-gpu',
+];
 const NON_CUI_SLUG_SET = new Set(EXPECTED_NON_CUI_SLUGS);
 const CUI_SLUG_SET = new Set(EXPECTED_CUI_SLUGS);
+const CUI_GPU_SLUG_SET = new Set(EXPECTED_CUI_GPU_SLUGS);
 
 const slugs = examples.map(example => example.slug);
 if (slugs.length === 0) fatal('the examples registry is empty');
-if (slugs.length !== EXPECTED_NON_CUI_SLUGS.length + EXPECTED_CUI_SLUGS.length) {
-  fatal(`registry slug count mismatch: expected ${EXPECTED_NON_CUI_SLUGS.length + EXPECTED_CUI_SLUGS.length}, got ${slugs.length}`);
+const expectedTotal = EXPECTED_NON_CUI_SLUGS.length + EXPECTED_CUI_SLUGS.length + EXPECTED_CUI_GPU_SLUGS.length;
+if (slugs.length !== expectedTotal) {
+  fatal(`registry slug count mismatch: expected ${expectedTotal}, got ${slugs.length}`);
 }
 const isPreview = example => 'bindings.js' in example.files || hasDtsFiles(example.files) || example.previewMode !== 'console';
 for (const slug of slugs) {
   const example = examples.find(entry => entry.slug === slug);
-  const inNonCui = NON_CUI_SLUG_SET.has(slug);
-  const inCui = CUI_SLUG_SET.has(slug);
-  if (inNonCui === inCui) fatal(`registry slug ${slug} must appear in exactly one of EXPECTED_NON_CUI_SLUGS / EXPECTED_CUI_SLUGS`);
-  const declaredCui = Boolean(example.providers?.includes('cui'));
-  if (declaredCui !== inCui) fatal(`registry slug ${slug} providers=${JSON.stringify(example.providers)} disagrees with independent N0 enumeration`);
+  const hits = [NON_CUI_SLUG_SET.has(slug), CUI_SLUG_SET.has(slug), CUI_GPU_SLUG_SET.has(slug)].filter(Boolean).length;
+  if (hits !== 1) fatal(`registry slug ${slug} must appear in exactly one independent N0 enumeration set`);
+  const expectedProviders = CUI_GPU_SLUG_SET.has(slug) ? ['cui', 'gpu'] : CUI_SLUG_SET.has(slug) ? ['cui'] : [];
+  const actualProviders = [...(example.providers ?? [])].sort();
+  if (actualProviders.join(',') !== expectedProviders.join(',')) {
+    fatal(`registry slug ${slug} providers=${JSON.stringify(example.providers)} disagrees with independent N0 enumeration (${JSON.stringify(expectedProviders)})`);
+  }
+  const expectedProfile = CUI_GPU_SLUG_SET.has(slug) ? 'cui+gpu' : CUI_SLUG_SET.has(slug) ? 'cui' : 'base';
   const profile = analysisProfile(example.files);
-  if (profile !== (inCui ? 'cui' : 'base')) fatal(`registry slug ${slug} analysisProfile=${profile} disagrees with independent N0 enumeration`);
+  if (profile !== expectedProfile) {
+    fatal(`registry slug ${slug} analysisProfile=${profile} disagrees with independent N0 enumeration (${expectedProfile})`);
+  }
   const interactive = isPreview(example);
   if (!(interactive ? PREVIEW : CONSOLE)[slug]) fatal(`no verification for ${interactive ? 'preview' : 'console'} example ${slug}`);
 }
-for (const slug of [...EXPECTED_NON_CUI_SLUGS, ...EXPECTED_CUI_SLUGS]) {
+for (const slug of [...EXPECTED_NON_CUI_SLUGS, ...EXPECTED_CUI_SLUGS, ...EXPECTED_CUI_GPU_SLUGS]) {
   if (!slugs.includes(slug)) fatal(`independent N0 enumeration names missing example ${slug}`);
 }
 for (const slug of [...Object.keys(CONSOLE), ...Object.keys(PREVIEW)]) {
@@ -727,6 +763,7 @@ const requiredNotices = ['link-plan.json', 'licenses/image-NOTICES.txt', 'licens
   'licenses/toolchain/yowasp-clang-LICENSE.txt', 'licenses/toolchain/yowasp-runtime-LICENSE.txt', 'licenses/titan-LICENSE.txt',
   'vendor/three.LICENSE.txt'];
 if (manifest.providers?.cui) requiredNotices.push(manifest.providers.cui.noticesPath);
+if (manifest.providers?.gpu) requiredNotices.push(manifest.providers.gpu.noticesPath);
 for (const name of requiredNotices) {
   try {
     check(assetBytes(name).length > 0, `the release carries ${name}`);
@@ -1155,41 +1192,58 @@ let started = performance.now();
 const tier1Assets = await loadTier1Assets(nodeAssets);
 const compiler = await openCompiler(nodeAssets, { tier1: tier1Assets });
 const tier1Ms = performance.now() - started;
-let cuiCompiler = null;
-async function getCuiCompiler() {
-  if (!cuiCompiler) {
-    const cuiCatalog = await loadProviderCatalog(nodeAssets, 'cui');
-    cuiCompiler = await openCompiler(nodeAssets, { providers: [cuiCatalog], tier1: tier1Assets });
+const extraCatalogs = new Map();
+async function getProviderCatalog(id) {
+  if (!extraCatalogs.has(id)) extraCatalogs.set(id, await loadProviderCatalog(nodeAssets, id));
+  return extraCatalogs.get(id);
+}
+const profileCompilers = new Map([['base', compiler]]);
+const PROFILE_IDS = { base: [], cui: ['cui'], gpu: ['gpu'], 'cui+gpu': ['cui', 'gpu'] };
+async function getProfileCompiler(profile) {
+  if (!profileCompilers.has(profile)) {
+    const catalogs = await Promise.all(PROFILE_IDS[profile].map(id => getProviderCatalog(id)));
+    profileCompilers.set(profile, await openCompiler(nodeAssets, { providers: catalogs, tier1: tier1Assets }));
   }
-  return cuiCompiler;
+  return profileCompilers.get(profile);
 }
 started = performance.now();
 const toolchain = await Toolchain.open(nodeAssets);
 const tier2Ms = performance.now() - started;
 console.log(`  tier 1 open ${tier1Ms.toFixed(0)} ms, tier 2 open ${tier2Ms.toFixed(0)} ms`);
 const builder = new Builder(
-  async profile => (profile === 'cui' ? await getCuiCompiler() : compiler),
+  profile => getProfileCompiler(profile),
   manifestCacheScope(manifest),
   null,
   manifest,
 );
 
-// Run all independently enumerated non-CUI examples first so Node Gate N0 proves 0 CUI provider lookups (`P4C-8`).
+// Run non-CUI examples first, then CUI-only examples, then CUI+GPU examples so Node Gate N0
+// proves 0 CUI/GPU lookups on base projects and 0 GPU lookups on CUI-only projects (`P4C-8`, `B6.4`).
 const nonCuiSelected = selected.filter(example => NON_CUI_SLUG_SET.has(example.slug));
-const cuiSelected = selected.filter(example => CUI_SLUG_SET.has(example.slug));
-const orderedSelected = [...nonCuiSelected, ...cuiSelected];
+const cuiOnlySelected = selected.filter(example => CUI_SLUG_SET.has(example.slug));
+const cuiGpuSelected = selected.filter(example => CUI_GPU_SLUG_SET.has(example.slug));
+const orderedSelected = [...nonCuiSelected, ...cuiOnlySelected, ...cuiGpuSelected];
 
+const isCuiAssetName = name => name.startsWith('providers/cui/') || name === 'licenses/cui-NOTICES.txt';
+const isGpuAssetName = name => name.startsWith('providers/gpu/') || name === 'licenses/gpu-NOTICES.txt';
 let checkedNodeZeroCui = false;
+let checkedNodeZeroGpu = false;
 for (const example of orderedSelected) {
-  if (!checkedNodeZeroCui && CUI_SLUG_SET.has(example.slug)) {
+  if (!checkedNodeZeroCui && !NON_CUI_SLUG_SET.has(example.slug)) {
     checkedNodeZeroCui = true;
-    const leaked = nodeAssetLookups.filter(name => name.startsWith('providers/cui/') || name === 'licenses/cui-NOTICES.txt');
+    const leaked = nodeAssetLookups.filter(name => isCuiAssetName(name) || isGpuAssetName(name));
     check(leaked.length === 0,
-      `Node N0: ${nonCuiSelected.length} non-CUI examples triggered 0 CUI asset lookups (${leaked.join(', ')})`);
+      `Node N0 (base): ${nonCuiSelected.length} non-CUI examples triggered 0 CUI/GPU asset lookups (${leaked.join(', ')})`);
+  }
+  if (!checkedNodeZeroGpu && CUI_GPU_SLUG_SET.has(example.slug)) {
+    checkedNodeZeroGpu = true;
+    const leaked = nodeAssetLookups.filter(isGpuAssetName);
+    check(leaked.length === 0,
+      `Node N0 (cui-only): ${nonCuiSelected.length + cuiOnlySelected.length} non-GPU examples triggered 0 GPU asset lookups (${leaked.join(', ')})`);
   }
   const slug = example.slug;
   const profile = analysisProfile(example.files);
-  const activeCompiler = profile === 'cui' ? await getCuiCompiler() : compiler;
+  const activeCompiler = await getProfileCompiler(profile);
   console.log(`  ${slug}`);
   const sources = compilerSources(example.files);
   started = performance.now();
@@ -1215,10 +1269,15 @@ for (const example of orderedSelected) {
     check(false, `${slug}: build failed: ${error.message}`);
     continue;
   }
-  if (profile === 'cui') {
-    check(build.providers?.includes('cui') === true, `${slug}: CUI build reports providers=['cui']`);
+  if (profile === 'cui+gpu') {
+    check(build.providers?.join(',') === 'gpu,cui' && build.gpuWebgl === true,
+      `${slug}: CUI+GPU build reports providers=['gpu','cui'] and gpuWebgl=true (got ${JSON.stringify(build.providers)} / ${String(build.gpuWebgl)})`);
+  } else if (profile === 'cui') {
+    check(build.providers?.join(',') === 'cui' && !build.gpuWebgl,
+      `${slug}: CUI build reports providers=['cui'] and no gpuWebgl (got ${JSON.stringify(build.providers)})`);
   } else {
-    check(!build.providers || build.providers.length === 0, `${slug}: non-CUI build reports no extra providers`);
+    check((!build.providers || build.providers.length === 0) && !build.gpuWebgl,
+      `${slug}: non-CUI build reports no extra providers`);
   }
   if (dtsResult) {
     check(build.generatedBindings?.combined === dtsResult.combined_bindings,
@@ -1518,12 +1577,16 @@ if (!options.only) {
   }
 }
 if (!checkedNodeZeroCui) {
-  const leaked = nodeAssetLookups.filter(name => name.startsWith('providers/cui/') || name === 'licenses/cui-NOTICES.txt');
+  const leaked = nodeAssetLookups.filter(name => isCuiAssetName(name) || isGpuAssetName(name));
   check(leaked.length === 0,
-    `Node N0: ${nonCuiSelected.length} non-CUI examples triggered 0 CUI asset lookups (${leaked.join(', ')})`);
+    `Node N0 (base): ${nonCuiSelected.length} non-CUI examples triggered 0 CUI/GPU asset lookups (${leaked.join(', ')})`);
 }
-compiler.dispose();
-cuiCompiler?.dispose();
+if (!checkedNodeZeroGpu) {
+  const leaked = nodeAssetLookups.filter(isGpuAssetName);
+  check(leaked.length === 0,
+    `Node N0 (cui-only): ${nonCuiSelected.length + cuiOnlySelected.length} non-GPU examples triggered 0 GPU asset lookups (${leaked.join(', ')})`);
+}
+for (const c of profileCompilers.values()) c.dispose();
 // Browser phase: the real engine in a Vite-built harness page.
 
 fs.mkdirSync(harnessDir, { recursive: true });
@@ -2073,7 +2136,7 @@ window.harness = {
     state.builds.set(key, build);
     return { diagnostics, ms: build.ms, reused: build.reused, wasm: build.image.wasm.length, sections: build.sections,
       capabilities: build.image.capabilities, companions: Object.keys(build.image.companions ?? {}).sort(),
-      providers: build.providers ?? [], cuiHud: Boolean(build.cuiHud),
+      providers: build.providers ?? [], cuiHud: Boolean(build.cuiHud), gpuWebgl: Boolean(build.gpuWebgl),
       hasGeneratedBindings: Boolean(build.generatedBindings?.combined), dtsImports: build.generatedBindings?.imports ?? [] };
   },
   run(key, project, stdin) {
@@ -2124,6 +2187,7 @@ window.harness = {
     const blob = await exportBundle(project, built.image, built.generatedBindings ?? null, {
       providers: built.providers,
       cuiHud: built.cuiHud,
+      gpuWebgl: built.gpuWebgl,
     });
     return base64(new Uint8Array(await blob.arrayBuffer()));
   },
@@ -2423,30 +2487,34 @@ check(await page.evaluate(() => window.crossOriginIsolated === true), '/play/ ha
 }
 const browserNonCuiSelected = orderedSelected.filter(example => NON_CUI_SLUG_SET.has(example.slug));
 let checkedBrowserZeroCui = false;
+let checkedBrowserZeroGpu = false;
 const isCuiAssetUrl = url => /providers\/cui\/|cui-NOTICES\.txt/.test(url);
+const isGpuAssetUrl = url => /providers\/gpu\/|gpu-NOTICES\.txt/.test(url);
 
-async function assertBrowserZeroCui(label) {
-  const netLeaks = assetRequests.filter(isCuiAssetUrl);
+async function assertBrowserZeroProviders(label, checkCui, checkGpu) {
+  const netLeaks = assetRequests.filter(url => (checkCui && isCuiAssetUrl(url)) || (checkGpu && isGpuAssetUrl(url)));
   const logicalLeaks = (await page.evaluate(() => window.harness.assetEvents()))
-    .filter(ev => ev.path.startsWith('providers/cui/') || ev.path === 'licenses/cui-NOTICES.txt');
+    .filter(ev =>
+      (checkCui && (ev.path.startsWith('providers/cui/') || ev.path === 'licenses/cui-NOTICES.txt')) ||
+      (checkGpu && (ev.path.startsWith('providers/gpu/') || ev.path === 'licenses/gpu-NOTICES.txt')));
   check(netLeaks.length === 0 && logicalLeaks.length === 0,
-    `Gate N0 (${label}): 0 network (${netLeaks.length}) and 0 logical (${logicalLeaks.length}) CUI fetches`);
+    `Gate N0 (${label}): 0 network (${netLeaks.length}) and 0 logical (${logicalLeaks.length}) forbidden provider fetches`);
 }
 
 if (!options.only && browserNonCuiSelected.length > 0) {
-  // Stage A: check all 13 non-CUI examples with same-tab switches BEFORE any CUI example runs.
+  // Stage A: check all 13 non-CUI examples with same-tab switches BEFORE any CUI/GPU example runs.
   for (const example of browserNonCuiSelected) {
     const intel = await page.evaluate(files => window.harness.intelligence(files), example.files);
     check(intel.diagnostics === 0 && intel.units > 0, `Gate N0 Stage A: ${example.slug} checks cleanly (${intel.diagnostics} diags)`);
   }
-  await assertBrowserZeroCui(`Stage A ${browserNonCuiSelected.length} non-CUI checks`);
+  await assertBrowserZeroProviders(`Stage A ${browserNonCuiSelected.length} non-CUI checks`, true, true);
 }
 
 for (const example of orderedSelected) {
-  if (!checkedBrowserZeroCui && CUI_SLUG_SET.has(example.slug)) {
+  if (!checkedBrowserZeroCui && !NON_CUI_SLUG_SET.has(example.slug)) {
     checkedBrowserZeroCui = true;
-    await assertBrowserZeroCui(`Stage B ${browserNonCuiSelected.length} non-CUI builds/runs/ZIPs`);
-    // Warm reload of a non-CUI example in the same browser context must still fetch 0 CUI bytes.
+    await assertBrowserZeroProviders(`Stage B ${browserNonCuiSelected.length} non-CUI builds/runs/ZIPs`, true, true);
+    // Warm reload of a non-CUI example in the same browser context must still fetch 0 CUI/GPU bytes.
     if (browserNonCuiSelected.length > 0) {
       const warmTarget = browserNonCuiSelected[browserNonCuiSelected.length - 1];
       const warmCheckPage = await openHarness(context);
@@ -2454,13 +2522,18 @@ for (const example of orderedSelected) {
       const hit = await warmCheckPage.evaluate(([k, p]) => window.harness.cachedBuild(k, p),
         ['n0-warm', projectOf(warmTarget)]);
       const warmLogicalLeaks = (await warmCheckPage.evaluate(() => window.harness.assetEvents()))
-        .filter(ev => ev.path.startsWith('providers/cui/') || ev.path === 'licenses/cui-NOTICES.txt');
+        .filter(ev => ev.path.startsWith('providers/cui/') || ev.path === 'licenses/cui-NOTICES.txt' ||
+          ev.path.startsWith('providers/gpu/') || ev.path === 'licenses/gpu-NOTICES.txt');
       check(hit.hit && hit.ms.compile === 0 && hit.ms.link === 0 && warmLogicalLeaks.length === 0,
-        `Gate N0 warm reload: ${warmTarget.slug} hits IDB with 0 CUI lookups`);
+        `Gate N0 warm reload: ${warmTarget.slug} hits IDB with 0 CUI/GPU lookups`);
       await warmCheckPage.evaluate(() => window.harness.dispose());
       await warmCheckPage.close();
-      await assertBrowserZeroCui('post warm non-CUI reload');
+      await assertBrowserZeroProviders('post warm non-CUI reload', true, true);
     }
+  }
+  if (!checkedBrowserZeroGpu && CUI_GPU_SLUG_SET.has(example.slug)) {
+    checkedBrowserZeroGpu = true;
+    await assertBrowserZeroProviders('post CUI-only builds/runs/ZIPs (0 GPU fetches)', false, true);
   }
   const slug = example.slug;
   const project = projectOf(example);
@@ -2689,6 +2762,12 @@ for (const example of orderedSelected) {
       `${slug}: CUI bundle includes cui{,-panel,-webgl}.bindings.mjs`);
     check(!('cui/cui-hud.bindings.mjs' in zip), `${slug}: non-HUD CUI bundle omits cui-hud.bindings.mjs`);
   }
+  if (example.providers?.includes('gpu')) {
+    check('gpu/gpu-webgl.bindings.mjs' in zip, `${slug}: GPU bundle includes gpu/gpu-webgl.bindings.mjs`);
+    check(!('gpu/gpu-capture.bindings.mjs' in zip), `${slug}: GPU bundle NEVER ships gpu-capture.bindings.mjs`);
+  } else {
+    check(!('gpu/gpu-webgl.bindings.mjs' in zip), `${slug}: non-GPU bundle omits gpu/gpu-webgl.bindings.mjs`);
+  }
   if (slug === 'todo-cui') {
     check('app.worker.mjs' in zip && 'app.sqlite3.wasm' in zip && '_headers' in zip,
       'todo-cui bundle includes SQLite companions and OPFS _headers');
@@ -2871,12 +2950,13 @@ if (!options.only && browserNonCuiSelected.length > 0) {
   const retBuilt = await page.evaluate(([k, p]) => window.harness.build(k, p), ['n0-return-base', returnBaseProj]);
   await page.evaluate(([k, p]) => window.harness.run(k, p), ['n0-return-base', returnBaseProj]);
   const retRun = await waitForRun(page, () => window.harness.state().stopped);
-  const retNetLeaks = assetRequests.slice(netStart).filter(isCuiAssetUrl);
+  const retNetLeaks = assetRequests.slice(netStart).filter(url => isCuiAssetUrl(url) || isGpuAssetUrl(url));
   const retLogicalLeaks = (await page.evaluate(() => window.harness.assetEvents()))
-    .filter(ev => ev.path.startsWith('providers/cui/') || ev.path === 'licenses/cui-NOTICES.txt');
+    .filter(ev => ev.path.startsWith('providers/cui/') || ev.path === 'licenses/cui-NOTICES.txt' ||
+      ev.path.startsWith('providers/gpu/') || ev.path === 'licenses/gpu-NOTICES.txt');
   check(retIntel.diagnostics === 0 && retBuilt.providers.length === 0 && retRun.errors.length === 0 &&
     retNetLeaks.length === 0 && retLogicalLeaks.length === 0,
-  `Gate N0 (post-CUI return-to-base ${returnBaseEx.slug}): 0 CUI providers, 0 network (${retNetLeaks.length}), 0 logical (${retLogicalLeaks.length}) CUI fetches`);
+  `Gate N0 (post-CUI/GPU return-to-base ${returnBaseEx.slug}): 0 extra providers, 0 network (${retNetLeaks.length}), 0 logical (${retLogicalLeaks.length}) CUI/GPU fetches`);
 }
 
 // Live .d.ts intelligence (check/hover/complete/diagnostics), mixed .d.ts +

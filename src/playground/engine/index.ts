@@ -10,7 +10,7 @@ import { buildBundle, type BundleOptions } from './bundle.ts';
 import {
   hasDtsFiles, isPreviewMode, isValidBuildProviders, isValidGeneratedBindings, PREVIEW_MODES,
 } from './paths.ts';
-import { startPreview, type CuiBindingsSources, type ThreeSources } from './preview.ts';
+import { startPreview, type CuiBindingsSources, type GpuBindingsSources, type ThreeSources } from './preview.ts';
 import type { RunnerEvent, RunnerStart } from './runner-worker.ts';
 import { decodeShare, encodeShare, SHARE_WARN_BYTES } from './share.ts';
 import { loadAuthenticatedStorageAssets, type AuthenticatedStorageAssets } from './storage-relay.ts';
@@ -22,8 +22,9 @@ export {
   isValidGeneratedBindings, pathProblem, projectProblem, unsupportedDtsImports,
 } from './paths.ts';
 export {
-  analysisProfile, browserSelectedTitanFiles, classifySourceFilename, detectLocalCuiShadow, detectReachedCuiHud,
-  scanTitanImports,
+  analysisProfile, browserSelectedTitanFiles, buildProfile, classifySourceFilename, detectLocalCuiShadow,
+  detectLocalGpuShadow, detectLocalProviderShadow, detectProviderConflicts, detectReachedCuiHud,
+  detectReachedGpuWebgl, scanTitanImports,
 } from './providers.ts';
 export { loadAuthenticatedStorageAssets, StorageRelay } from './storage-relay.ts';
 /** The assets each tier loads eagerly, for progress denominators (byte totals come from the manifest). */
@@ -84,7 +85,7 @@ function pageAssets(onProgress?: (event: Progress) => void): Promise<AssetManage
 const text = new TextDecoder();
 
 let threeSourcesPromise: Promise<ThreeSources> | null = null;
-const cuiBindingTextCache = new Map<string, Promise<string>>();
+const providerBindingTextCache = new Map<string, Promise<string>>();
 let storageAssetsPromise: Promise<AuthenticatedStorageAssets> | null = null;
 
 function threeSources(): Promise<ThreeSources> {
@@ -113,12 +114,12 @@ function hasWebGl2Support(): boolean {
   }
 }
 
-function loadCuiBindingText(path: string): Promise<string> {
-  let cached = cuiBindingTextCache.get(path);
+function loadProviderBindingText(path: string): Promise<string> {
+  let cached = providerBindingTextCache.get(path);
   if (!cached) {
     const pending = pageAssets().then(async assets => text.decode(await assets.bytes(path)));
-    cuiBindingTextCache.set(path, pending);
-    pending.catch(() => { if (cuiBindingTextCache.get(path) === pending) cuiBindingTextCache.delete(path); });
+    providerBindingTextCache.set(path, pending);
+    pending.catch(() => { if (providerBindingTextCache.get(path) === pending) providerBindingTextCache.delete(path); });
     cached = pending;
   }
   return cached;
@@ -129,12 +130,19 @@ async function cuiBindingsSources(options: { includeWebgl: boolean; includeHud: 
   const desc = assets.manifest.providers?.cui;
   if (!desc) throw new Error('playground manifest does not include the CUI provider');
   const [base, panel, webgl, hud] = await Promise.all([
-    loadCuiBindingText(desc.bindings.base),
-    loadCuiBindingText(desc.bindings.panel),
-    options.includeWebgl ? loadCuiBindingText(desc.bindings.webgl) : Promise.resolve(null),
-    options.includeHud ? loadCuiBindingText(desc.bindings.hud) : Promise.resolve(null),
+    loadProviderBindingText(desc.bindings.base),
+    loadProviderBindingText(desc.bindings.panel),
+    options.includeWebgl ? loadProviderBindingText(desc.bindings.webgl) : Promise.resolve(null),
+    options.includeHud ? loadProviderBindingText(desc.bindings.hud) : Promise.resolve(null),
   ]);
   return { base, panel, webgl, hud };
+}
+
+async function gpuBindingsSources(): Promise<GpuBindingsSources> {
+  const assets = await pageAssets();
+  const desc = assets.manifest.providers?.gpu;
+  if (!desc) throw new Error('playground manifest does not include the GPU provider');
+  return { webgl: await loadProviderBindingText(desc.bindings.webgl) };
 }
 
 function hostStorageSources(): Promise<AuthenticatedStorageAssets> {
@@ -175,6 +183,16 @@ export async function exportBundle(
     cuiNotices: () => {
       const desc = assets.manifest.providers?.cui;
       if (!desc) throw new Error('playground manifest does not include the CUI provider');
+      return assets.bytes(desc.noticesPath);
+    },
+    gpuBindings: async () => {
+      const desc = assets.manifest.providers?.gpu;
+      if (!desc) throw new Error('playground manifest does not include the GPU provider');
+      return { webgl: await assets.bytes(desc.bindings.webgl) };
+    },
+    gpuNotices: () => {
+      const desc = assets.manifest.providers?.gpu;
+      if (!desc) throw new Error('playground manifest does not include the GPU provider');
       return assets.bytes(desc.noticesPath);
     },
     fixture: async name => {
@@ -331,7 +349,7 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
 
   function resetPageDerivedCaches(): void {
     threeSourcesPromise = null;
-    cuiBindingTextCache.clear();
+    providerBindingTextCache.clear();
     storageAssetsPromise = null;
   }
 
@@ -384,6 +402,7 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
     const generatedBindings = requiresDts && rawGen ? rawGen.combined : null;
     const usesCui = options.build.providers?.includes('cui') === true;
     const cuiHud = usesCui && options.build.cuiHud === true;
+    const usesGpuWebgl = options.build.providers?.includes('gpu') === true && options.build.gpuWebgl === true;
     const needsThree = bindings !== null || (requiresDts && (rawGen?.imports.includes('three') ?? false));
     const needsSqlRelay = options.build.image.capabilities?.storage === 'sql';
     const effectiveMode: PreviewMode = usesCui ? 'cui' : options.project.previewMode;
@@ -397,12 +416,13 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
         else options.onEvent({ type: 'stopped' });
       },
     };
-    const includeWebgl = usesCui && hasWebGl2Support();
+    const webglSupported = (usesCui || usesGpuWebgl) && hasWebGl2Support();
     Promise.all([
       needsThree ? threeSources() : Promise.resolve(null),
-      usesCui ? cuiBindingsSources({ includeWebgl, includeHud: cuiHud }) : Promise.resolve(null),
+      usesCui ? cuiBindingsSources({ includeWebgl: webglSupported, includeHud: cuiHud }) : Promise.resolve(null),
+      usesGpuWebgl && webglSupported ? gpuBindingsSources() : Promise.resolve(null),
       needsSqlRelay ? hostStorageSources() : Promise.resolve(null),
-    ]).then(([three, cuiBindings, storageAssets]) => {
+    ]).then(([three, cuiBindings, gpuBindings, storageAssets]) => {
       if (stopped) return;
       inner = startPreview({
         mount: options.preview,
@@ -411,6 +431,7 @@ export async function createEngine(onProgress: (event: Progress) => void): Promi
         generatedBindings,
         three,
         cuiBindings,
+        gpuBindings,
         storageAssets,
         mode: effectiveMode,
         env,

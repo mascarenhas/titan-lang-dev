@@ -6,21 +6,20 @@ A multi-pane developer IDE showcase combining a draggable project file tree, a s
 
 | Area | Highlights |
 | --- | --- |
-| Tree, code, and logs | `cui.data` (`tree_table`, `tree_move`, `code_editor`, `diff_view`, `LogBuffer`) |
+| Tree and kanban | `cui.views` (`Tree`, `Column`, `TreeEvents`), `cui.kanban` (`Board`, `Lane`) |
+| Editor, diff, and logs | `cui.data` (`code_editor`, `diff_view`, `LogBuffer`), `cui.navigation.tabs` |
 | Assistant and chat | `cui.ai` (`reasoning`, `agent_plan`, `chat_composer`), `cui.COMPOSER_SEND` |
-| Planning and tabs | `cui.planning` (`kanban`, `kanban_column`, `kanban_card`), `cui.navigation.tabs` |
-| Layout and async | `cui.layout` (`split`, `row`, `column`), `async.run`, `timer.sleep` |
+| Layout and async | `cui.layout` (`split` with `cui.Float` `ratio_cell`, `row`, `column`), `async.run` |
 
 ## Code layout
 
 | File | Role |
 | --- | --- |
 | `main.titan` | CLI `--snapshot`, `Driver` timer Task, window setup, and cleanup (`Driver`, `main`) |
-| `project.titan` | Algebraic `Node`/`File` project model flattened to CUI `TreeNode`s and kanban (`Project`, `File`, `Node`, `Card`) |
+| `project.titan` | Managed `views.Tree` file tree, `File` buffers, and `kanban.Board` (`Project`) |
 | `assistant.titan` | Pure 8-step scripted assistant state machine with zero timers or I/O (`Assistant`) |
 | `workspace.titan` | Editor and diff tabs over the active `project.File` and build `LogBuffer` (`Workspace`) |
-| `board.titan` | Three-column kanban board rendering and drop wiring (`build`) |
-| `view.titan` | Fixed-width project tree beside two resizable work areas, callbacks, and composer (`Screen`) |
+| `view.titan` | Project tree column, `ratio_cell` split panes, composer, and kanban board (`Screen`) |
 
 ```text
 main.titan ──► Driver (700 ms Task) ──► Assistant:step() ──► window:request_redraw()
@@ -28,18 +27,18 @@ main.titan ──► Driver (700 ms Task) ──► Assistant:step() ──► w
    └─ Screen:build(ui) ◄──────────────────────────────────────────────┘
         ├─ left:  project tree (Project)
         ├─ mid:   Workspace (Editor / Diff / LogBuffer)
-        └─ right: Assistant (user bubble + Markdown assistant bubble) & board.build (Kanban)
+        └─ right: Assistant (user bubble + Markdown assistant bubble) & kanban board
 ```
 
 ## Key patterns worth reading
 
-- **Domain tree over CUI's flat index array (`project.titan`, `view.titan`):** `project.titan` models files and folders with `union Node` and `record File`, flattening them once into CUI's `data.TreeNode` array while tracking `p.root` across top-level moves (`Project:move_nodes`) and clearing `cui.TREE_LOADING` on `events.load` (`Project:clear_loading`) so emptied folders reopen without a loading spinner and remain valid drop targets. `data.tree_table` uses Titan closures for `label` (drag-ghost text) and `can_drop`.
+- **Managed tree with zero node indices (`project.titan`, `view.titan`):** `project.titan` stores domain `Node` values directly in `views.Tree<|Node|>` with `add`, `add_branch`, and `set_open`. `Tree:show` handles drag-and-drop moves (including repeated top-level reorders, emptied-folder reopen without a loading spinner, and hold-to-open drops) and returns typed `views.TreeEvents<|Node|>` (`clicked`, `activated`, `cursor_moved`, `moved`).
 
-- **Single-click file switching with retained buffers (`workspace.titan`, `view.titan`):** Each editable `File` carries its own `saved` baseline and `cui.TextBuffer` (`edited`), while `Workspace` tracks the active `File` and a `data.LogBuffer` (256 lines, 16 KiB). Single-clicking `main.titan` or `plugin.lua` (or pressing `Enter`) switches the active buffer and syntax highlighter without losing edits, and **Diff** compares the buffer against its saved baseline.
+- **Single-click file switching with retained buffers (`workspace.titan`, `view.titan`):** Each editable `File` carries its own `saved` baseline and `cui.TextBuffer` (`edited`), while `Workspace` tracks the active `File` and a `data.LogBuffer` (256 lines, 16 KiB). Checking `ev.activated or ev.clicked or ev.cursor_moved` switches buffers even when re-clicking the row that already holds the tree cursor, and **Diff** compares the buffer against its saved baseline.
 
 - **Pure state machine decoupled from scheduling (`assistant.titan`, `main.titan`):** `Assistant:step()` has no clock or Task dependencies, so deterministic runs can advance all 8 events synchronously. `Driver:start()` replays the same script on a 700 ms timer and shuts down cleanly via `async.await_cleanup` in `Driver:stop()`.
 
-- **Typed kanban drops and generic array resets (`board.titan`, `assistant.titan`, `view.titan`):** `board.build` collects a `planning.KanbanMove` when a card drops and applies `p:move_card(move.card, move.to_column, move.to_index)`. Both `assistant.titan` and `view.titan` define their own small generic `clear<|T|>` helper to reset arrays in reverse order.
+- **Typed kanban board and persistent split cell (`project.titan`, `view.titan`):** `Project.board` (`kanban.Board<|Card|>`) owns its lanes and card membership by value identity, so `Card` needs no integer ID and `Screen:build_board` reduces to one `self.p.board:show(...)` call. `Screen.ratio` uses a `cui.Float` cell with `layout.split { ..., ratio_cell = self.ratio, ... }`.
 
 ## Running and experimenting
 
@@ -70,5 +69,5 @@ Repository Titan suites live under `examples/workbench-studio/tests/` (`assistan
 ### Things to try
 
 - Reduce `INTERVAL_MS` in `main.titan` from `700` to `250` for faster assistant playback, or edit `PROMPT` in `main.titan` and `ANSWER` in `assistant.titan`.
-- Add a fourth kanban column: append a fourth string to `COLUMN_TITLES` and a fourth `{Card}` entry (such as `{}`) to `Project.new().columns` in `project.titan`, plus a fourth `cui.Color` to `DOTS` in `board.titan` (add a fifth `Card` with a unique ID to populate it).
-- Restrict `can_drop` in `Screen:files` (`view.titan`) to `return where == cui.TREE_DROP_INSIDE or p.tree_nodes[target].parent ~= 0` to disallow top-level reordering while keeping folder drops enabled.
+- Add a fourth kanban lane in `Project.new()` (`project.titan`): call `const review = board:add_lane("Review", cui.COLOR_ACCENT)` and `board:add(Card { title = "Review API docs", tag = "docs" }, review)`.
+- Restrict `can_drop` in `Screen:files` (`view.titan`) by passing `can_drop = function (place: views.Drop<|project.Node|>): boolean case place when inside(_) then return true else return false end end` to `self.p.files:show` so files can only be dropped inside folders.

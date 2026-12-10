@@ -80,9 +80,15 @@ import workbenchMain from "./cui/workbench-studio/main.titan?raw";
 import workbenchProject from "./cui/workbench-studio/project.titan?raw";
 import workbenchAssistant from "./cui/workbench-studio/assistant.titan?raw";
 import workbenchWorkspace from "./cui/workbench-studio/workspace.titan?raw";
-import workbenchBoard from "./cui/workbench-studio/board.titan?raw";
 import workbenchView from "./cui/workbench-studio/view.titan?raw";
 import workbenchReadme from "./cui/workbench-studio/README.md?raw";
+
+import gravityGpuMain from "./gpu/gravity-assist-gpu/main.titan?raw";
+import gravityGpuOrbit from "./gpu/gravity-assist-gpu/orbit.titan?raw";
+import gravityGpuTextures from "./gpu/gravity-assist-gpu/textures.titan?raw";
+import gravityGpuScene from "./gpu/gravity-assist-gpu/scene.titan?raw";
+import gravityGpuHud from "./gpu/gravity-assist-gpu/hud.titan?raw";
+import gravityGpuReadme from "./gpu/gravity-assist-gpu/README.md?raw";
 /**
  * Curated Playground gallery. The first entry (`saturns-moons`) is the default project.
  * Every source file is imported verbatim with `?raw` so the browser UI and Node CI
@@ -362,8 +368,24 @@ export const examples: readonly ExampleDefinition[] = [
       "project.titan": workbenchProject,
       "assistant.titan": workbenchAssistant,
       "workspace.titan": workbenchWorkspace,
-      "board.titan": workbenchBoard,
       "view.titan": workbenchView,
+    },
+  },
+  {
+    slug: "gravity-assist-gpu",
+    title: "3D Gravity Assist (GPU)",
+    category: "CUI",
+    summary: "Same orbital physics as Gravity Assist rendered via portable titan-gpu 3D WebGL2 + titan-cui HUD — one Titan source for native OpenGL and browser.",
+    bookLink: "/book/browser-target/",
+    previewMode: "cui",
+    providers: ["cui", "gpu"],
+    files: {
+      "main.titan": gravityGpuMain,
+      "README.md": gravityGpuReadme,
+      "orbit.titan": gravityGpuOrbit,
+      "textures.titan": gravityGpuTextures,
+      "scene.titan": gravityGpuScene,
+      "hud.titan": gravityGpuHud,
     },
   },
 ];

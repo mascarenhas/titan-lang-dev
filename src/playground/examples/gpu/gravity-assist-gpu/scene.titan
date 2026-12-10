@@ -1,0 +1,1062 @@
+--- Portable 3D Gravity Assist scene built on `gpu`, `gpu.math`, and `gpu.mesh`.
+-- Renders Saturn (sRGB banded sphere), translucent rings with Cassini and Encke gaps,
+-- Titan with an amber haze shell and orbital track, 3D beacon gate, Cassini probe with
+-- additive thruster plume, 460 instanced camera-facing stars, dynamic ballistic guide,
+-- and a mirrored 2x1200 ring-buffer flown trail from one unchanged Titan source on
+-- native OpenGL 3.3 / ES 3 and browser WebGL2.
+--
+-- Simulation/camera/trail/guide state lives outside GPU objects so a lost WebGL2 context
+-- rebuilds all GPU resources on the new device and continues the exact trajectory.
+-- @module scene
+local gpu = import "gpu"
+local gmath = import "gpu.math"
+local mesh = import "gpu.mesh"
+local math = import "math"
+local strings = import "string"
+local orbit = import "orbit"
+local textures = import "textures"
+
+const TRAIL_WINDOW: integer = 1200
+const TRAIL_CAPACITY: integer = 2400
+const MAX_GUIDE_POINTS: integer = 260
+
+local const TRAIL_FLOATS: integer = 6
+local const MAX_DRAWS: integer = 16
+local const DEFAULT_TARGET_X: float = -2.5
+local const DEFAULT_TARGET_Y: float = 0.0
+local const DEFAULT_TARGET_Z: float = 0.0
+local const HALF_PI: float = math.pi * 0.5
+
+local const COLOR_PLUME_PROGRADE: integer = 0xffe082
+local const COLOR_PLUME_RETRO: integer = 0xff6e40
+local const COLOR_PLUME_NORMAL: integer = 0x80d8ff
+
+-- Uniform block layouts ---------------------------------------------------------------------------
+
+local const FRAME_LAYOUT: gpu.UniformLayout = gpu.uniform_block("Frame", {
+  gpu.field("u_view_proj", gpu.UNIFORM_MAT4),
+  gpu.field("u_cam_pos", gpu.UNIFORM_VEC4),
+  gpu.field("u_cam_right", gpu.UNIFORM_VEC4),
+  gpu.field("u_cam_up", gpu.UNIFORM_VEC4),
+  gpu.field("u_sun_dir", gpu.UNIFORM_VEC4),
+  gpu.field("u_sun_col", gpu.UNIFORM_VEC4),
+  gpu.field("u_fill_dir", gpu.UNIFORM_VEC4),
+  gpu.field("u_fill_col", gpu.UNIFORM_VEC4),
+  gpu.field("u_amb_col", gpu.UNIFORM_VEC4),
+  gpu.field("u_glow_pos", gpu.UNIFORM_VEC4),
+  gpu.field("u_glow_col", gpu.UNIFORM_VEC4),
+})
+
+local const DRAW_LAYOUT: gpu.UniformLayout = gpu.uniform_block("Draw", {
+  gpu.field("u_model", gpu.UNIFORM_MAT4),
+  gpu.field("u_normal_mat", gpu.UNIFORM_MAT4),
+  gpu.field("u_base_color", gpu.UNIFORM_VEC4),
+  gpu.field("u_emissive", gpu.UNIFORM_VEC4),
+  gpu.field("u_params", gpu.UNIFORM_VEC4),
+})
+
+-- Shaders (no #version: gpu adds #version 330 core or #version 300 es) ----------------------------
+
+local const LIT_VS: string = FRAME_LAYOUT.glsl .. DRAW_LAYOUT.glsl .. [[
+in vec3 a_position;
+in vec3 a_normal;
+in vec2 a_uv;
+out vec3 v_world;
+out vec3 v_normal;
+out vec2 v_uv;
+void main() {
+  vec4 world = u_model * vec4(a_position, 1.0);
+  v_world = world.xyz;
+  v_normal = mat3(u_normal_mat) * a_normal;
+  v_uv = vec2(a_uv.x, mix(a_uv.y, 1.0 - a_uv.y, u_params.w));
+  gl_Position = u_view_proj * world;
+}
+]]
+
+-- Linear-space Lambert diffuse + Blinn-Phong specular approximating Three.js MeshStandardMaterial
+-- under the four lights of the original scene, encoded to sRGB on output.
+local const LIT_FS: string = FRAME_LAYOUT.glsl .. DRAW_LAYOUT.glsl .. [[
+uniform sampler2D u_tex;
+in vec3 v_world;
+in vec3 v_normal;
+in vec2 v_uv;
+out vec4 frag_color;
+
+vec3 to_srgb(vec3 c) {
+  return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
+void main() {
+  vec3 N = normalize(v_normal);
+  if (!gl_FrontFacing) N = -N;
+  vec3 V = normalize(u_cam_pos.xyz - v_world);
+  vec4 tex = mix(vec4(1.0), texture(u_tex, v_uv), u_params.z);
+  vec3 albedo = u_base_color.rgb * tex.rgb;
+  float rough = clamp(u_params.x, 0.05, 1.0);
+  float metal = clamp(u_params.y, 0.0, 1.0);
+  float shininess = mix(96.0, 8.0, rough * rough);
+  float spec_k = mix(0.08, 0.55, (1.0 - rough) * (0.4 + 0.6 * metal));
+  vec3 diff_col = albedo * (1.0 - 0.55 * metal);
+  vec3 spec_col = mix(vec3(1.0), albedo, metal);
+
+  vec3 col = diff_col * u_amb_col.rgb * u_amb_col.a;
+
+  // Directional sun
+  vec3 L1 = normalize(u_sun_dir.xyz);
+  float ndl1 = max(dot(N, L1), 0.0);
+  vec3 H1 = normalize(L1 + V);
+  float spec1 = ndl1 > 0.0 ? pow(max(dot(N, H1), 0.0), shininess) * spec_k : 0.0;
+  col += (diff_col * ndl1 + spec_col * spec1) * u_sun_col.rgb * u_sun_dir.w;
+
+  // Directional fill
+  vec3 L2 = normalize(u_fill_dir.xyz);
+  float ndl2 = max(dot(N, L2), 0.0);
+  col += diff_col * ndl2 * u_fill_col.rgb * u_fill_dir.w;
+
+  // Point glow above Saturn
+  vec3 to_g = u_glow_pos.xyz - v_world;
+  float dist = length(to_g);
+  float atten = clamp(1.0 - dist / max(u_glow_pos.w, 1.0), 0.0, 1.0);
+  atten = atten * atten;
+  vec3 L3 = to_g / max(dist, 1e-4);
+  float ndl3 = max(dot(N, L3), 0.0);
+  col += diff_col * ndl3 * u_glow_col.rgb * (u_glow_col.a * atten);
+
+  col += u_emissive.rgb;
+  frag_color = vec4(to_srgb(col), u_base_color.a * tex.a);
+}
+]]
+
+local const RING_FS: string = DRAW_LAYOUT.glsl .. [[
+uniform sampler2D u_tex;
+in vec3 v_world;
+in vec3 v_normal;
+in vec2 v_uv;
+out vec4 frag_color;
+void main() {
+  vec4 tex = texture(u_tex, v_uv);
+  if (tex.a < 0.01) discard;
+  vec3 col = pow(clamp(tex.rgb * u_base_color.rgb, 0.0, 1.0), vec3(1.0 / 2.2));
+  frag_color = vec4(col, tex.a * u_base_color.a);
+}
+]]
+
+local const UNLIT_VS: string = FRAME_LAYOUT.glsl .. DRAW_LAYOUT.glsl .. [[
+in vec3 a_position;
+in vec3 a_normal;
+in vec2 a_uv;
+void main() {
+  gl_Position = u_view_proj * (u_model * vec4(a_position, 1.0));
+}
+]]
+
+local const UNLIT_FS: string = DRAW_LAYOUT.glsl .. [[
+out vec4 frag_color;
+void main() {
+  vec3 col = pow(clamp(u_base_color.rgb, 0.0, 1.0), vec3(1.0 / 2.2));
+  frag_color = vec4(col, u_base_color.a);
+}
+]]
+
+local const STAR_VS: string = FRAME_LAYOUT.glsl .. [[
+in vec2 a_corner;
+in vec3 a_star;
+out vec2 v_corner;
+void main() {
+  v_corner = a_corner;
+  float sz = 0.24;
+  vec3 world = a_star + u_cam_right.xyz * (a_corner.x * sz) + u_cam_up.xyz * (a_corner.y * sz);
+  gl_Position = u_view_proj * vec4(world, 1.0);
+}
+]]
+
+local const STAR_FS: string = [[
+in vec2 v_corner;
+out vec4 frag_color;
+void main() {
+  float d = dot(v_corner, v_corner);
+  if (d > 1.0) discard;
+  float a = (1.0 - d) * 0.72;
+  frag_color = vec4(0.918, 0.894, 0.827, a);
+}
+]]
+
+local const LINE_SOLID_VS: string = FRAME_LAYOUT.glsl .. DRAW_LAYOUT.glsl .. [[
+in vec3 a_pos;
+void main() {
+  gl_Position = u_view_proj * (u_model * vec4(a_pos, 1.0));
+}
+]]
+
+local const LINE_COLOR_VS: string = FRAME_LAYOUT.glsl .. DRAW_LAYOUT.glsl .. [[
+in vec3 a_pos;
+in vec3 a_col;
+out vec3 v_col;
+void main() {
+  v_col = a_col;
+  gl_Position = u_view_proj * (u_model * vec4(a_pos, 1.0));
+}
+]]
+
+local const LINE_COLOR_FS: string = DRAW_LAYOUT.glsl .. [[
+in vec3 v_col;
+out vec4 frag_color;
+void main() {
+  frag_color = vec4(v_col, u_base_color.a);
+}
+]]
+
+local const STAR_VERT_LAYOUT: gpu.VertexLayout = gpu.vertex_layout({
+  gpu.attr("a_corner", gpu.ATTR_FLOAT2),
+})
+
+local const STAR_INST_LAYOUT: gpu.VertexLayout = gpu.vertex_layout({
+  gpu.attr("a_star", gpu.ATTR_FLOAT3),
+})
+
+local const LINE_POS_LAYOUT: gpu.VertexLayout = gpu.vertex_layout({
+  gpu.attr("a_pos", gpu.ATTR_FLOAT3),
+})
+
+local const TRAIL_VERT_LAYOUT: gpu.VertexLayout = gpu.vertex_layout({
+  gpu.attr("a_pos", gpu.ATTR_FLOAT3),
+  gpu.attr("a_col", gpu.ATTR_FLOAT3),
+})
+
+-- Helpers -----------------------------------------------------------------------------------------
+
+local function clamp(v: float, lo: float, hi: float): float
+  if v < lo then return lo end
+  if v > hi then return hi end
+  return v
+end
+
+local function srgb_ch(byte: integer): float
+  const x = byte / 255.0
+  return x ^ 2.2
+end
+
+local function hex_linear(hex: integer): (float, float, float)
+  return srgb_ch((hex >> 16) & 0xff), srgb_ch((hex >> 8) & 0xff), srgb_ch(hex & 0xff)
+end
+
+local function align_up(n: integer, align: integer): integer
+  if align <= 1 then return n end
+  return (n + align - 1) // align * align
+end
+
+-- Model matrix placed at `pos` whose local +z axis points toward `target` (matching Three.js
+-- Object3D.lookAt for non-camera meshes).
+local function model_look_at(pos: gmath.Vec3, target: gmath.Vec3): gmath.Mat4
+  const fwd = target:sub(pos):normalize()
+  if fwd:length() < 1e-5 then return gmath.translate(pos.x, pos.y, pos.z) end
+  local up_ref = gmath.vec3(0.0, 1.0, 0.0)
+  if math.abs(fwd.y) > 0.99 then up_ref = gmath.vec3(1.0, 0.0, 0.0) end
+  const right = up_ref:cross(fwd):normalize()
+  const up = fwd:cross(right)
+  return gmath.from_array({
+    right.x, right.y, right.z, 0.0,
+    up.x, up.y, up.z, 0.0,
+    fwd.x, fwd.y, fwd.z, 0.0,
+    pos.x, pos.y, pos.z, 1.0,
+  })
+end
+
+local function normal_matrix(model: gmath.Mat4): gmath.Mat4
+  const inv? = gmath.inverse(model)
+  if inv ~= nil then return gmath.transpose(inv) end
+  return gmath.identity()
+end
+
+-- Tapered cylinder centered on the y axis (height along y in [-h/2, +h/2]), matching gpu.mesh.LAYOUT.
+local function make_cylinder(r_top: float, r_bot: float, height: float, segments: integer): mesh.Mesh
+  const ring = segments + 1
+  const v_count = ring * 2 + (segments + 1) * 2
+  const i_count = segments * 6 + segments * 6
+  const verts = gpu.floats(v_count * mesh.FLOATS_PER_VERTEX)
+  const idxs = gpu.indices(i_count)
+  local vi = 0
+  local ii = 0
+  const put = function (px: float, py: float, pz: float, nx: float, ny: float, nz: float, u: float, v: float)
+    const at = vi * mesh.FLOATS_PER_VERTEX
+    verts:set4(at, px, py, pz, nx)
+    verts:set4(at + 4, ny, nz, u, v)
+    vi = vi + 1
+  end
+  const tri = function (a: integer, b: integer, c: integer)
+    idxs:set3(ii, a, b, c)
+    ii = ii + 3
+  end
+  const hy = height * 0.5
+  const slope = (r_bot - r_top) / height
+  const nlen = math.sqrt(1.0 + slope * slope)
+  const nr = 1.0 / nlen
+  const ny = slope / nlen
+  for j = 0, segments do
+    const u = j / segments
+    const phi = u * 2.0 * math.pi
+    const c, s = math.cos(phi), -math.sin(phi)
+    put(c * r_top, hy, s * r_top, c * nr, ny, s * nr, u, 0.0)
+  end
+  for j = 0, segments do
+    const u = j / segments
+    const phi = u * 2.0 * math.pi
+    const c, s = math.cos(phi), -math.sin(phi)
+    put(c * r_bot, -hy, s * r_bot, c * nr, ny, s * nr, u, 1.0)
+  end
+  for j = 0, segments - 1 do
+    tri(j, ring + j, ring + j + 1)
+    tri(j, ring + j + 1, j + 1)
+  end
+  -- Top cap (+y)
+  const tc = vi
+  put(0.0, hy, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5)
+  for j = 0, segments - 1 do
+    const phi = j / segments * 2.0 * math.pi
+    const c, s = math.cos(phi), -math.sin(phi)
+    put(c * r_top, hy, s * r_top, 0.0, 1.0, 0.0, 0.5 + 0.5 * c, 0.5 + 0.5 * s)
+  end
+  for j = 0, segments - 1 do
+    tri(tc, tc + 1 + j, tc + 1 + (j + 1) % segments)
+  end
+  -- Bottom cap (-y)
+  const bc = vi
+  put(0.0, -hy, 0.0, 0.0, -1.0, 0.0, 0.5, 0.5)
+  for j = 0, segments - 1 do
+    const phi = j / segments * 2.0 * math.pi
+    const c, s = math.cos(phi), -math.sin(phi)
+    put(c * r_bot, -hy, s * r_bot, 0.0, -1.0, 0.0, 0.5 + 0.5 * c, 0.5 + 0.5 * s)
+  end
+  for j = 0, segments - 1 do
+    tri(bc, bc + 1 + (j + 1) % segments, bc + 1 + j)
+  end
+  return mesh.Mesh { vertices = verts, indices = idxs, layout = mesh.LAYOUT, vertex_count = vi, index_count = ii }
+end
+
+-- Device-bound GPU resources (rebuilt transparently after WEBGL_lose_context) ---------------------
+
+local record GpuAssets
+  const dev: gpu.Device
+  const draw_stride: integer
+  const draw_floats: gpu.Floats
+  const frame_floats: gpu.Floats
+  const frame_ubuf: gpu.Buffer
+  const draw_ubuf: gpu.Buffer
+  const lit_pipe: gpu.Pipeline
+  const lit_double_pipe: gpu.Pipeline
+  const ring_pipe: gpu.Pipeline
+  const unlit_alpha_pipe: gpu.Pipeline
+  const halo_pipe: gpu.Pipeline
+  const plume_pipe: gpu.Pipeline
+  const star_pipe: gpu.Pipeline
+  const line_solid_pipe: gpu.Pipeline
+  const line_color_pipe: gpu.Pipeline
+  const saturn_tex: gpu.Texture
+  const ring_tex: gpu.Texture
+  const titan_tex: gpu.Texture
+  const white_tex: gpu.Texture
+  const repeat_smp: gpu.Sampler
+  const clamp_smp: gpu.Sampler
+  const saturn_mesh: mesh.MeshBuffers
+  const ring_mesh: mesh.MeshBuffers
+  const titan_mesh: mesh.MeshBuffers
+  const halo_mesh: mesh.MeshBuffers
+  const bus_mesh: mesh.MeshBuffers
+  const dish_mesh: mesh.MeshBuffers
+  const boom_mesh: mesh.MeshBuffers
+  const plume_mesh: mesh.MeshBuffers
+  const gate_outer_mesh: mesh.MeshBuffers
+  const gate_inner_mesh: mesh.MeshBuffers
+  const star_quad_vb: gpu.Buffer
+  const star_quad_ib: gpu.Buffer
+  const star_inst_vb: gpu.Buffer
+  const titan_track_vb: gpu.Buffer
+  const trail_vb: gpu.Buffer
+  const guide_vb: gpu.Buffer
+  closed: boolean
+end
+
+local function GpuAssets.open(dev: gpu.Device): GpuAssets
+  const align = dev:limits().uniform_alignment
+  const draw_stride = align_up(DRAW_LAYOUT.byte_size, align)
+  const draw_floats = gpu.floats((MAX_DRAWS * draw_stride) // 4)
+  const frame_floats = FRAME_LAYOUT:floats()
+  const blocks_both: const {gpu.UniformBlock} = { FRAME_LAYOUT.block, DRAW_LAYOUT.block }
+  const block_frame: const {gpu.UniformBlock} = { FRAME_LAYOUT.block }
+  const smp_one: const {string} = { "u_tex" }
+
+  local ok = false
+  const frame_ubuf = dev:create_buffer(gpu.BUFFER_UNIFORM, FRAME_LAYOUT.byte_size, true)
+  defer if not ok then frame_ubuf:close() end
+  const draw_ubuf = dev:create_buffer(gpu.BUFFER_UNIFORM, MAX_DRAWS * draw_stride, true)
+  defer if not ok then draw_ubuf:close() end
+
+  const lit_sh = dev:create_shader(LIT_VS, LIT_FS)
+  defer lit_sh:close()
+  const lit_pipe = dev:create_pipeline { shader = lit_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
+    samplers = smp_one, blend = gpu.BLEND_OPAQUE, depth_test = true, depth_write = true, cull = gpu.CULL_BACK }
+  defer if not ok then lit_pipe:close() end
+  const lit_double_pipe = dev:create_pipeline { shader = lit_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
+    samplers = smp_one, blend = gpu.BLEND_OPAQUE, depth_test = true, depth_write = true, cull = gpu.CULL_NONE }
+  defer if not ok then lit_double_pipe:close() end
+
+  const ring_sh = dev:create_shader(LIT_VS, RING_FS)
+  defer ring_sh:close()
+  const ring_pipe = dev:create_pipeline { shader = ring_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
+    samplers = smp_one, blend = gpu.BLEND_ALPHA, depth_test = true, depth_write = false, cull = gpu.CULL_NONE }
+  defer if not ok then ring_pipe:close() end
+
+  const unlit_sh = dev:create_shader(UNLIT_VS, UNLIT_FS)
+  defer unlit_sh:close()
+  const unlit_alpha_pipe = dev:create_pipeline { shader = unlit_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
+    blend = gpu.BLEND_ALPHA, depth_test = true, depth_write = true, cull = gpu.CULL_BACK }
+  defer if not ok then unlit_alpha_pipe:close() end
+  const halo_pipe = dev:create_pipeline { shader = unlit_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
+    blend = gpu.BLEND_ALPHA, depth_test = true, depth_write = false, cull = gpu.CULL_FRONT }
+  defer if not ok then halo_pipe:close() end
+  const plume_pipe = dev:create_pipeline { shader = unlit_sh, vertices = mesh.LAYOUT, uniform_blocks = blocks_both,
+    blend = gpu.BLEND_ADDITIVE, depth_test = true, depth_write = false, cull = gpu.CULL_NONE }
+  defer if not ok then plume_pipe:close() end
+
+  const star_sh = dev:create_shader(STAR_VS, STAR_FS)
+  defer star_sh:close()
+  const star_pipe = dev:create_pipeline { shader = star_sh, vertices = STAR_VERT_LAYOUT, instances = STAR_INST_LAYOUT,
+    uniform_blocks = block_frame, blend = gpu.BLEND_ADDITIVE, depth_test = true, depth_write = false, cull = gpu.CULL_NONE }
+  defer if not ok then star_pipe:close() end
+
+  const line_solid_sh = dev:create_shader(LINE_SOLID_VS, UNLIT_FS)
+  defer line_solid_sh:close()
+  const line_solid_pipe = dev:create_pipeline { shader = line_solid_sh, vertices = LINE_POS_LAYOUT,
+    uniform_blocks = blocks_both, blend = gpu.BLEND_ALPHA, depth_test = true, depth_write = false,
+    topology = gpu.TOPOLOGY_LINE_STRIP }
+  defer if not ok then line_solid_pipe:close() end
+
+  const line_color_sh = dev:create_shader(LINE_COLOR_VS, LINE_COLOR_FS)
+  defer line_color_sh:close()
+  const line_color_pipe = dev:create_pipeline { shader = line_color_sh, vertices = TRAIL_VERT_LAYOUT,
+    uniform_blocks = blocks_both, blend = gpu.BLEND_ALPHA, depth_test = true, depth_write = false,
+    topology = gpu.TOPOLOGY_LINE_STRIP }
+  defer if not ok then line_color_pipe:close() end
+
+  const saturn_tex = dev:create_texture(textures.SATURN_TEX_W, textures.SATURN_TEX_H, textures.build_saturn_rgba(),
+    gpu.FORMAT_RGBA8_SRGB)
+  defer if not ok then saturn_tex:close() end
+  const ring_tex = dev:create_texture(textures.RING_TEX_W, textures.RING_TEX_H, textures.build_ring_rgba(),
+    gpu.FORMAT_RGBA8_SRGB)
+  defer if not ok then ring_tex:close() end
+  const titan_tex = dev:create_texture(textures.TITAN_TEX_W, textures.TITAN_TEX_H, textures.build_titan_rgba(),
+    gpu.FORMAT_RGBA8_SRGB)
+  defer if not ok then titan_tex:close() end
+  const white_tex = dev:create_texture(1, 1, strings.char(255, 255, 255, 255), gpu.FORMAT_RGBA8)
+  defer if not ok then white_tex:close() end
+  const repeat_smp = dev:create_sampler(gpu.FILTER_LINEAR, gpu.WRAP_REPEAT, gpu.WRAP_CLAMP)
+  defer if not ok then repeat_smp:close() end
+  const clamp_smp = dev:create_sampler(gpu.FILTER_LINEAR, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
+  defer if not ok then clamp_smp:close() end
+
+  const saturn_mesh = mesh.uv_sphere(orbit.SATURN_BODY_R, 36, 24):upload(dev)
+  defer if not ok then saturn_mesh:close() end
+  const ring_mesh = mesh.ring_disc(orbit.RING_INNER_R, orbit.RING_OUTER_R, textures.RING_SEGMENTS):upload(dev)
+  defer if not ok then ring_mesh:close() end
+  const titan_mesh = mesh.uv_sphere(orbit.TITAN_BODY_R, 24, 18):upload(dev)
+  defer if not ok then titan_mesh:close() end
+  const halo_mesh = mesh.uv_sphere(0.78, 20, 16):upload(dev)
+  defer if not ok then halo_mesh:close() end
+  const bus_mesh = make_cylinder(0.14, 0.16, 0.36, 8):upload(dev)
+  defer if not ok then bus_mesh:close() end
+  const dish_mesh = mesh.cone(0.24, 0.12, 14):upload(dev)
+  defer if not ok then dish_mesh:close() end
+  const boom_mesh = make_cylinder(0.018, 0.018, 0.65, 6):upload(dev)
+  defer if not ok then boom_mesh:close() end
+  const plume_mesh = mesh.cone(0.18, 0.75, 12):upload(dev)
+  defer if not ok then plume_mesh:close() end
+  const gate_outer_mesh = mesh.torus(1.45, 0.08, 36, 12):upload(dev)
+  defer if not ok then gate_outer_mesh:close() end
+  const gate_inner_mesh = mesh.torus(1.05, 0.03, 28, 8):upload(dev)
+  defer if not ok then gate_inner_mesh:close() end
+
+  -- Starfield unit quad + 460 instance positions
+  const sq = gpu.floats(8)
+  sq:set4(0, -1.0, -1.0, 1.0, -1.0)
+  sq:set4(4, 1.0, 1.0, -1.0, 1.0)
+  const star_quad_vb = dev:create_buffer(gpu.BUFFER_VERTEX, 8 * 4)
+  defer if not ok then star_quad_vb:close() end
+  star_quad_vb:write_floats(0, sq)
+  const si = gpu.indices(6)
+  si:set3(0, 0, 1, 2)
+  si:set3(3, 0, 2, 3)
+  const star_quad_ib = dev:create_buffer(gpu.BUFFER_INDEX, 6 * 4)
+  defer if not ok then star_quad_ib:close() end
+  star_quad_ib:write_indices(0, si)
+  const star_bytes = textures.build_starfield_positions()
+  const star_inst_vb = dev:create_buffer(gpu.BUFFER_VERTEX, #star_bytes)
+  defer if not ok then star_inst_vb:close() end
+  star_inst_vb:write(0, star_bytes)
+
+  -- Closed Titan orbital track (96 + 1 vertices to close the loop as TOPOLOGY_LINE_STRIP)
+  const track_raw = textures.build_titan_track_positions(orbit.TITAN_ORBIT_R)
+  const track_closed = track_raw .. strings.sub(track_raw, 1, 12)
+  const titan_track_vb = dev:create_buffer(gpu.BUFFER_VERTEX, #track_closed)
+  defer if not ok then titan_track_vb:close() end
+  titan_track_vb:write(0, track_closed)
+
+  const trail_vb = dev:create_buffer(gpu.BUFFER_VERTEX, TRAIL_CAPACITY * TRAIL_FLOATS * 4, true)
+  defer if not ok then trail_vb:close() end
+  const guide_vb = dev:create_buffer(gpu.BUFFER_VERTEX, MAX_GUIDE_POINTS * 3 * 4, true)
+  defer if not ok then guide_vb:close() end
+
+  const made = GpuAssets {
+    dev = dev, draw_stride = draw_stride, draw_floats = draw_floats, frame_floats = frame_floats,
+    frame_ubuf = frame_ubuf, draw_ubuf = draw_ubuf,
+    lit_pipe = lit_pipe, lit_double_pipe = lit_double_pipe, ring_pipe = ring_pipe,
+    unlit_alpha_pipe = unlit_alpha_pipe, halo_pipe = halo_pipe, plume_pipe = plume_pipe,
+    star_pipe = star_pipe, line_solid_pipe = line_solid_pipe, line_color_pipe = line_color_pipe,
+    saturn_tex = saturn_tex, ring_tex = ring_tex, titan_tex = titan_tex, white_tex = white_tex,
+    repeat_smp = repeat_smp, clamp_smp = clamp_smp,
+    saturn_mesh = saturn_mesh, ring_mesh = ring_mesh, titan_mesh = titan_mesh, halo_mesh = halo_mesh,
+    bus_mesh = bus_mesh, dish_mesh = dish_mesh, boom_mesh = boom_mesh, plume_mesh = plume_mesh,
+    gate_outer_mesh = gate_outer_mesh, gate_inner_mesh = gate_inner_mesh,
+    star_quad_vb = star_quad_vb, star_quad_ib = star_quad_ib, star_inst_vb = star_inst_vb,
+    titan_track_vb = titan_track_vb, trail_vb = trail_vb, guide_vb = guide_vb,
+    closed = false,
+  }
+  ok = true
+  return made
+end
+
+local function GpuAssets:close()
+  if self.closed then return end
+  self.closed = true
+  self.frame_ubuf:close()
+  self.draw_ubuf:close()
+  self.lit_pipe:close()
+  self.lit_double_pipe:close()
+  self.ring_pipe:close()
+  self.unlit_alpha_pipe:close()
+  self.halo_pipe:close()
+  self.plume_pipe:close()
+  self.star_pipe:close()
+  self.line_solid_pipe:close()
+  self.line_color_pipe:close()
+  self.saturn_tex:close()
+  self.ring_tex:close()
+  self.titan_tex:close()
+  self.white_tex:close()
+  self.repeat_smp:close()
+  self.clamp_smp:close()
+  self.saturn_mesh:close()
+  self.ring_mesh:close()
+  self.titan_mesh:close()
+  self.halo_mesh:close()
+  self.bus_mesh:close()
+  self.dish_mesh:close()
+  self.boom_mesh:close()
+  self.plume_mesh:close()
+  self.gate_outer_mesh:close()
+  self.gate_inner_mesh:close()
+  self.star_quad_vb:close()
+  self.star_quad_ib:close()
+  self.star_inst_vb:close()
+  self.titan_track_vb:close()
+  self.trail_vb:close()
+  self.guide_vb:close()
+end
+
+-- Stage one Draw uniform block at slot `slot` (0 .. MAX_DRAWS - 1) inside `draw_floats`.
+local function GpuAssets:stage_draw(
+  slot: integer, model: gmath.Mat4, nmat: gmath.Mat4,
+  r: float, g: float, b: float, a: float,
+  er: float, eg: float, eb: float,
+  rough: float, metal: float, use_tex: float, flip_v: float
+)
+  const base = (slot * self.draw_stride) // 4
+  const df = self.draw_floats
+  df:set4(base + 0, model.m0, model.m1, model.m2, model.m3)
+  df:set4(base + 4, model.m4, model.m5, model.m6, model.m7)
+  df:set4(base + 8, model.m8, model.m9, model.m10, model.m11)
+  df:set4(base + 12, model.m12, model.m13, model.m14, model.m15)
+  df:set4(base + 16, nmat.m0, nmat.m1, nmat.m2, nmat.m3)
+  df:set4(base + 20, nmat.m4, nmat.m5, nmat.m6, nmat.m7)
+  df:set4(base + 24, nmat.m8, nmat.m9, nmat.m10, nmat.m11)
+  df:set4(base + 28, nmat.m12, nmat.m13, nmat.m14, nmat.m15)
+  df:set4(base + 32, r, g, b, a)
+  df:set4(base + 36, er, eg, eb, 0.0)
+  df:set4(base + 40, rough, metal, use_tex, flip_v)
+end
+
+-- Persistent Scene record (outlives GPU devices) --------------------------------------------------
+
+record Scene
+  local assets: GpuAssets?
+  local device_count: integer
+  local render_count: integer
+
+  local const trail_cpu: gpu.Floats
+  local trail_total: integer
+  local trail_pending_start: integer
+  local trail_pending_count: integer
+  local trail_full_upload: boolean
+  local trail_draw_start: integer
+  local trail_draw_count: integer
+
+  local guide_bytes: string
+  local guide_count: integer
+  local guide_visible: boolean
+  local guide_dirty: boolean
+
+  local gate_pos: orbit.Vec3
+  local gate_base_scale: float
+
+  local saturn_rot_y: float
+  local titan_rot_y: float
+  local gate_rot_y: float
+  local gate_rot_x: float
+  local halo_pulse: float
+  local gate_pulse: float
+
+  local cam_yaw: float
+  local cam_pitch: float
+  local cam_dist: float
+  local cam_tx: float
+  local cam_ty: float
+  local cam_tz: float
+  local follow_ship: boolean
+  local ship_x: float
+  local ship_y: float
+  local ship_z: float
+end
+
+function Scene.new(): Scene
+  return {
+    assets = nil,
+    device_count = 0,
+    render_count = 0,
+    trail_cpu = gpu.floats(TRAIL_CAPACITY * TRAIL_FLOATS),
+    trail_total = 0,
+    trail_pending_start = -1,
+    trail_pending_count = 0,
+    trail_full_upload = false,
+    trail_draw_start = 0,
+    trail_draw_count = 0,
+    guide_bytes = "",
+    guide_count = 0,
+    guide_visible = false,
+    guide_dirty = false,
+    gate_pos = orbit.Vec3(-17.41, -1.77, -0.40),
+    gate_base_scale = 1.0,
+    saturn_rot_y = 0.0,
+    titan_rot_y = 0.0,
+    gate_rot_y = 0.0,
+    gate_rot_x = 0.0,
+    halo_pulse = 0.0,
+    gate_pulse = 0.0,
+    cam_yaw = 0.72,
+    cam_pitch = 0.56,
+    cam_dist = 27.5,
+    cam_tx = DEFAULT_TARGET_X,
+    cam_ty = DEFAULT_TARGET_Y,
+    cam_tz = DEFAULT_TARGET_Z,
+    follow_ship = false,
+    ship_x = orbit.LAUNCH_R,
+    ship_y = 0.0,
+    ship_z = 0.0,
+  }
+end
+
+function Scene:close()
+  const a? = self.assets
+  if a ~= nil then
+    a:close()
+    self.assets = nil
+  end
+end
+
+function Scene:devices(): integer return self.device_count end
+function Scene:renders(): integer return self.render_count end
+function Scene:is_following(): boolean return self.follow_ship end
+function Scene:set_follow(on: boolean) self.follow_ship = on end
+function Scene:trigger_assist_pulse() self.halo_pulse = 1.0 end
+function Scene:trigger_intercept_pulse() self.gate_pulse = 1.0 end
+
+function Scene:camera_state(): (float, float, float)
+  return self.cam_yaw, self.cam_pitch, self.cam_dist
+end
+
+function Scene:orbit_by(dyaw: float, dpitch: float)
+  self.cam_yaw = self.cam_yaw + dyaw
+  self.cam_pitch = clamp(self.cam_pitch + dpitch, -1.35, 1.35)
+end
+
+function Scene:zoom_by(delta_y: float)
+  self.cam_dist = clamp(self.cam_dist * (1.0 + delta_y * 0.001), 8.0, 58.0)
+end
+
+function Scene:configure_gate(gate: orbit.Vec3, gate_radius: float)
+  self.gate_pos = gate
+  self.gate_base_scale = gate_radius / 1.45
+end
+
+function Scene:hide_guide()
+  self.guide_visible = false
+  self.guide_count = 0
+  self.guide_bytes = ""
+  self.guide_dirty = false
+end
+
+function Scene:set_guide(pos_bytes: string, count: integer)
+  const clamped = count > MAX_GUIDE_POINTS and MAX_GUIDE_POINTS or count
+  if clamped <= 0 then self:hide_guide(); return end
+  const need = clamped * 12
+  self.guide_bytes = #pos_bytes > need and strings.sub(pos_bytes, 1, need) or pos_bytes
+  self.guide_count = clamped
+  self.guide_visible = true
+  self.guide_dirty = true
+end
+
+function Scene:reset_trail()
+  self.trail_total = 0
+  self.trail_pending_start = -1
+  self.trail_pending_count = 0
+  self.trail_full_upload = false
+  self.trail_draw_start = 0
+  self.trail_draw_count = 0
+end
+
+-- Stage one vertex into CPU mirrored 2W Floats (zero GL calls per physics tick).
+function Scene:append_trail(pos: orbit.Vec3, dv_gain: float)
+  local cr, cg, cb = 0.89, 0.84, 0.59
+  if dv_gain > 0.35 then cr = 0.66; cg = 0.85; cb = 0.76
+  elseif dv_gain < -0.25 then cr = 0.88; cg = 0.58; cb = 0.45 end
+
+  const slot, mirror, draw_start, draw_count = orbit.trail_ring_step(self.trail_total, TRAIL_WINDOW)
+  const s_at = slot * TRAIL_FLOATS
+  const m_at = mirror * TRAIL_FLOATS
+  self.trail_cpu:set4(s_at, pos.x, pos.y, pos.z, cr)
+  self.trail_cpu:set2(s_at + 4, cg, cb)
+  self.trail_cpu:set4(m_at, pos.x, pos.y, pos.z, cr)
+  self.trail_cpu:set2(m_at + 4, cg, cb)
+
+  self.trail_total = self.trail_total + 1
+  if self.trail_pending_count == 0 then
+    self.trail_pending_start = slot
+  end
+  self.trail_pending_count = self.trail_pending_count + 1
+  if self.trail_pending_count >= TRAIL_WINDOW then
+    self.trail_full_upload = true
+  end
+  self.trail_draw_start = draw_start
+  self.trail_draw_count = draw_count
+end
+
+-- Flush queued trail vertices with at most one write_floats per mirror half before the pass.
+local function Scene:flush_trail(assets: GpuAssets)
+  if self.trail_draw_count == 0 then
+    self.trail_pending_count = 0
+    self.trail_pending_start = -1
+    self.trail_full_upload = false
+    return
+  end
+  if self.trail_full_upload then
+    assets.trail_vb:write_floats(0, self.trail_cpu)
+    self.trail_full_upload = false
+    self.trail_pending_start = -1
+    self.trail_pending_count = 0
+    return
+  end
+  const n = self.trail_pending_count
+  if n == 0 then return end
+  const start = self.trail_pending_start
+  self.trail_pending_start = -1
+  self.trail_pending_count = 0
+  if start + n <= TRAIL_WINDOW then
+    const first_a = start * TRAIL_FLOATS
+    const first_b = (start + TRAIL_WINDOW) * TRAIL_FLOATS
+    const count_f = n * TRAIL_FLOATS
+    assets.trail_vb:write_floats(first_a * 4, self.trail_cpu, first_a, count_f)
+    assets.trail_vb:write_floats(first_b * 4, self.trail_cpu, first_b, count_f)
+  else
+    -- Wrap: [start .. W + second_len - 1] is contiguous in trail_cpu; mirror the wrapped pieces.
+    const first_len = TRAIL_WINDOW - start
+    const second_len = n - first_len
+    assets.trail_vb:write_floats(start * TRAIL_FLOATS * 4, self.trail_cpu, start * TRAIL_FLOATS, n * TRAIL_FLOATS)
+    assets.trail_vb:write_floats(0, self.trail_cpu, 0, second_len * TRAIL_FLOATS)
+    assets.trail_vb:write_floats((start + TRAIL_WINDOW) * TRAIL_FLOATS * 4, self.trail_cpu,
+      (start + TRAIL_WINDOW) * TRAIL_FLOATS, first_len * TRAIL_FLOATS)
+  end
+end
+
+-- Ensures GPU assets exist on `dev` (rebuilding and re-uploading trail/guide after context loss).
+-- Returns true if a new device was bound this frame.
+function Scene:ensure_device(dev: gpu.Device): boolean
+  const cur? = self.assets
+  if cur ~= nil and cur.dev == dev then return false end
+  if cur ~= nil then cur:close() end
+  self.assets = GpuAssets.open(dev)
+  self.device_count = self.device_count + 1
+  if self.trail_draw_count > 0 then self.trail_full_upload = true end
+  if self.guide_visible and self.guide_count > 0 then self.guide_dirty = true end
+  return true
+end
+
+function Scene:render(
+  dev: gpu.Device,
+  target: gpu.Target,
+  craft: orbit.Craft,
+  plan: orbit.MissionPlan,
+  burn_mode: integer,
+  animate_spins: boolean
+): boolean
+  const rebuilt = self:ensure_device(dev)
+  const assets? = self.assets
+  if assets == nil then return rebuilt end
+
+  const titan = orbit.titan_position(craft.time, plan.titan_phase_deg)
+  if animate_spins then
+    self.saturn_rot_y = self.saturn_rot_y + 0.002
+    self.titan_rot_y = self.titan_rot_y + 0.008
+    self.gate_rot_y = self.gate_rot_y + 0.015
+    self.gate_rot_x = self.gate_rot_x + 0.006
+  end
+  self.ship_x = craft.pos.x
+  self.ship_y = craft.pos.y
+  self.ship_z = craft.pos.z
+
+  if self.halo_pulse > 0.0 then self.halo_pulse = math.max(0.0, self.halo_pulse - 0.03) end
+  if self.gate_pulse > 0.0 then self.gate_pulse = math.max(0.0, self.gate_pulse - 0.025) end
+
+  -- Smooth orbit camera matching original scene.titan
+  const goal_x = self.follow_ship and self.ship_x or DEFAULT_TARGET_X
+  const goal_y = self.follow_ship and self.ship_y or DEFAULT_TARGET_Y
+  const goal_z = self.follow_ship and self.ship_z or DEFAULT_TARGET_Z
+  self.cam_tx = self.cam_tx + (goal_x - self.cam_tx) * 0.08
+  self.cam_ty = self.cam_ty + (goal_y - self.cam_ty) * 0.08
+  self.cam_tz = self.cam_tz + (goal_z - self.cam_tz) * 0.08
+
+  const cp = math.cos(self.cam_pitch)
+  const eye = gmath.vec3(
+    self.cam_tx + self.cam_dist * cp * math.sin(self.cam_yaw),
+    self.cam_ty + self.cam_dist * math.sin(self.cam_pitch),
+    self.cam_tz + self.cam_dist * cp * math.cos(self.cam_yaw)
+  )
+  const center = gmath.vec3(self.cam_tx, self.cam_ty, self.cam_tz)
+  const aspect = math.max(target.width * 1.0, 1.0) / math.max(target.height * 1.0, 1.0)
+  const proj = gmath.perspective(math.rad(46.0), aspect, 0.1, 260.0)
+  const view = gmath.look_at(eye, center)
+  const vp = proj:mul(view)
+
+  -- Camera right and up in world space (rows 0 and 1 of view matrix) for star billboards
+  const cam_right = gmath.vec3(view.m0, view.m4, view.m8):normalize()
+  const cam_up = gmath.vec3(view.m1, view.m5, view.m9):normalize()
+
+  const ff = assets.frame_floats
+  FRAME_LAYOUT:set_mat4(ff, "u_view_proj", vp)
+  FRAME_LAYOUT:set_vec4(ff, "u_cam_pos", eye.x, eye.y, eye.z, 1.0)
+  FRAME_LAYOUT:set_vec4(ff, "u_cam_right", cam_right.x, cam_right.y, cam_right.z, 0.0)
+  FRAME_LAYOUT:set_vec4(ff, "u_cam_up", cam_up.x, cam_up.y, cam_up.z, 0.0)
+
+  const sun_d = gmath.vec3(34.0, 24.0, 26.0):normalize()
+  const sr, sg, sb = hex_linear(0xfff4d6)
+  FRAME_LAYOUT:set_vec4(ff, "u_sun_dir", sun_d.x, sun_d.y, sun_d.z, 2.3)
+  FRAME_LAYOUT:set_vec4(ff, "u_sun_col", sr, sg, sb, 1.0)
+
+  const fill_d = gmath.vec3(-22.0, -14.0, -20.0):normalize()
+  const fr, fg, fb = hex_linear(0x6e8599)
+  FRAME_LAYOUT:set_vec4(ff, "u_fill_dir", fill_d.x, fill_d.y, fill_d.z, 0.45)
+  FRAME_LAYOUT:set_vec4(ff, "u_fill_col", fr, fg, fb, 1.0)
+
+  const ar, ag, ab = hex_linear(0x4b4638)
+  FRAME_LAYOUT:set_vec4(ff, "u_amb_col", ar, ag, ab, 1.15)
+
+  const gr, gg, gb = hex_linear(0xf0e3b8)
+  FRAME_LAYOUT:set_vec4(ff, "u_glow_pos", 0.0, 3.0, 0.0, 32.0)
+  FRAME_LAYOUT:set_vec4(ff, "u_glow_col", gr, gg, gb, 0.35)
+
+  -- Stage all draw uniform blocks before entering the pass (gpu forbids Buffer:write inside pass).
+  const ident = gmath.identity()
+
+  -- Slot 0: Saturn sphere
+  const saturn_m = gmath.rotate_y(self.saturn_rot_y)
+  assets:stage_draw(0, saturn_m, saturn_m, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.85, 0.05, 1.0, 1.0)
+
+  -- Slot 1: Saturn rings (ring_disc is already in the xz plane)
+  assets:stage_draw(1, saturn_m, saturn_m, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+
+  -- Slot 2: Titan sphere
+  const titan_m = gmath.translate(titan.x, titan.y, titan.z):mul(gmath.rotate_y(self.titan_rot_y))
+  const ter, teg, teb = hex_linear(0x3b2206)
+  assets:stage_draw(2, titan_m, normal_matrix(titan_m), 1.0, 1.0, 1.0, 1.0,
+    ter * 0.35, teg * 0.35, teb * 0.35, 0.75, 0.0, 1.0, 1.0)
+
+  -- Slot 3: Titan amber haze halo (back-side sphere)
+  const hr, hg, hb = hex_linear(0xe6a645)
+  const halo_op = 0.28 + self.halo_pulse * 0.55
+  assets:stage_draw(3, titan_m, ident, hr, hg, hb, halo_op, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+
+  -- Ship transform (look along velocity)
+  const ship_pos = gmath.vec3(craft.pos.x, craft.pos.y, craft.pos.z)
+  const ship_tgt = craft.vel:length() > 1e-4
+    and gmath.vec3(craft.pos.x + craft.vel.x, craft.pos.y + craft.vel.y, craft.pos.z + craft.vel.z)
+    or gmath.vec3(craft.pos.x, craft.pos.y, craft.pos.z + 1.0)
+  const ship_m = model_look_at(ship_pos, ship_tgt)
+
+  -- Slot 4: Ship bus
+  const bus_m = ship_m:mul(gmath.rotate_x(HALF_PI))
+  const br, bg, bb = hex_linear(0xe2d898)
+  const ber, beg, beb = hex_linear(0x3d3418)
+  assets:stage_draw(4, bus_m, normal_matrix(bus_m), br, bg, bb, 1.0, ber, beg, beb, 0.30, 0.65, 0.0, 0.0)
+
+  -- Slot 5: Ship high-gain dish
+  const dish_m = ship_m:mul(gmath.translate(0.0, 0.0, 0.22)):mul(gmath.rotate_x(-HALF_PI))
+  const dr, dg, db = hex_linear(0xf4edc4)
+  assets:stage_draw(5, dish_m, normal_matrix(dish_m), dr, dg, db, 1.0, 0.0, 0.0, 0.0, 0.40, 0.0, 0.0, 0.0)
+
+  -- Slot 6: Ship magnetometer boom
+  const boom_m = ship_m:mul(gmath.translate(0.32, 0.0, 0.0)):mul(gmath.rotate_z(HALF_PI))
+  const mr, mg, mb = hex_linear(0xb8b29b)
+  assets:stage_draw(6, boom_m, normal_matrix(boom_m), mr, mg, mb, 1.0, 0.0, 0.0, 0.0, 0.60, 0.20, 0.0, 0.0)
+
+  -- Slot 7: Additive thruster plume
+  if burn_mode ~= 0 then
+    local plume_hex = COLOR_PLUME_PROGRADE
+    if burn_mode == -1 then plume_hex = COLOR_PLUME_RETRO
+    elseif burn_mode == 2 or burn_mode == -2 then plume_hex = COLOR_PLUME_NORMAL end
+    local plume_base = gmath.translate(craft.pos.x, craft.pos.y, craft.pos.z)
+    if burn_mode == 1 then
+      plume_base = model_look_at(ship_pos, gmath.vec3(craft.pos.x - craft.vel.x, craft.pos.y - craft.vel.y, craft.pos.z - craft.vel.z))
+    elseif burn_mode == -1 then
+      plume_base = model_look_at(ship_pos, gmath.vec3(craft.pos.x + craft.vel.x, craft.pos.y + craft.vel.y, craft.pos.z + craft.vel.z))
+    elseif burn_mode == 2 then
+      plume_base = plume_base:mul(gmath.rotate_x(HALF_PI))
+    else
+      plume_base = plume_base:mul(gmath.rotate_x(-HALF_PI))
+    end
+    const plume_m = plume_base:mul(gmath.translate(0.0, 0.0, 0.14)):mul(gmath.rotate_x(HALF_PI))
+    const pr, pg, pb = hex_linear(plume_hex)
+    assets:stage_draw(7, plume_m, ident, pr, pg, pb, 0.92, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+  end
+
+  -- Slots 8 & 9: Outer and inner torus gates (torus is around y; rotate_x(HALF_PI) puts hole on z)
+  const gscale = self.gate_base_scale * (1.0 + self.gate_pulse * 0.35)
+  const gate_m = gmath.translate(self.gate_pos.x, self.gate_pos.y, self.gate_pos.z)
+    :mul(gmath.rotate_y(self.gate_rot_y))
+    :mul(gmath.rotate_x(self.gate_rot_x + HALF_PI))
+    :mul(gmath.scale(gscale, gscale, gscale))
+  const ogr, ogg, ogb = hex_linear(0xa9d1be)
+  assets:stage_draw(8, gate_m, ident, ogr, ogg, ogb, 0.88, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+  const igr, igg, igb = hex_linear(0xf4edc4)
+  assets:stage_draw(9, gate_m, ident, igr, igg, igb, 0.45, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+
+  -- Slot 10: Titan orbital track
+  const trr, trg, trb = hex_linear(0xb9ad6b)
+  assets:stage_draw(10, ident, ident, trr, trg, trb, 0.28, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+
+  -- Slot 11: Optional ballistic guide
+  const gur, gug, gub = hex_linear(0x9ab3a0)
+  assets:stage_draw(11, ident, ident, gur, gug, gub, 0.52, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+
+  -- Slot 12: Vertex-colored flown trail
+  assets:stage_draw(12, ident, ident, 1.0, 1.0, 1.0, 0.95, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+
+  -- Upload all CPU staging buffers before starting the render pass.
+  assets.frame_ubuf:write_floats(0, ff)
+  assets.draw_ubuf:write_floats(0, assets.draw_floats, 0, (13 * assets.draw_stride) // 4)
+  self:flush_trail(assets)
+  if self.guide_dirty and self.guide_count > 0 then
+    assets.guide_vb:write(0, self.guide_bytes)
+    self.guide_dirty = false
+  end
+
+  const stride = assets.draw_stride
+  const bsize = DRAW_LAYOUT.byte_size
+  const trail_start = self.trail_draw_start
+  const trail_count = self.trail_draw_count
+  const guide_vis = self.guide_visible
+  const guide_n = self.guide_count
+
+  dev:pass(target, function (p: gpu.Pass)
+    -- 1. Opaque lit bodies (depth write on)
+    p:set_pipeline(assets.lit_pipe)
+    p:set_uniforms(0, assets.frame_ubuf)
+    p:set_uniforms(1, assets.draw_ubuf, 0 * stride, bsize)
+    p:set_texture(0, assets.saturn_tex, assets.repeat_smp)
+    assets.saturn_mesh:draw(p)
+
+    p:set_uniforms(1, assets.draw_ubuf, 2 * stride, bsize)
+    p:set_texture(0, assets.titan_tex, assets.repeat_smp)
+    assets.titan_mesh:draw(p)
+
+    p:set_texture(0, assets.white_tex, assets.clamp_smp)
+    p:set_uniforms(1, assets.draw_ubuf, 4 * stride, bsize)
+    assets.bus_mesh:draw(p)
+    p:set_uniforms(1, assets.draw_ubuf, 6 * stride, bsize)
+    assets.boom_mesh:draw(p)
+
+    p:set_pipeline(assets.lit_double_pipe)
+    p:set_uniforms(0, assets.frame_ubuf)
+    p:set_uniforms(1, assets.draw_ubuf, 5 * stride, bsize)
+    p:set_texture(0, assets.white_tex, assets.clamp_smp)
+    assets.dish_mesh:draw(p)
+
+    -- 2. Starfield (460 instanced additive billboards)
+    p:set_pipeline(assets.star_pipe)
+    p:set_uniforms(0, assets.frame_ubuf)
+    p:set_vertices(assets.star_quad_vb)
+    p:set_instances(assets.star_inst_vb)
+    p:set_indices(assets.star_quad_ib)
+    p:draw_indexed(0, 6, textures.STAR_COUNT)
+
+    -- 3. Orbital track & optional ballistic guide
+    p:set_pipeline(assets.line_solid_pipe)
+    p:set_uniforms(0, assets.frame_ubuf)
+    p:set_uniforms(1, assets.draw_ubuf, 10 * stride, bsize)
+    p:set_vertices(assets.titan_track_vb)
+    p:draw(0, textures.TITAN_TRACK_SEGMENTS + 1)
+
+    if guide_vis and guide_n >= 2 then
+      p:set_uniforms(1, assets.draw_ubuf, 11 * stride, bsize)
+      p:set_vertices(assets.guide_vb)
+      p:draw(0, guide_n)
+    end
+
+    -- 4. Mirrored 2W vertex-colored flown trail
+    if trail_count >= 2 then
+      p:set_pipeline(assets.line_color_pipe)
+      p:set_uniforms(0, assets.frame_ubuf)
+      p:set_uniforms(1, assets.draw_ubuf, 12 * stride, bsize)
+      p:set_vertices(assets.trail_vb)
+      p:draw(trail_start, trail_count)
+    end
+
+    -- 5. Beacon gates (torus)
+    p:set_pipeline(assets.unlit_alpha_pipe)
+    p:set_uniforms(0, assets.frame_ubuf)
+    p:set_uniforms(1, assets.draw_ubuf, 8 * stride, bsize)
+    assets.gate_outer_mesh:draw(p)
+    p:set_uniforms(1, assets.draw_ubuf, 9 * stride, bsize)
+    assets.gate_inner_mesh:draw(p)
+
+    -- 6. Translucent Saturn rings (no depth write)
+    p:set_pipeline(assets.ring_pipe)
+    p:set_uniforms(0, assets.frame_ubuf)
+    p:set_uniforms(1, assets.draw_ubuf, 1 * stride, bsize)
+    p:set_texture(0, assets.ring_tex, assets.clamp_smp)
+    assets.ring_mesh:draw(p)
+
+    -- 7. Titan atmosphere halo (back-side alpha shell)
+    p:set_pipeline(assets.halo_pipe)
+    p:set_uniforms(0, assets.frame_ubuf)
+    p:set_uniforms(1, assets.draw_ubuf, 3 * stride, bsize)
+    assets.halo_mesh:draw(p)
+
+    -- 8. Additive thruster exhaust plume
+    if burn_mode ~= 0 then
+      p:set_pipeline(assets.plume_pipe)
+      p:set_uniforms(0, assets.frame_ubuf)
+      p:set_uniforms(1, assets.draw_ubuf, 7 * stride, bsize)
+      assets.plume_mesh:draw(p)
+    end
+  end, gpu.rgba(6.0 / 255.0, 8.0 / 255.0, 7.0 / 255.0, 1.0), true)
+
+  self.render_count = self.render_count + 1
+  return rebuilt
+end

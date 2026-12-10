@@ -8,9 +8,9 @@ A live service monitoring dashboard driven offline by two cooperative `async` Ta
 | --- | --- |
 | Async pipeline | `async.run`, `async.channel`, `Task:add_terminal_listener`, `timer.sleep` |
 | Typed JSON | `json.encode`, `json.decode`, `reflect.NamedType`, `reflect.Type.is_named` |
-| Dashboard chrome | `cui.navigation` (`nav_item`, `status_bar`), `cui.overlay.command_palette` |
-| Metrics and data | `cui.controls.metric`, `cui.charts.line_chart`, `cui.data.table`, `TableSort` |
-| Window wake | `cui.app` (`app.create`, `App:request_redraw`), `Context:shortcut` (`MOD_PRIMARY`, `KEY_K`) |
+| Managed views & commands | `cui.views` (`Table`, `Column`), `cui.commands.Palette`, `cui.navigation` |
+| Metrics and charts | `cui.controls.metric`, `cui.charts.line_chart`, `cui.navigation.status_bar` |
+| Window wake | `cui.app` (`app.create`, `App:request_redraw`), `MOD_PRIMARY` + `KEY_K` |
 
 ## Code layout
 
@@ -18,8 +18,8 @@ A live service monitoring dashboard driven offline by two cooperative `async` Ta
 | --- | --- |
 | `main.titan` | CLI `--snapshot`, window setup, and LIFO teardown (`main`, `snapshot_model`) |
 | `telemetry.titan` | Seeded generator, JSON codec, and feed Tasks (`Source`, `Feed`, `decode`) |
-| `model.titan` | Fixed-capacity ring buffer, burst detector, KPIs, and sort (`Model`, `Kpis`) |
-| `view.titan` | Sidebar, Overview, Services, and Events panes, and command palette (`Screen`) |
+| `model.titan` | Fixed-capacity ring buffer, burst detector, and KPIs (`Model`, `Kpis`) |
+| `view.titan` | Sidebar, Overview, `views.Table` Services, Events, and `commands.Palette` (`Screen`) |
 
 ```text
 Producer Task: timer.sleep(500) → Source:line() [JSON]
@@ -28,7 +28,7 @@ Producer Task: timer.sleep(500) → Source:line() [JSON]
 Decoder Task:  decode(line) → check generation → Model:push(sample) → window:request_redraw()
       │
       ▼  next UI frame
-Screen:build(ui) reads Model ring, KPIs, sorted rows, and event log without waiting
+Screen:build(ui) reads Model ring, KPIs, and event log; updates views.Table only on new samples
 ```
 
 ## Key patterns worth reading
@@ -39,7 +39,7 @@ Screen:build(ui) reads Model ring, KPIs, sorted rows, and event log without wait
 
 - **Cancellation-safe Task settlement (`telemetry.titan`, `main.titan`):** `main` defers `window:close()` before `feed:stop()`, so LIFO teardown settles every background Task before destroying the window. Inside `settle(task)`, `async.await_cleanup` installs a `Task:add_terminal_listener` and rechecks `task:status():has_finished()` to close the attach race.
 
-- **In-place table sorting (`view.titan`, `model.titan`):** `data.table` mutates `self.sort` (`data.TableSort`) when a column header is clicked. `Screen:services` copies `self.sort.column` and `self.sort.descending` into `Model` and sorts a copy of the six service rows with an insertion sort.
+- **Managed table and action-bearing palette (`view.titan`):** `Screen.rows` (`views.Table<|telemetry.ServiceSample|>`) owns sorting via typed `views.Column` descriptors (`NAME`, `RPS`, `P95`, `ERRORS`) and only calls `set_rows(latest.services)` when a new sample arrives (`latest ~= self.shown`), avoiding per-frame re-sorts. `Screen.palette` (`commands.Palette`) pairs each command with its closure and opens on `Ctrl+K` (`⌘K` on macOS) inside a single `self.palette:show(ui, "palette", cui.MOD_PRIMARY, cui.KEY_K)` call.
 
 ## Running and experimenting
 
@@ -71,4 +71,4 @@ Repository suites live under `examples/async-dashboard/tests/` (`make test`). Ru
 
 - Speed up telemetry delivery by changing `INTERVAL_MS` in `main.titan` from `500` to `150` so bursts (every 37 ticks) appear sooner in the **Events** badge.
 - Lower the burst threshold in `Model:push` (`model.titan`) from `1.5` to `1.2`, or add a seventh service entry to `SERVICES`, `BASE_RPS`, and `BASE_P95` in `telemetry.titan`.
-- Add a sixth palette command in `view.titan`: define `COMMAND_SORT_ERRORS = 6`, append a sixth `overlay.Command`, and in `Screen:run_command` set `m.section = model.SECTION_SERVICES` plus both `self.sort.column, self.sort.descending` and `m.sort_column, m.sort_desc` to `model.COLUMN_ERRORS, true` (mirroring the latency branch).
+- Add a sixth palette command in `Screen.new` (`view.titan`): `s.palette:add { title = "Sort services by errors", icon = icons.CIRCLE_ALERT, group = "Telemetry", run = function () m.section = model.SECTION_SERVICES; s.rows:sort_by(ERRORS, true) end }`.

@@ -1,0 +1,230 @@
+--- Portable CUI HUD and Help sheet for the 3D Gravity Assist Simulator.
+-- Renders stacked overlay cards (`height = cui.FIT` so pointer, drag, and wheel events over
+-- the 3D viewport pass straight through to `gpu.cui.Viewport`) plus a focus-trapping CUI Help
+-- sheet. Works identically on native X11/Wayland/macOS/Windows and browser WebGL2.
+-- @module hud
+local cui = import "cui"
+local controls = import "cui.controls"
+local layout = import "cui.layout"
+local overlay = import "cui.overlay"
+local strings = import "string"
+local orbit = import "orbit"
+
+local const HELP_LINES: const {string} = {
+  "Space / B or hold Burn +dv: Prograde thrust (+dv, gold additive plume)",
+  "Shift / X or hold Retro -dv: Retrograde brake (-dv, orange plume)",
+  "Q / E: 3D normal plane-change thrust (+Y / -Y, cyan plume)",
+  "Drag / Wheel / Arrow keys (viewport focused): Orbit & zoom 3D camera",
+  "Enter / R / 1-3: Launch, return to Plan mode, or switch presets 1-3",
+  "F / G / T: Toggle Follow Probe, ballistic Guide curve, or cycle Speed",
+  "? key or ? Help: Open/close this Help sheet (Esc or Close restores focus)",
+}
+
+record HudEvents
+  const preset_selected: integer
+  const slider_changed: boolean
+  const launch_clicked: boolean
+  const plan_clicked: boolean
+  const speed_clicked: boolean
+  const guide_toggled: boolean
+  const follow_toggled: boolean
+  const help_open_next: boolean
+  const help_closed: boolean
+  const burn_clicked: boolean
+  const retro_clicked: boolean
+  const burn_hovered: boolean
+  const retro_hovered: boolean
+  const burn_rect: cui.Rect
+  const retro_rect: cui.Rect
+end
+
+local function thruster_tone(state: string): cui.Tone
+  if state == "prograde" then return cui.TONE_WARNING
+  elseif state == "retro" or state == "empty" then return cui.TONE_DANGER
+  elseif state == "normal" then return cui.TONE_INFO
+  end
+  return cui.TONE_NEUTRAL
+end
+
+function draw(
+  ui: cui.Context,
+  plan: orbit.MissionPlan,
+  craft: orbit.Craft,
+  preset_id: integer,
+  best: integer,
+  speed_label: string,
+  show_guide: boolean,
+  follow: boolean,
+  thruster_state: string,
+  thruster_text: string,
+  hud_line: string,
+  note: string,
+  help_open: boolean,
+  has_device: boolean
+): HudEvents
+  local preset_selected = 0
+  local slider_changed = false
+  local launch_clicked = false
+  local plan_clicked = false
+  local speed_clicked = false
+  local guide_toggled = false
+  local follow_toggled = false
+  local help_open_next = help_open
+  local help_closed = false
+  local burn_clicked = false
+  local retro_clicked = false
+  local burn_hovered = false
+  local retro_hovered = false
+  local burn_rect = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
+  local retro_rect = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
+
+  -- Fitted overlay column: leaves the rest of the cui.STACK clear for 3D viewport input.
+  layout.column { ui = ui, id = "hud-rail", pad = 12.0, gap = 8.0, width = cui.px(336.0), height = cui.FIT,
+                  body = function ()
+    layout.card { ui = ui, id = "telemetry", width = cui.FILL, height = cui.FIT, pad = 12.0, gap = 6.0,
+                  body = function ()
+      layout.row { ui = ui, id = "head", width = cui.FILL, height = cui.FIT, justify = cui.JUSTIFY_BETWEEN,
+                   align = cui.ALIGN_CENTER, body = function ()
+        controls.heading(ui, "3D Gravity Assist", 3)
+        controls.badge { ui = ui, text = "BEST " .. best, tone = cui.TONE_SUCCESS, size = cui.SIZE_SM }
+      end }
+
+      layout.row { ui = ui, id = "presets", gap = 4.0, width = cui.FILL, height = cui.FIT, body = function ()
+        if controls.button { ui = ui, label = "1 Slingshot", size = cui.SIZE_SM,
+                             variant = preset_id == 1 and cui.BUTTON_PRIMARY or cui.BUTTON_OUTLINE,
+                             selected = preset_id == 1 } then preset_selected = 1 end
+        if controls.button { ui = ui, label = "2 Polar", size = cui.SIZE_SM,
+                             variant = preset_id == 2 and cui.BUTTON_PRIMARY or cui.BUTTON_OUTLINE,
+                             selected = preset_id == 2 } then preset_selected = 2 end
+        if controls.button { ui = ui, label = "3 Brake", size = cui.SIZE_SM,
+                             variant = preset_id == 3 and cui.BUTTON_PRIMARY or cui.BUTTON_OUTLINE,
+                             selected = preset_id == 3 } then preset_selected = 3 end
+      end }
+
+      controls.text { ui = ui, text = hud_line, font = cui.FONT_MONO, size = 11.5, tabular = true }
+      const gate_dist = craft.pos:distance(plan.gate)
+      controls.text {
+        ui = ui,
+        text = strings.format("T %.2fs | Saturn %.2f | Gate %.2f (%s)", craft.time, craft.saturn_dist, gate_dist,
+                              plan.goal_label),
+        font = cui.FONT_MONO, size = 11.0, color = cui.COLOR_TEXT_MUTED, tabular = true,
+      }
+
+      layout.row { ui = ui, id = "thrust-row", gap = 6.0, width = cui.FILL, height = cui.FIT,
+                   align = cui.ALIGN_CENTER, body = function ()
+        controls.badge { ui = ui, text = thruster_text, tone = thruster_tone(thruster_state),
+                         solid = thruster_state ~= "idle", size = cui.SIZE_SM }
+      end }
+      controls.muted(ui, note)
+
+      if not has_device then
+        controls.alert { ui = ui, title = "No GPU context", description = "Run with --opengl or WebGL2.",
+                         tone = cui.TONE_WARNING }
+      end
+    end }
+
+    layout.card { ui = ui, id = "controls", width = cui.FILL, height = cui.FIT, pad = 12.0, gap = 6.0,
+                  body = function ()
+      const ac, av = controls.slider { ui = ui, label = "Angle", min = -25.0, max = 25.0, value = plan.angle_deg,
+                                       step = 1.0, show_value = true, format = "%.0f deg" }
+      if ac then plan.angle_deg = av; slider_changed = true end
+
+      const sc, sv = controls.slider { ui = ui, label = "Speed", min = 4.5, max = 6.2, value = plan.speed,
+                                       step = 0.05, show_value = true, format = "%.2f" }
+      if sc then plan.speed = sv; slider_changed = true end
+
+      const pc, pv = controls.slider { ui = ui, label = "3D Pitch", min = -25.0, max = 25.0, value = plan.pitch_deg,
+                                       step = 1.0, show_value = true, format = "%.0f deg" }
+      if pc then plan.pitch_deg = pv; slider_changed = true end
+
+      const tc, tv = controls.slider { ui = ui, label = "Titan phase", min = 0.0, max = 140.0,
+                                       value = plan.titan_phase_deg, step = 1.0, show_value = true, format = "%.0f deg" }
+      if tc then plan.titan_phase_deg = tv; slider_changed = true end
+
+      layout.row { ui = ui, id = "flight-btns", gap = 4.0, width = cui.FILL, height = cui.FIT, wrap = true,
+                   body = function ()
+        if controls.button { ui = ui, label = "Launch", variant = cui.BUTTON_PRIMARY, size = cui.SIZE_SM } then
+          launch_clicked = true
+        end
+        if controls.button { ui = ui, label = "Burn +dv", variant = cui.BUTTON_SECONDARY, size = cui.SIZE_SM } then
+          burn_clicked = true
+        end
+        burn_hovered = ui:last_hovered()
+        burn_rect = ui:last_rect()
+        if controls.button { ui = ui, label = "Retro -dv", variant = cui.BUTTON_SECONDARY, size = cui.SIZE_SM } then
+          retro_clicked = true
+        end
+        retro_hovered = ui:last_hovered()
+        retro_rect = ui:last_rect()
+        if controls.button { ui = ui, label = "Plan", variant = cui.BUTTON_OUTLINE, size = cui.SIZE_SM } then
+          plan_clicked = true
+        end
+      end }
+
+      layout.row { ui = ui, id = "mode-btns", gap = 4.0, width = cui.FILL, height = cui.FIT, wrap = true,
+                   body = function ()
+        if controls.button { ui = ui, label = "Speed: " .. speed_label, variant = cui.BUTTON_OUTLINE,
+                             size = cui.SIZE_SM } then speed_clicked = true end
+        if controls.button { ui = ui, label = show_guide and "Guide: ON" or "Guide: OFF",
+                             variant = show_guide and cui.BUTTON_SECONDARY or cui.BUTTON_OUTLINE,
+                             selected = show_guide, size = cui.SIZE_SM } then guide_toggled = true end
+        if controls.button { ui = ui, label = follow and "Follow Probe" or "Orbit Saturn",
+                             variant = follow and cui.BUTTON_SECONDARY or cui.BUTTON_OUTLINE,
+                             selected = follow, size = cui.SIZE_SM } then follow_toggled = true end
+        if controls.button { ui = ui, label = "? Help", variant = cui.BUTTON_OUTLINE, size = cui.SIZE_SM,
+                             selected = help_open } then
+          help_open_next = not help_open
+        end
+      end }
+    end }
+  end }
+
+  local close_clicked = false
+  local _, sheet_open = overlay.sheet {
+    ui = ui,
+    title = "3D Gravity Assist — Guide & Controls",
+    description = "Saturn-Titan orbital slingshot simulator (titan-gpu + titan-cui)",
+    open = help_open_next,
+    side = cui.SIDE_RIGHT,
+    size = 420.0,
+    body = function ()
+      controls.text {
+        ui = ui,
+        text = "Unpowered coasting impacts Titan (CAPTURED). Fire short prograde burns in flight, " ..
+               "slow time to 0.5x for precision, or tune Plan sliders to slingshot past Titan through the 3D gate.",
+      }
+      layout.column { ui = ui, id = "help-list", gap = 6.0, width = cui.FILL, height = cui.FIT, body = function ()
+        for i = 1, #HELP_LINES do
+          controls.text { ui = ui, text = "- " .. HELP_LINES[i], size = 12.0 }
+        end
+      end }
+      layout.row { ui = ui, id = "help-foot", width = cui.FILL, height = cui.FIT, justify = cui.JUSTIFY_END,
+                   body = function ()
+        if controls.button { ui = ui, label = "Close", variant = cui.BUTTON_PRIMARY } then
+          close_clicked = true
+        end
+      end }
+    end,
+  }
+  if close_clicked then sheet_open = false end
+  if help_open and not sheet_open then help_closed = true end
+  help_open_next = sheet_open
+
+  return HudEvents {
+    preset_selected = preset_selected,
+    slider_changed = slider_changed,
+    launch_clicked = launch_clicked,
+    plan_clicked = plan_clicked,
+    speed_clicked = speed_clicked,
+    guide_toggled = guide_toggled,
+    follow_toggled = follow_toggled,
+    help_open_next = help_open_next,
+    help_closed = help_closed,
+    burn_clicked = burn_clicked,
+    retro_clicked = retro_clicked,
+    burn_hovered = burn_hovered,
+    retro_hovered = retro_hovered,
+    burn_rect = burn_rect,
+    retro_rect = retro_rect,
+  }
+end

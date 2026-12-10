@@ -5,14 +5,14 @@
 // `build`/`emit_c`/`generate_dts` preempt background `check`/`hover`/`complete`,
 // and at most one pending `complete`, `hover`, and `check` stay queued.
 
-import type { Files, Op, Operations, ProfileKey, Progress, Reply, Request, Snapshot } from '../types.ts';
+import type { Files, Op, Operations, ProfileKey, Progress, ProviderId, Reply, Request, Snapshot } from '../types.ts';
 import { AssetManager, validateManifestStructure } from './assets.ts';
 import { clearBuildStore, openBuildStore } from './build-cache.ts';
 import { compileBatchInWorkers } from './cc-pool.ts';
-import { analysisProfile } from './providers.ts';
+import { analysisProfile, buildProfile, detectProviderConflicts } from './providers.ts';
 import {
   Builder, compilerSources, DiagnosticsError, loadProviderCatalog, loadTier1Assets, openCompiler, Toolchain,
-  type Compiler, type Tier1Assets,
+  type Compiler, type ProviderCatalogInput, type Tier1Assets,
 } from './toolchain.ts';
 
 // The dedicated Worker scope; the site type-checks against the DOM library only.
@@ -24,8 +24,8 @@ declare const self: {
 let assets: AssetManager | null = null;
 let builder: Builder | null = null;
 let tier1Assets: Promise<Tier1Assets> | null = null;
-let baseCompiler: Promise<Compiler> | null = null;
-let cuiCompiler: Promise<Compiler> | null = null;
+const compilers: Partial<Record<ProfileKey, Promise<Compiler>>> = {};
+const providerCatalogs: Partial<Record<ProviderId, Promise<ProviderCatalogInput>>> = {};
 let toolchain: Promise<Toolchain> | null = null;
 let snapshot: Snapshot = { revision: 0, files: {} };
 let clearEpoch = 0;
@@ -58,46 +58,54 @@ function getTier1Assets(): Promise<Tier1Assets> {
   return tier1Assets;
 }
 
-/** Base compiler slot (stdlib only, 0 bytes of extra providers). */
-function loadBaseCompiler(): Promise<Compiler> {
-  if (!baseCompiler) {
+/** Returns the authenticated semantic catalog for an extra provider, memoized per clear epoch. */
+function getProviderCatalog(id: ProviderId): Promise<ProviderCatalogInput> {
+  let cached = providerCatalogs[id];
+  if (!cached) {
     const source = requireAssets();
     const epoch = clearEpoch;
-    const pending = getTier1Assets().then(t1 => openCompiler(source, { tier1: t1 })).then(compiler => {
+    const pending = loadProviderCatalog(source, id).then(value => {
+      if (clearEpoch !== epoch) throw new StaleError();
+      return value;
+    });
+    providerCatalogs[id] = pending;
+    pending.catch(() => { if (providerCatalogs[id] === pending) delete providerCatalogs[id]; });
+    cached = pending;
+  }
+  return cached;
+}
+
+const PROFILE_PROVIDERS: Readonly<Record<ProfileKey, readonly ProviderId[]>> = {
+  base: [],
+  cui: ['cui'],
+  gpu: ['gpu'],
+  'cui+gpu': ['cui', 'gpu'],
+};
+
+/** Opens (or reuses) the compiler slot for `profile`, lazily authenticating only its required catalogs. */
+function compilerForProfile(profile: ProfileKey): Promise<Compiler> {
+  let cached = compilers[profile];
+  if (!cached) {
+    const source = requireAssets();
+    const epoch = clearEpoch;
+    const ids = PROFILE_PROVIDERS[profile];
+    const pending = Promise.all([
+      getTier1Assets(),
+      ...ids.map(id => getProviderCatalog(id)),
+    ]).then(([t1, ...catalogs]) =>
+      openCompiler(source, { tier1: t1, ...(catalogs.length > 0 ? { providers: catalogs } : {}) }),
+    ).then(compiler => {
       if (clearEpoch !== epoch) {
         try { compiler.dispose(); } catch { /* ignore */ }
         throw new StaleError();
       }
       return compiler;
     });
-    baseCompiler = pending;
-    pending.catch(() => { if (baseCompiler === pending) baseCompiler = null; });
+    compilers[profile] = pending;
+    pending.catch(() => { if (compilers[profile] === pending) delete compilers[profile]; });
+    cached = pending;
   }
-  return baseCompiler;
-}
-
-/** Lazy CUI compiler slot (`cui.lock.json` + `cui_catalog.bin` over cached Tier 1 bytes). */
-function loadCuiCompiler(): Promise<Compiler> {
-  if (!cuiCompiler) {
-    const source = requireAssets();
-    const epoch = clearEpoch;
-    const pending = Promise.all([getTier1Assets(), loadProviderCatalog(source, 'cui')])
-      .then(([t1, cui]) => openCompiler(source, { tier1: t1, providers: [cui] }))
-      .then(compiler => {
-        if (clearEpoch !== epoch) {
-          try { compiler.dispose(); } catch { /* ignore */ }
-          throw new StaleError();
-        }
-        return compiler;
-      });
-    cuiCompiler = pending;
-    pending.catch(() => { if (cuiCompiler === pending) cuiCompiler = null; });
-  }
-  return cuiCompiler;
-}
-
-function compilerForProfile(profile: ProfileKey): Promise<Compiler> {
-  return profile === 'cui' ? loadCuiCompiler() : loadBaseCompiler();
+  return cached;
 }
 
 function requireBuilder(): Builder {
@@ -158,11 +166,14 @@ async function perform(request: Request): Promise<unknown> {
       snapshot = { revision: request.args.revision, files: { ...request.args.files } };
       return null;
     case 'warm':
-      await loadBaseCompiler();
+      await compilerForProfile('base');
       if (request.args.tier === 2) await loadToolchain();
       return null;
-    case 'check':
+    case 'check': {
+      const conflicts = detectProviderConflicts(rawFiles, 'all');
+      if (conflicts.length > 0) return conflicts;
       return (await compilerForProfile(analysisProfile(rawFiles))).check(files);
+    }
     case 'hover':
       return (await compilerForProfile(analysisProfile(rawFiles))).hover(files, request.args);
     case 'complete':
@@ -184,6 +195,8 @@ async function perform(request: Request): Promise<unknown> {
       const activeBuilder = requireBuilder();
       const cached = await activeBuilder.cachedBuild(rawFiles, { isCancelled, onCancelled: () => new StaleError() });
       if (cached) return cached;
+      const conflicts = detectProviderConflicts(rawFiles, 'reached');
+      if (conflicts.length > 0) throw new DiagnosticsError(conflicts);
       const tools = await loadToolchain();
       if (isCancelled()) throw new StaleError();
       const { id, revision } = request;
@@ -205,9 +218,12 @@ async function perform(request: Request): Promise<unknown> {
       // `clearEpoch++` and `cancelAllBuildPreflights()` already ran synchronously on receipt
       // in `self.onmessage`; incrementing a second time here would spuriously stale pipelined
       // post-clear `cachedBuild`/`build` requests (`#455`).
-      const oldCui = cuiCompiler;
-      cuiCompiler = null;
-      if (oldCui) oldCui.then(c => { try { c.dispose(); } catch { /* ignore */ } }, () => {});
+      for (const key of ['cui', 'gpu', 'cui+gpu'] as const) {
+        const old = compilers[key];
+        delete compilers[key];
+        if (old) old.then(c => { try { c.dispose(); } catch { /* ignore */ } }, () => {});
+      }
+      for (const id of ['cui', 'gpu'] as const) delete providerCatalogs[id];
       toolchain = null;
       toolchainReady = false;
       tier1Assets = null;
@@ -474,15 +490,18 @@ self.onmessage = (event: MessageEvent<Request>) => {
       }));
       if (isStale() || request.revision !== snapshot.revision) throw new StaleError();
       if (!hit) {
-        const profile = analysisProfile(snapshot.files);
-        if (!toolchainReady || (profile === 'cui' && !cuiCompiler)) {
-          preflight.holdingLane = false;
-          schedulePump();
+        const conflicts = detectProviderConflicts(snapshot.files, 'reached');
+        if (conflicts.length === 0) {
+          const profile = buildProfile(snapshot.files);
+          if (!toolchainReady || (profile !== 'base' && !compilers[profile])) {
+            preflight.holdingLane = false;
+            schedulePump();
+          }
+          const fetches: Promise<unknown>[] = [loadToolchain()];
+          if (profile !== 'base') fetches.push(compilerForProfile(profile));
+          await raceCancel(Promise.all(fetches));
+          if (isStale() || request.revision !== snapshot.revision) throw new StaleError();
         }
-        const fetches: Promise<unknown>[] = [loadToolchain()];
-        if (profile === 'cui') fetches.push(loadCuiCompiler());
-        await raceCancel(Promise.all(fetches));
-        if (isStale() || request.revision !== snapshot.revision) throw new StaleError();
       }
       buildPreflights.delete(request.id);
       preflight.holdingLane = false;

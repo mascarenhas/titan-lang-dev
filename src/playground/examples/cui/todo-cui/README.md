@@ -7,8 +7,8 @@ A SQLite-backed todo list (`titan.sqlite3`) with an asynchronous background writ
 | Area | Highlights |
 | --- | --- |
 | Window and theme | `cui.app` (`app.create`, `App:request_redraw`), `cui.theme` (`mode`, `set_mode`) |
-| Layout and inputs | `cui.layout` (`column`, `row`, `scroll`, `spacer`), `cui.inputs.input`, `cui.TextBuffer` |
-| Controls and overlays | `cui.controls` (`segmented`, `checkbox`, `alert`), `cui.overlay` (`begin_dialog`) |
+| Typed forms and inputs | `cui.forms` (`Choice`, `submitted`), `cui.inputs.input`, `cui.TextBuffer` |
+| Layout and overlays | `cui.layout` (`column`, `row`, `scroll`, `spacer`), `cui.overlay` (`begin_dialog`) |
 | SQLite and async | `sqlite3.connect`, `Connection:prepare`, `Statement:query`, `async.run` |
 
 ## Code layout
@@ -34,7 +34,7 @@ main.titan
 
 - **Separate backpressure and database-failure states (`writer.titan`, `main.titan`):** Accepted intents apply in order unless a SQLite error latches `failure_message`, which skips remaining intents, refuses later edits, and invokes `on_failure`. `main.titan` wires `on_failure` to `window:request_redraw()` so an idle window immediately displays the danger alert.
 
-- **Safe row traversal and retained input (`view.titan`):** `Model:remove` and `Model:remove_done` replace `self.items` with a fresh array while `Model:build` iterates a snapshot (`const items = self.items`) and wraps each row in `ui:id_scope_int(item.id, ...)`. The draft field uses a `cui.TextBuffer` with an initial capacity of 256 bytes (including NUL, growing as needed), and the footer computes `self:active_count()` after same-frame mutations.
+- **Safe row traversal and typed choices (`view.titan`):** `Model.filter` binds a `forms.Choice<|Filter|>` directly to the segmented control so `self.filter:get()` returns the active predicate with no integer filter constants, and `forms.submitted(...)` checks Enter submission on the draft input (`cui.TextBuffer`, 256-byte initial capacity). `Model:remove` and `Model:remove_done` replace `self.items` with a fresh array while `Model:build` iterates a snapshot (`const items = self.items`) inside `ui:id_scope_int(item.id, ...)`.
 
 - **LIFO teardown and cancellation-safe draining (`main.titan`, `writer.titan`):** `main` defers `db:close()`, then `out:stop()`, then `window:close()`, so the window closes before the writer stops and SQLite closes last. `Writer:stop()` awaits writer retirement through `async.await_cleanup` even during cancellation cleanup (a latched DB error still prevents later ops from committing).
 
@@ -66,5 +66,5 @@ For browser hosting with OPFS persistence, run `make browser-examples` and serve
 ### Things to try
 
 - Start in dark mode immediately by passing `theme = cui.THEME_DARK` to `app.create` in `main.titan`.
-- Seed an initial task in `main.titan` after `writer.start(db)` and before `view.Model(items, out)`: `if #items == 0 and out:submit(writer.Op.insert(1, "Try titan-cui")) then items[1] = store.Item(1, "Try titan-cui", false) end` (and try changing `FILTER_ALL` to `FILTER_ACTIVE` in `Model.new`).
+- Seed an initial task in `main.titan` after `writer.start(db)` and before `view.Model(items, out)`: `if #items == 0 and out:submit(writer.Op.insert(1, "Try titan-cui")) then items[1] = store.Item(1, "Try titan-cui", false) end` (and try passing `SHOW_ACTIVE` as the third argument to `forms.Choice<|Filter|>(...)` in `Model.new`).
 - Test backpressure by passing `writer.start(db, 1)` in `main.titan` and submitting a small burst of inserts before `window:run` (or inspect `examples/todo-cui/tests/view_test.titan`'s `test_full_queue_refuses_edits_visibly` in the repo).

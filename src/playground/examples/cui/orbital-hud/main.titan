@@ -22,7 +22,7 @@ const ACCENT: cui.Accent = cui.ACCENT_VIOLET
 --- What a frame shows: the orbit, the split position, and where the orbit view was.
 record Screen
   const orbit: orbit.Orbit
-  ratio: float
+  const ratio: cui.Float
   --- The orbit view's rectangle in window points, as of the previous frame.
   view: cui.Rect
   --- The Play/Pause button's rectangle, as of the previous frame.
@@ -32,7 +32,7 @@ end
 --- A screen on `o` with the panel taking a third of the width.
 function Screen.new(o: orbit.Orbit): Screen
   const none = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
-  return { orbit = o, ratio = 0.36, view = none, play = none }
+  return { orbit = o, ratio = cui.Float(0.36), view = none, play = none }
 end
 
 --- The paused state screenshots show: a third of the way round the default orbit.
@@ -47,7 +47,7 @@ end
 -- @param ui The frame's context.
 function Screen:build(ui: cui.Context)
   const o = self.orbit
-  self.ratio = layout.split { ui = ui, id = "orbital", ratio = self.ratio, min_first = 260.0, min_second = 200.0,
+  layout.split { ui = ui, id = "orbital", ratio_cell = self.ratio, min_first = 260.0, min_second = 200.0,
     body_first = function ()
       layout.column { ui = ui, pad = 16.0, width = cui.FILL, body = function () self.play = o:build_hud(ui) end }
     end,

@@ -14,6 +14,7 @@ export interface PanelView {
   tier1: TierView;
   tier2: TierView;
   cui?: TierView;
+  gpu?: TierView;
   sessionOnly: boolean;
 }
 
@@ -58,6 +59,7 @@ export function createToolchainPanel(popover: HTMLElement, trigger: HTMLElement,
         [copy.pipeline.tier1, view.tier1],
         [copy.pipeline.tier2, view.tier2],
         ...(view.cui ? [[copy.pipeline.cui, view.cui] as const] : []),
+        ...(view.gpu ? [[copy.pipeline.gpu, view.gpu] as const] : []),
       ];
       tiers.replaceChildren(
         ...rows.map(([label, tier]) =>

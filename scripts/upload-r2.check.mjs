@@ -18,8 +18,13 @@ const REV = "9649f852e9e21046fc574e5c11d81f68b6393e24";
 const VERSION = "0.6.3-1";
 
 const CUI_REV = "ae135c3c01f864eef05028fee7c66e180b5f367d";
+const GPU_REV = "4046def39d2912b2dbd0df4c27d013950b26cf95";
 
-function stage(dir, { pretty = true, schema = 2, version = VERSION, extraRow = null, withCui = false, badCuiDigest = false, badCuiLock = false } = {}) {
+function stage(dir, {
+  pretty = true, schema = 2, version = VERSION, extraRow = null,
+  withCui = false, badCuiDigest = false, badCuiLock = false,
+  withGpu = false, badGpuDigest = false, badGpuLock = false, includeGpuCapture = false,
+} = {}) {
   const files = {
     "a.wasm": [Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]), "application/wasm", 1, "gzip"],
     "b.mjs": [Buffer.from("export default 1;\n"), "text/javascript", 1, "identity"],
@@ -87,6 +92,60 @@ function stage(dir, { pretty = true, schema = 2, version = VERSION, extraRow = n
           },
           noticesPath: "licenses/cui-NOTICES.txt",
         },
+      },
+    };
+  }
+  if (withGpu) {
+    const titanArchive = files["titan.a"]?.[0] ?? Buffer.from("!<arch>\n");
+    if (!files["titan.a"]) {
+      files["titan.a"] = [titanArchive, "application/octet-stream", 2, "gzip"];
+      extraMeta.sdkArchiveSha256 = sha(titanArchive);
+    }
+    const gpuArchive = Buffer.from("!<arch>\ngpu");
+    const gpuCatalog = Buffer.from("TITAN-GPU-CAT");
+    const gpuArchiveSha = badGpuDigest ? "0".repeat(64) : sha(gpuArchive);
+    const gpuCatalogSha = sha(gpuCatalog);
+    const gpuLockBody = badGpuLock
+      ? Buffer.from('{"archive":{"path":"gpu.a.gz","encoding":"gzip","bytes":11},"catalog":{"path":"gpu_catalog.bin","bytes":13},"lock":{}}\n')
+      : Buffer.from(`${JSON.stringify({
+        archive: { path: "gpu.a.gz", encoding: "gzip", bytes: gpuArchive.length },
+        catalog: { path: "gpu_catalog.bin", bytes: gpuCatalog.length },
+        lock: {
+          abi: "2",
+          archive_sha256: gpuArchiveSha,
+          build_profile: "validation",
+          catalog_sha256: gpuCatalogSha,
+          name: "gpu.a",
+          release: "0.6.5",
+          series: "0.6",
+          target_fingerprint_sha256: "b".repeat(64),
+        },
+      })}\n`);
+    files["providers/gpu/gpu.lock.json"] = [gpuLockBody, "application/json", 1, "identity"];
+    files["providers/gpu/gpu_catalog.bin"] = [gpuCatalog, "application/octet-stream", 1, "gzip"];
+    files["providers/gpu/gpu.a"] = [gpuArchive, "application/octet-stream", 2, "gzip"];
+    files["providers/gpu/gpu-webgl.bindings.mjs"] = [Buffer.from("export {};\n"), "text/javascript", 2, "identity"];
+    if (includeGpuCapture) {
+      files["providers/gpu/gpu-capture.bindings.mjs"] = [Buffer.from("export {};\n"), "text/javascript", 2, "identity"];
+    }
+    files["licenses/gpu-NOTICES.txt"] = [Buffer.from("MIT\n"), "text/plain; charset=utf-8", 2, "identity"];
+    extraMeta.providers = {
+      ...(extraMeta.providers ?? {}),
+      gpu: {
+        id: "gpu",
+        repo: "mascarenhas/titan-gpu",
+        revision: GPU_REV,
+        version: "0.1.0",
+        archiveName: "gpu.a",
+        lockPath: "providers/gpu/gpu.lock.json",
+        catalogPath: "providers/gpu/gpu_catalog.bin",
+        archivePath: "providers/gpu/gpu.a",
+        archiveSha256: gpuArchiveSha,
+        catalogSha256: gpuCatalogSha,
+        bindings: {
+          webgl: "providers/gpu/gpu-webgl.bindings.mjs",
+        },
+        noticesPath: "licenses/gpu-NOTICES.txt",
       },
     };
   }
@@ -484,6 +543,49 @@ await check("verify-live enforces pinned cuiRevision, cuiRepo, and top-level SDK
   bucket.set(liveLockKey, origLock);
   assert.equal(badLiveRes.status, 1, badLiveRes.out);
   assert.match(badLiveRes.out, /cui\.lock\.json lock identity fields are missing or invalid/);
+});
+await check("verify-live enforces pinned gpuRevision, gpuRepo, GPU lock/digests, and forbids gpu-capture", async () => {
+  const { version } = stage(dir, { version: "0.6.5-2", withCui: true, withGpu: true });
+  assert.equal((await cli("--dir", dir)).status, 0);
+  const ok = await cli("--verify-live", "--version", version, "--titan-revision", REV,
+    "--cui-revision", CUI_REV, "--cui-repo", "mascarenhas/titan-cui",
+    "--gpu-revision", GPU_REV, "--gpu-repo", "mascarenhas/titan-gpu", "--base", cdnBase);
+  assert.equal(ok.status, 0, ok.out);
+  const movedGpu = await cli("--verify-live", "--version", version, "--titan-revision", REV,
+    "--gpu-revision", "3".repeat(40), "--base", cdnBase);
+  assert.equal(movedGpu.status, 1, movedGpu.out);
+  assert.match(movedGpu.out, /was built from titan-gpu/);
+  const badRepo = await cli("--verify-live", "--version", version, "--titan-revision", REV,
+    "--gpu-revision", GPU_REV, "--gpu-repo", "other/titan-gpu", "--base", cdnBase);
+  assert.equal(badRepo.status, 1, badRepo.out);
+  assert.match(badRepo.out, /--gpu-repo must be mascarenhas\/titan-gpu/);
+  // Tampered gpu.a digest fails publish before upload.
+  stage(dir, { version: "0.6.5-gpu-bad", withCui: true, withGpu: true, badGpuDigest: true });
+  const badPub = await cli("--dir", dir);
+  assert.equal(badPub.status, 1, badPub.out);
+  assert.match(badPub.out, /decoded SHA-256.*does not match manifest/);
+  // Empty/invalid gpu.lock.json fails both publish and verify-live.
+  stage(dir, { version: "0.6.5-gpu-badlock", withCui: true, withGpu: true, badGpuLock: true });
+  const badLockPub = await cli("--dir", dir);
+  assert.equal(badLockPub.status, 1, badLockPub.out);
+  assert.match(badLockPub.out, /gpu\.lock\.json lock identity fields are missing or invalid/);
+  // Forbidden gpu-capture.bindings.mjs is rejected before upload.
+  stage(dir, { version: "0.6.5-gpu-cap", withCui: true, withGpu: true, includeGpuCapture: true });
+  const capPub = await cli("--dir", dir);
+  assert.equal(capPub.status, 1, capPub.out);
+  assert.match(capPub.out, /gpu-capture\.bindings\.mjs/);
+  // Mutate the live CDN's gpu.lock.json and verify `--verify-live` rejects it too.
+  const liveLockKey = `playground/${version}/providers/gpu/gpu.lock.json`;
+  const origLock = bucket.get(liveLockKey);
+  const badLiveLock = Buffer.from(
+    '{"archive":{"path":"gpu.a.gz","encoding":"gzip","bytes":11},"catalog":{"path":"gpu_catalog.bin","bytes":13},"lock":{}}'.padEnd(origLock.body.length, " "),
+  );
+  bucket.set(liveLockKey, { ...origLock, body: badLiveLock });
+  const badLiveRes = await cli("--verify-live", "--version", version, "--titan-revision", REV,
+    "--gpu-revision", GPU_REV, "--gpu-repo", "mascarenhas/titan-gpu", "--base", cdnBase);
+  bucket.set(liveLockKey, origLock);
+  assert.equal(badLiveRes.status, 1, badLiveRes.out);
+  assert.match(badLiveRes.out, /gpu\.lock\.json lock identity fields are missing or invalid/);
 });
 s3.close();
 cdn.close();

@@ -3,7 +3,8 @@
 -- @module project
 
 local cui = import "cui"
-local data = import "cui.data"
+local views = import "cui.views"
+local kanban = import "cui.kanban"
 
 --- An editable source file in the project.
 record File
@@ -18,9 +19,10 @@ function File.new(lang: string, saved: string, edited: string?): File
 end
 
 --- A node in the project tree: either a file (optionally editable) or a folder.
+-- The tree (`views.Tree`) owns which node is in which folder.
 union Node
   file(name: string, file: File?)
-  folder(name: string, children: {Node})
+  folder(name: string)
 end
 
 --- The node's display name.
@@ -74,170 +76,45 @@ end
 return M
 ]]
 
---- A card on the board.
+--- A card on the task board.
 record Card
-  --- Unique, and what the board identifies the card by.
-  const id: integer
   const title: string
   const tag: string
 end
 
---- The board's columns, in order.
-const COLUMN_TITLES: {string} = { "Todo", "Doing", "Done" }
-
 --- The project's state.
 record Project
-  --- Domain nodes indexed in parallel with `tree_nodes` (1-based).
-  const nodes: {Node}
-  --- The CUI file tree (a flat array linked by 1-based index; 0 is none).
-  const tree_nodes: {data.TreeNode}
-  --- First top-level node in `tree_nodes` (1-based; updated on top-level moves).
-  root: integer
+  --- The file tree: drops move its nodes.
+  const files: views.Tree<|Node|>
   --- The two editable sample files in this project.
   const main_file: File
   const plugin_file: File
-  --- The board's cards, one array per column.
-  const columns: {{Card}}
-end
-
-local function flatten(parent: integer, items: {Node}, flat: {Node}, tree_nodes: {data.TreeNode})
-  for i = 1, #items do
-    const item = items[i]
-    const idx = #tree_nodes + 1
-    flat[idx] = item
-    case item
-    when folder(_, children) then
-      const tn = data.TreeNode { parent = parent, first_child = 0, next_sibling = 0,
-                                 flags = cui.TREE_HAS_CHILDREN | cui.TREE_OPEN }
-      tree_nodes[idx] = tn
-      flatten(idx, children, flat, tree_nodes)
-      if #children > 0 then tn.first_child = idx + 1 end
-      if i < #items then tn.next_sibling = #tree_nodes + 1 end
-    when file() then
-      const sibling = i < #items and idx + 1 or 0
-      tree_nodes[idx] = data.TreeNode { parent = parent, first_child = 0, next_sibling = sibling, flags = 0 }
-    end
-  end
+  --- The task board: a dropped card moves to its new lane.
+  const board: kanban.Board<|Card|>
 end
 
 --- The project as the workbench opens it.
 function Project.new(): Project
   const main_file = File("titan", SAVED, EDITED)
   const plugin_file = File("lua", PLUGIN)
-  const tree: {Node} = {
-    Node.file("README.md"),
-    Node.folder {
-      name = "src",
-      children = {
-        Node.file { name = "main.titan", file = main_file },
-        Node.file { name = "plugin.lua", file = plugin_file },
-        Node.file("view.titan"),
-      },
-    },
-    Node.folder {
-      name = "tests",
-      children = { Node.file("view_test.titan") },
-    },
-  }
-  const flat: {Node} = {}
-  const tree_nodes: {data.TreeNode} = {}
-  flatten(0, tree, flat, tree_nodes)
-  return {
-    nodes = flat,
-    tree_nodes = tree_nodes,
-    root = 1,
-    main_file = main_file,
-    plugin_file = plugin_file,
-    columns = {
-      { Card { id = 1, title = "Excited greetings", tag = "feature" }, Card { id = 2, title = "Read the name from args", tag = "feature" } },
-      { Card { id = 3, title = "Highlight Lua plugins", tag = "editor" } },
-      { Card { id = 4, title = "Diff against the saved file", tag = "editor" } },
-    },
-  }
-end
-
---- Whether node `n` is a folder.
-function Project:is_folder(n: integer): boolean
-  case self.nodes[n]
-  when folder() then return true
-  when file() then return false
-  end
-end
-
---- Whether folder `n` is currently expanded.
-function Project:is_open(n: integer): boolean
-  return self.tree_nodes[n].flags & cui.TREE_OPEN ~= 0
-end
-
---- The editable file at node `n`, or `nil` for folders and read-only placeholders.
-function Project:file_at(n: integer): File?
-  case self.nodes[n]
-  when file(_, f) then return f
-  when folder() then return nil
-  end
-end
-
---- First node index with `name`, or 0 when absent.
-function Project:find(name: string): integer
-  for i = 1, #self.nodes do
-    if self.nodes[i]:name() == name then return i end
-  end
-  return 0
-end
-
---- The children of `parent` (0: the top level), in order.
-function Project:children(parent: integer): {integer}
-  const out: {integer} = {}
-  local n = parent == 0 and self.root or self.tree_nodes[parent].first_child
-  for _ = 1, #self.tree_nodes do
-    if n == 0 then break end
-    out[#out + 1] = n
-    n = self.tree_nodes[n].next_sibling
-  end
-  return out
-end
-
---- Clear lazy-load flags on folders whose children are already in memory (such as an emptied folder).
-function Project:clear_loading(loading: {integer})
-  for i = 1, #loading do
-    const tn = self.tree_nodes[loading[i]]
-    tn.flags = tn.flags & ~cui.TREE_LOADING
-  end
-end
-
---- Move `moved` nodes relative to `target` and keep the destination folder open.
-function Project:move_nodes(moved: {integer}, target: integer, where: integer)
-  if #moved == 0 or target == 0 then return end
-  self.root = data.tree_move(self.tree_nodes, self.root, moved, target, where)
-  const dest_parent = where == cui.TREE_DROP_INSIDE and target or self.tree_nodes[target].parent
-  if dest_parent > 0 then
-    const tn = self.tree_nodes[dest_parent]
-    tn.flags = (tn.flags | cui.TREE_OPEN) & ~cui.TREE_LOADING
-  end
-end
-
-local function Project:take_card(card: integer): Card?
-  for c = 1, #self.columns do
-    const col = self.columns[c]
-    for i = 1, #col do
-      if col[i].id == card then
-        const found = col[i]
-        for k = i, #col - 1 do col[k] = col[k + 1] end
-        col[#col] = nil
-        return found
-      end
-    end
-  end
-  return nil
-end
-
---- Move a card (by id) to `to_index` of column `to_column`, as the board reports a drop.
-function Project:move_card(card: integer, to_column: integer, to_index: integer)
-  const found? = self:take_card(card)
-  if found == nil then return end
-  const dest = self.columns[to_column]
-  local at = to_index
-  if at < 1 then at = 1 elseif at > #dest + 1 then at = #dest + 1 end
-  for k = #dest, at, -1 do dest[k + 1] = dest[k] end
-  dest[at] = found
+  const files = views.Tree<|Node|>()
+  const src, tests = Node.folder("src"), Node.folder("tests")
+  files:add(Node.file("README.md"))
+  files:add_branch(src)
+  files:add(Node.file { name = "main.titan", file = main_file }, src)
+  files:add(Node.file { name = "plugin.lua", file = plugin_file }, src)
+  files:add(Node.file("view.titan"), src)
+  files:add_branch(tests)
+  files:add(Node.file("view_test.titan"), tests)
+  files:set_open(src, true)
+  files:set_open(tests, true)
+  const board = kanban.Board<|Card|>()
+  const todo = board:add_lane("Todo", cui.COLOR_TEXT_MUTED)
+  const doing = board:add_lane("Doing", cui.COLOR_WARNING)
+  const done = board:add_lane("Done", cui.COLOR_SUCCESS)
+  board:add(Card { title = "Excited greetings", tag = "feature" }, todo)
+  board:add(Card { title = "Read the name from args", tag = "feature" }, todo)
+  board:add(Card { title = "Highlight Lua plugins", tag = "editor" }, doing)
+  board:add(Card { title = "Diff against the saved file", tag = "editor" }, done)
+  return { files = files, main_file = main_file, plugin_file = plugin_file, board = board }
 end

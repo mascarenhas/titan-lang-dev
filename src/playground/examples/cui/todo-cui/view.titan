@@ -13,15 +13,17 @@ local overlay = import "cui.overlay"
 local theme = import "cui.theme"
 local icons = import "cui.icons"
 local strings = import "string"
+local forms = import "cui.forms"
 local store = import "store"
 local writer = import "writer"
 
---- Filter choices (1-based, as `controls.segmented` reports them).
-const FILTER_ALL: integer = 1
-const FILTER_ACTIVE: integer = 2
-const FILTER_DONE: integer = 3
+--- A filter predicate deciding whether the list shows an item.
+type Filter = function (store.Item): boolean
 
-local const FILTER_LABELS: {string} = { "All", "Active", "Done" }
+--- Filter options shown in the segmented control.
+const SHOW_ALL: Filter = function (_: store.Item): boolean return true end
+const SHOW_ACTIVE: Filter = function (item: store.Item): boolean return not item.done end
+const SHOW_DONE: Filter = function (item: store.Item): boolean return item.done end
 
 --- Everything the view shows and edits.
 -- Rows leave `items` only by replacing the Array, so a frame keeps iterating the Array it
@@ -29,7 +31,7 @@ local const FILTER_LABELS: {string} = { "All", "Active", "Done" }
 record Model
   items: {store.Item}
   next_id: integer
-  filter: integer
+  const filter: forms.Choice<|Filter|>
   const draft: cui.TextBuffer
   const confirm_clear: cui.Bool
   const out: writer.Writer
@@ -48,7 +50,8 @@ function Model.new(items: {store.Item}, out: writer.Writer): Model
     if items[i].id >= next_id then next_id = items[i].id + 1 end
   end
   return {
-    items = items, next_id = next_id, filter = FILTER_ALL,
+    items = items, next_id = next_id,
+    filter = forms.Choice<|Filter|>({ SHOW_ALL, SHOW_ACTIVE, SHOW_DONE }, { "All", "Active", "Done" }),
     draft = cui.TextBuffer(nil, 256), confirm_clear = cui.Bool(false), out = out,
     refused = nil, probe = nil,
   }
@@ -153,12 +156,6 @@ function Model:remove_done(): boolean
   return true
 end
 
-local function Model:visible(item: store.Item): boolean
-  if self.filter == FILTER_ACTIVE then return not item.done end
-  if self.filter == FILTER_DONE then return item.done end
-  return true
-end
-
 -- Report the control just built to the test probe (no work unless a probe is installed).
 local function Model:mark(ui: cui.Context, tag: string, id: integer)
   const probe? = self.probe
@@ -195,10 +192,9 @@ end
 
 local function Model:entry(ui: cui.Context)
   layout.row { ui = ui, gap = 8.0, width = cui.FILL, body = function ()
-    const flags = inputs.input { ui = ui, id = "new-task", buffer = self.draft, placeholder = "Add a task",
-                                 width = cui.FILL }
+    const submitted = forms.submitted(inputs.input { ui = ui, id = "new-task", buffer = self.draft,
+                                                     placeholder = "Add a task", width = cui.FILL })
     self:mark(ui, "input", 0)
-    const submitted = (flags & cui.SUBMITTED) ~= 0
     const pressed = controls.button { ui = ui, label = "Add", variant = cui.BUTTON_PRIMARY, icon = icons.PLUS }
     self:mark(ui, "add", 0)
     if pressed or submitted then self:add_draft() end
@@ -246,13 +242,14 @@ function Model:build(ui: cui.Context)
     self:header(ui)
     self:notices(ui)
     self:entry(ui)
-    const changed, filter = controls.segmented(ui, "filter", FILTER_LABELS, self.filter)
-    if changed then self.filter = filter end
+    self.filter:segmented(ui, "filter")
+    self:mark(ui, "filter", 0)
+    const visible = self.filter:get()
     layout.scroll { ui = ui, id = "items", width = cui.FILL, height = cui.FILL, gap = 4.0, body = function ()
       const items = self.items      -- this frame's rows, even if a row's Delete replaces self.items
       for i = 1, #items do
         const item = items[i]
-        if self:visible(item) then self:row(ui, item) end
+        if visible(item) then self:row(ui, item) end
       end
     end }
     layout.row { ui = ui, gap = 8.0, width = cui.FILL, align = cui.ALIGN_CENTER, body = function ()
