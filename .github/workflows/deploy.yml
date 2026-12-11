@@ -31,7 +31,7 @@ env:
   # The only repositories playground versions and providers may be built from.
   TITAN_REPO: mascarenhas/titan
   TITAN_CUI_REPO: mascarenhas/titan-cui
-  # CfT publishes no .sha256 sidecar, so the ZIP digest is pinned here.
+  TITAN_GPU_REPO: mascarenhas/titan-gpu
   CHROME_VERSION: "156.0.8078.80"
   CHROME_SHA256: "547dcd374e02961bf998f6046a267644f8502225c36bb78ca307dab32a0b3eb4"
   # Toolchains for rebuilding a playground version (same pins as mascarenhas/titan CI).
@@ -67,10 +67,9 @@ jobs:
       - name: Check the R2 uploader against a fake bucket (no network)
         run: node scripts/upload-r2.check.mjs
 
-      # Read the pinned Titan commit and playground bundle version from sources.json.
-      # Read the pinned Titan commit, titan-cui commit, and playground bundle version from sources.json.
+      # Read the pinned Titan, titan-cui, titan-gpu commits, and playground bundle version from sources.json.
       - &pin-titan
-        name: Read the pinned Titan revision, titan-cui revision, and playground version
+        name: Read the pinned Titan, titan-cui, titan-gpu revisions, and playground version
         run: |
           set -euo pipefail
           repo="$(jq -er .titan.repo sources.json)"
@@ -78,6 +77,9 @@ jobs:
           cui_repo="$(jq -er .titanCui.repo sources.json)"
           cui_sha="$(jq -er .titanCui.sha sources.json)"
           cui_examples_sha="$(jq -er '.titanCui.examplesSha // .titanCui.sha' sources.json)"
+          gpu_repo="$(jq -er .titanGpu.repo sources.json)"
+          gpu_sha="$(jq -er .titanGpu.sha sources.json)"
+          gpu_examples_sha="$(jq -er '.titanGpu.examplesSha // .titanGpu.sha' sources.json)"
           ver="$(jq -er .playground.version sources.json)"
           if [ "$repo" != "$TITAN_REPO" ]; then
             echo "::error::sources.json pins $repo; playground versions are built only from $TITAN_REPO."
@@ -99,6 +101,18 @@ jobs:
             echo "::error::sources.json titanCui.examplesSha must be a full commit ID, got '$cui_examples_sha'."
             exit 1
           fi
+          if [ "$gpu_repo" != "$TITAN_GPU_REPO" ]; then
+            echo "::error::sources.json pins $gpu_repo; the GPU provider is built only from $TITAN_GPU_REPO."
+            exit 1
+          fi
+          if ! [[ "$gpu_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sources.json titanGpu.sha must be a full commit ID, got '$gpu_sha'."
+            exit 1
+          fi
+          if ! [[ "$gpu_examples_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sources.json titanGpu.examplesSha must be a full commit ID, got '$gpu_examples_sha'."
+            exit 1
+          fi
           if ! [[ "$ver" =~ ^[A-Za-z0-9._-]+$ ]] || [ "$ver" = "." ] || [ "$ver" = ".." ] || [ "${#ver}" -gt 64 ]; then
             echo "::error::sources.json playground.version is invalid: '$ver'."
             exit 1
@@ -106,8 +120,10 @@ jobs:
           echo "TITAN_SHA=$sha" >> "$GITHUB_ENV"
           echo "TITAN_CUI_SHA=$cui_sha" >> "$GITHUB_ENV"
           echo "TITAN_CUI_EXAMPLES_SHA=$cui_examples_sha" >> "$GITHUB_ENV"
+          echo "TITAN_GPU_SHA=$gpu_sha" >> "$GITHUB_ENV"
+          echo "TITAN_GPU_EXAMPLES_SHA=$gpu_examples_sha" >> "$GITHUB_ENV"
           echo "PLAYGROUND_BASE_VERSION=$ver" >> "$GITHUB_ENV"
-          echo "Playground base version: $ver (Titan $sha, titan-cui $cui_sha, examples $cui_examples_sha)"
+          echo "Playground base version: $ver (Titan $sha, titan-cui $cui_sha, titan-gpu $gpu_sha)"
 
       - name: Verify the playground version on the CDN
         id: live
@@ -117,7 +133,9 @@ jobs:
           set -uo pipefail
           status=0
           node scripts/upload-r2.mjs --verify-live --version "$PLAYGROUND_BASE_VERSION" \
-            --titan-revision "$TITAN_SHA" --cui-revision "$TITAN_CUI_SHA" --cui-repo "$TITAN_CUI_REPO" \
+            --titan-revision "$TITAN_SHA" \
+            --cui-revision "$TITAN_CUI_SHA" --cui-repo "$TITAN_CUI_REPO" \
+            --gpu-revision "$TITAN_GPU_SHA" --gpu-repo "$TITAN_GPU_REPO" \
             --download "$RUNNER_TEMP/playground" || status=$?
           case "$status" in
             0)
@@ -139,6 +157,10 @@ jobs:
         if: env.PLAYGROUND_VERIFY == 'true'
         run: npm ci
 
+      - name: Check multi-provider closure, shadowing, and grants (no network)
+        if: env.PLAYGROUND_VERIFY == 'true'
+        run: node scripts/multi-provider.check.mjs
+
       - name: Checkout titan-cui at the pinned revision (examples sync check)
         if: env.PLAYGROUND_VERIFY == 'true'
         uses: actions/checkout@v7
@@ -151,6 +173,19 @@ jobs:
       - name: Verify playground CUI examples match pinned titan-cui
         if: env.PLAYGROUND_VERIFY == 'true'
         run: node scripts/sync-cui-examples.mjs --check --cui-dir .titan-cui-src
+
+      - name: Checkout titan-gpu at the pinned revision (examples sync check)
+        if: env.PLAYGROUND_VERIFY == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.TITAN_GPU_REPO }}
+          ref: ${{ env.TITAN_GPU_EXAMPLES_SHA }}
+          path: .titan-gpu-src
+          persist-credentials: false
+
+      - name: Verify playground GPU examples match pinned titan-gpu
+        if: env.PLAYGROUND_VERIFY == 'true'
+        run: node scripts/sync-gpu-examples.mjs --check --gpu-dir .titan-gpu-src
 
       # Shared with playground-publish, which sets PLAYGROUND_VERIFY for the whole job.
       - &restore-chrome
@@ -273,6 +308,22 @@ jobs:
           path: .titan-cui-examples-src
           persist-credentials: false
 
+      - name: Checkout titan-gpu at the pinned revision
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.TITAN_GPU_REPO }}
+          ref: ${{ env.TITAN_GPU_SHA }}
+          path: .titan-gpu-src
+          persist-credentials: false
+
+      - name: Checkout titan-gpu at the pinned examples revision
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.TITAN_GPU_REPO }}
+          ref: ${{ env.TITAN_GPU_EXAMPLES_SHA }}
+          path: .titan-gpu-examples-src
+          persist-credentials: false
+
       - name: Free disk space for the Titan build
         run: |
           if [[ -d /usr/local/lib/android/sdk && ! -L /usr/local/lib/android/sdk ]]; then
@@ -357,6 +408,23 @@ jobs:
 
       - name: Verify playground CUI examples match pinned titan-cui
         run: node scripts/sync-cui-examples.mjs --check --cui-dir .titan-cui-examples-src
+
+      - name: Build the titan-gpu playground provider bundle
+        run: |
+          set -euo pipefail
+          gpu_out="$RUNNER_TEMP/gpu-provider"
+          bash scripts/build-gpu-playground-provider.sh \
+            --titan-src .titan-src \
+            --prefix "$TITAN_PREFIX" \
+            --titan-bundle "$TITAN_BUNDLE" \
+            --cui-provider "$CUI_PROVIDER_OUT" \
+            --gpu-dir .titan-gpu-src \
+            --gpu-revision "$TITAN_GPU_SHA" \
+            --out "$gpu_out"
+          echo "GPU_PROVIDER_OUT=$gpu_out" >> "$GITHUB_ENV"
+
+      - name: Verify playground GPU examples match pinned titan-gpu
+        run: node scripts/sync-gpu-examples.mjs --check --gpu-dir .titan-gpu-examples-src
       - name: Restore browser wasm-opt build
         id: cache_wasm_opt
         uses: actions/cache@v6
@@ -378,6 +446,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Check multi-provider closure, shadowing, and grants (no network)
+        run: node scripts/multi-provider.check.mjs
+
       - name: Stage the playground version
         run: |
           set -euo pipefail
@@ -389,6 +460,10 @@ jobs:
             --cui-dir .titan-cui-src \
             --cui-revision "$TITAN_CUI_SHA" \
             --cui-repo "$TITAN_CUI_REPO" \
+            --gpu-provider "$GPU_PROVIDER_OUT" \
+            --gpu-dir .titan-gpu-src \
+            --gpu-revision "$TITAN_GPU_SHA" \
+            --gpu-repo "$TITAN_GPU_REPO" \
             --version "$PLAYGROUND_VERSION" \
             --wasm-opt "$HOME/.cache/playground-toolchain/wasm-opt" \
             --wasi-sdk "$WASI_SDK_PATH" \
@@ -409,7 +484,9 @@ jobs:
       - name: Verify the published version on the CDN
         run: |
           node scripts/upload-r2.mjs --verify-live --version "$PLAYGROUND_VERSION" \
-            --titan-revision "$TITAN_SHA" --cui-revision "$TITAN_CUI_SHA" --cui-repo "$TITAN_CUI_REPO"
+            --titan-revision "$TITAN_SHA" \
+            --cui-revision "$TITAN_CUI_SHA" --cui-repo "$TITAN_CUI_REPO" \
+            --gpu-revision "$TITAN_GPU_SHA" --gpu-repo "$TITAN_GPU_REPO"
       - name: Upload published playground manifest artifact
         uses: actions/upload-artifact@v7
         with:

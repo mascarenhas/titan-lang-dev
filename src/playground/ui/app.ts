@@ -103,12 +103,14 @@ export function startPlayground(app: HTMLElement): void {
   /** Eager toolchain assets, sized from the manifest so progress has a fixed denominator. */
   const assets = new Map<string, AssetProgress>();
   let deferredMiB: string | null = null;
-  /** Known wire sizes for lazy CUI assets from the manifest (never mixed into Tier 1/2). */
-  const cuiKnownSizes = new Map<string, number>();
-  /** Active and completed lazy CUI asset progress (separate from Tier 1/2 denominators). */
-  const cuiProgress = new Map<string, { loaded: number; total: number; cached: boolean }>();
-  let cuiAvailable = false;
-  let cuiArchivePath = "providers/cui/cui.a";
+  /** Known wire sizes for lazy provider assets from the manifest (never mixed into Tier 1/2). */
+  const providerKnownSizes = new Map<string, number>();
+  const providerProgress = new Map<string, { loaded: number; total: number; cached: boolean }>();
+  const providerAvailable: Record<"cui" | "gpu", boolean> = { cui: false, gpu: false };
+  const providerArchivePath: Record<"cui" | "gpu", string> = {
+    cui: "providers/cui/cui.a",
+    gpu: "providers/gpu/gpu.a",
+  };
   /** A Run pressed while the deferred toolchain was still downloading. */
   let pendingRun = false;
 
@@ -580,7 +582,7 @@ export function startPlayground(app: HTMLElement): void {
       if (dtsInputSignature(project.files) !== generatedInputsKey) void refreshGenerated();
       if (tab === "inspect") void refreshEmit();
     } catch (error) {
-      clearIncompleteCuiProgress();
+      clearIncompleteProviderProgress();
       if (isRequestError(error) && error.code === "stale") return;
       if (revision !== project.revision) return;
       setLamp("check", "error", "");
@@ -652,34 +654,42 @@ export function startPlayground(app: HTMLElement): void {
     return { state: "loading", percent };
   }
 
-  function clearIncompleteCuiProgress() {
-    for (const [path, entry] of cuiProgress) {
-      if (entry.total === 0 || entry.loaded < entry.total) cuiProgress.delete(path);
+  function clearIncompleteProviderProgress() {
+    for (const [path, entry] of providerProgress) {
+      if (entry.total === 0 || entry.loaded < entry.total) providerProgress.delete(path);
     }
   }
 
-  function cuiFetchProgress(): { loaded: number; total: number; percent: number } | null {
+  function providerFetchProgress(
+    id?: "cui" | "gpu",
+  ): { label: string; loaded: number; total: number; percent: number } | null {
     let loaded = 0;
     let total = 0;
-    let active = false;
-    for (const entry of cuiProgress.values()) {
+    let hasCui = false;
+    let hasGpu = false;
+    for (const [path, entry] of providerProgress) {
+      if (id && !path.startsWith(`providers/${id}/`)) continue;
       if (entry.total === 0 || entry.loaded < entry.total) {
-        active = true;
+        if (path.startsWith("providers/cui/")) hasCui = true;
+        else if (path.startsWith("providers/gpu/")) hasGpu = true;
         loaded += entry.loaded;
         total += entry.total;
       }
     }
-    if (!active) return null;
-    return { loaded, total, percent: total > 0 ? Math.min(100, Math.floor((100 * loaded) / total)) : 0 };
+    if (!hasCui && !hasGpu) return null;
+    const label = hasCui && hasGpu ? "CUI + GPU" : hasGpu ? "GPU" : "CUI";
+    return { label, loaded, total, percent: total > 0 ? Math.min(100, Math.floor((100 * loaded) / total)) : 0 };
   }
 
-  function cuiView(): TierView | undefined {
-    if (!cuiAvailable && cuiProgress.size === 0) return undefined;
-    const fetching = cuiFetchProgress();
+  function providerView(id: "cui" | "gpu"): TierView | undefined {
+    const prefix = `providers/${id}/`;
+    const hasAny = [...providerProgress.keys()].some((path) => path.startsWith(prefix));
+    if (!providerAvailable[id] && !hasAny) return undefined;
+    const fetching = providerFetchProgress(id);
     if (fetching) {
       return { state: "loading", percent: fetching.total > 0 ? fetching.percent : null };
     }
-    const archive = cuiProgress.get(cuiArchivePath);
+    const archive = providerProgress.get(providerArchivePath[id]);
     if (archive && archive.total > 0 && archive.loaded >= archive.total) {
       return { state: "ready", percent: 100 };
     }
@@ -694,9 +704,9 @@ export function startPlayground(app: HTMLElement): void {
       return;
     }
     if (progress.event === "asset") {
-      if (progress.path.startsWith("providers/cui/")) {
-        const total = progress.total || cuiKnownSizes.get(progress.path) || 0;
-        cuiProgress.set(progress.path, { loaded: progress.loaded, total, cached: progress.cached });
+      if (progress.path.startsWith("providers/cui/") || progress.path.startsWith("providers/gpu/")) {
+        const total = progress.total || providerKnownSizes.get(progress.path) || 0;
+        providerProgress.set(progress.path, { loaded: progress.loaded, total, cached: progress.cached });
         if (!warmingFrame) {
           warmingFrame = requestAnimationFrame(() => {
             warmingFrame = 0;
@@ -745,7 +755,13 @@ export function startPlayground(app: HTMLElement): void {
       setLamp("compile", "warming", percent2 === null ? "" : `${percent2}%`, percent2 ?? 0);
       setLamp("link", "queued", "");
     }
-    panel.render({ tier1: tierView(tier1, 1), tier2: tierView(tier2, 2), cui: cuiView(), sessionOnly });
+    panel.render({
+      tier1: tierView(tier1, 1),
+      tier2: tierView(tier2, 2),
+      cui: providerView("cui"),
+      gpu: providerView("gpu"),
+      sessionOnly,
+    });
     renderRunButtons();
     renderOutputIdle();
   }
@@ -801,11 +817,15 @@ export function startPlayground(app: HTMLElement): void {
     try {
       const manifest = await loadManifest();
       const bytes = new Map<string, number>();
-      cuiAvailable = Boolean(manifest.providers?.cui);
-      if (manifest.providers?.cui) cuiArchivePath = manifest.providers.cui.archivePath;
+      providerAvailable.cui = Boolean(manifest.providers?.cui);
+      providerAvailable.gpu = Boolean(manifest.providers?.gpu);
+      if (manifest.providers?.cui) providerArchivePath.cui = manifest.providers.cui.archivePath;
+      if (manifest.providers?.gpu) providerArchivePath.gpu = manifest.providers.gpu.archivePath;
       for (const asset of manifest.assets) {
         bytes.set(asset.path, asset.wireBytes);
-        if (asset.path.startsWith("providers/cui/")) cuiKnownSizes.set(asset.path, asset.wireBytes);
+        if (asset.path.startsWith("providers/cui/") || asset.path.startsWith("providers/gpu/")) {
+          providerKnownSizes.set(asset.path, asset.wireBytes);
+        }
       }
       for (const [tier, paths] of [[1, TIER1_PATHS], [2, TIER2_PATHS]] as const) {
         for (const path of paths) {
@@ -826,7 +846,7 @@ export function startPlayground(app: HTMLElement): void {
     try {
       await engine.request("clearCache", null, 0);
       lastBuilt = null;
-      cuiProgress.clear();
+      providerProgress.clear();
       previewCached.hidden = true;
       renderToolchain();
       renderInspectStale();
@@ -875,13 +895,13 @@ export function startPlayground(app: HTMLElement): void {
         label.push(el("span", { class: "pg-stop-square", "aria-hidden": "true" }), copy.toolbar.stop);
         if (!compact) label.push(el("kbd", {}, copy.shortcuts.stop));
       } else if (building) {
-        const cuiFetch = cuiFetchProgress();
-        if (cuiFetch) {
-          const labelText = cuiFetch.total > 0
+        const providerFetch = providerFetchProgress();
+        if (providerFetch) {
+          const labelText = providerFetch.total > 0
             ? (compact
-              ? copy.toolbar.runFetchingCuiCompact(cuiFetch.percent)
-              : copy.toolbar.runFetchingCui(formatMiB(cuiFetch.loaded), formatMiB(cuiFetch.total)))
-            : copy.toolbar.runFetchingCuiIndeterminate;
+              ? copy.toolbar.runFetchingProviderCompact(providerFetch.label, providerFetch.percent)
+              : copy.toolbar.runFetchingProvider(providerFetch.label, formatMiB(providerFetch.loaded), formatMiB(providerFetch.total)))
+            : copy.toolbar.runFetchingProviderIndeterminate(providerFetch.label);
           label.push(el("span", { class: "pg-run-spinner", "aria-hidden": "true" }), labelText);
         } else {
           const stageText = copy.pipeline.stagesActive[buildStage ?? "check"];
@@ -1001,7 +1021,7 @@ export function startPlayground(app: HTMLElement): void {
         if (epoch !== runEpoch) return;
         building = false;
         buildStage = null;
-        clearIncompleteCuiProgress();
+        clearIncompleteProviderProgress();
         const stale = (isRequestError(error) && error.code === "stale") || revision !== project.revision;
         // Reconcile any active stage lamp without overwriting newer-revision diagnostics (`PG-7`).
         for (const stage of STAGES) {
@@ -1293,9 +1313,13 @@ export function startPlayground(app: HTMLElement): void {
     previewEmpty.hidden = previewLive;
     if (!previewLive) {
       if (building) {
-        const cuiFetch = cuiFetchProgress();
-        if (cuiFetch && cuiFetch.total > 0) {
-          previewEmpty.textContent = copy.preview.fetchingCui(formatMiB(cuiFetch.loaded), formatMiB(cuiFetch.total));
+        const providerFetch = providerFetchProgress();
+        if (providerFetch && providerFetch.total > 0) {
+          previewEmpty.textContent = copy.preview.fetchingProvider(
+            providerFetch.label,
+            formatMiB(providerFetch.loaded),
+            formatMiB(providerFetch.total),
+          );
         } else {
           const stageText = copy.pipeline.stagesActive[buildStage ?? "check"];
           previewEmpty.textContent = copy.preview.building(stageText);
@@ -1409,14 +1433,14 @@ export function startPlayground(app: HTMLElement): void {
         built.project,
         built.build.image,
         built.build.generatedBindings ?? null,
-        { providers: built.build.providers, cuiHud: built.build.cuiHud },
+        { providers: built.build.providers, cuiHud: built.build.cuiHud, gpuWebgl: built.build.gpuWebgl },
       );
       const url = URL.createObjectURL(blob);
       el("a", { href: url, download: "titan-playground.zip" }).click();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
       showToast(copy.download.done);
     } catch (error) {
-      clearIncompleteCuiProgress();
+      clearIncompleteProviderProgress();
       renderToolchain();
       showToast(copy.download.failed(errorMessage(error)));
     }
@@ -1527,7 +1551,13 @@ export function startPlayground(app: HTMLElement): void {
 
   setDrawer(false);
   selectTab("output");
-  panel.render({ tier1: tierView(tier1, 1), tier2: tierView(tier2, 2), cui: cuiView(), sessionOnly });
+  panel.render({
+    tier1: tierView(tier1, 1),
+    tier2: tierView(tier2, 2),
+    cui: providerView("cui"),
+    gpu: providerView("gpu"),
+    sessionOnly,
+  });
   loadProject(project);
   void loadShare().then(() => boot());
 }

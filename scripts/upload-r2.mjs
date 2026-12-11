@@ -63,6 +63,7 @@ const EXIT_NOT_PUBLISHED = 3;
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const ALLOWED_CUI_REPO = "mascarenhas/titan-cui";
+const ALLOWED_GPU_REPO = "mascarenhas/titan-gpu";
 // Verification sends a cross-origin request so the CORS and CORP policies are exercised.
 const VERIFY_ORIGIN = "https://titan-lang.dev";
 class NotPublished extends Error {}
@@ -128,42 +129,62 @@ function parseManifest(bytes, source) {
       bad("manifest with sdkStorageWorkerSha256 must declare tier-2 identity titan-storage-relay-worker.mjs");
     }
   }
+  if (byPath.has("providers/gpu/gpu-capture.bindings.mjs")) {
+    bad("forbidden asset providers/gpu/gpu-capture.bindings.mjs must not be shipped");
+  }
   if (manifest.providers !== undefined) {
     if (!manifest.providers || typeof manifest.providers !== "object" || Array.isArray(manifest.providers)) {
       bad("providers must be an object");
     }
     for (const [id, desc] of Object.entries(manifest.providers)) {
-      if (id !== "cui") bad(`unsupported provider ${JSON.stringify(id)}`);
+      if (id !== "cui" && id !== "gpu") bad(`unsupported provider ${JSON.stringify(id)}`);
       if (!desc || typeof desc !== "object" || Array.isArray(desc)) bad(`provider ${id} must be an object`);
-      if (desc.id !== "cui" || desc.repo !== ALLOWED_CUI_REPO || desc.archiveName !== "cui.a") {
-        bad("provider cui has invalid identity or repo");
+      const expectedRepo = id === "cui" ? ALLOWED_CUI_REPO : ALLOWED_GPU_REPO;
+      const expectedArchive = `${id}.a`;
+      if (desc.id !== id || desc.repo !== expectedRepo || desc.archiveName !== expectedArchive) {
+        bad(`provider ${id} has invalid identity or repo`);
       }
       if (typeof desc.revision !== "string" || !HEX40.test(desc.revision)) {
-        bad("provider cui revision must be a 40-hex lowercase commit SHA");
+        bad(`provider ${id} revision must be a 40-hex lowercase commit SHA`);
       }
       if (typeof desc.archiveSha256 !== "string" || !HEX64.test(desc.archiveSha256) ||
           typeof desc.catalogSha256 !== "string" || !HEX64.test(desc.catalogSha256)) {
-        bad("provider cui digests must be 64-hex lowercase SHA-256");
+        bad(`provider ${id} digests must be 64-hex lowercase SHA-256`);
       }
       if (typeof manifest.sdkArchiveSha256 !== "string" || !HEX64.test(manifest.sdkArchiveSha256)) {
-        bad("manifest with providers.cui must declare sdkArchiveSha256");
+        bad(`manifest with providers.${id} must declare sdkArchiveSha256`);
       }
-      const expected = [
-        [desc.lockPath, 1, "identity", "providers/cui/cui.lock.json"],
-        [desc.catalogPath, 1, "gzip", "providers/cui/cui_catalog.bin"],
-        [desc.archivePath, 2, "gzip", "providers/cui/cui.a"],
-        [desc.bindings?.base, 2, "identity", "providers/cui/cui.bindings.mjs"],
-        [desc.bindings?.panel, 2, "identity", "providers/cui/cui-panel.bindings.mjs"],
-        [desc.bindings?.webgl, 2, "identity", "providers/cui/cui-webgl.bindings.mjs"],
-        [desc.bindings?.hud, 2, "identity", "providers/cui/cui-hud.bindings.mjs"],
-        [desc.noticesPath, 2, "identity", "licenses/cui-NOTICES.txt"],
-      ];
+      if (!desc.bindings || typeof desc.bindings !== "object" || Array.isArray(desc.bindings)) {
+        bad(`provider ${id} bindings map is missing`);
+      }
+      const expected = id === "cui"
+        ? [
+          [desc.lockPath, 1, "identity", "providers/cui/cui.lock.json"],
+          [desc.catalogPath, 1, "gzip", "providers/cui/cui_catalog.bin"],
+          [desc.archivePath, 2, "gzip", "providers/cui/cui.a"],
+          [desc.bindings.base, 2, "identity", "providers/cui/cui.bindings.mjs"],
+          [desc.bindings.panel, 2, "identity", "providers/cui/cui-panel.bindings.mjs"],
+          [desc.bindings.webgl, 2, "identity", "providers/cui/cui-webgl.bindings.mjs"],
+          [desc.bindings.hud, 2, "identity", "providers/cui/cui-hud.bindings.mjs"],
+          [desc.noticesPath, 2, "identity", "licenses/cui-NOTICES.txt"],
+        ]
+        : [
+          [desc.lockPath, 1, "identity", "providers/gpu/gpu.lock.json"],
+          [desc.catalogPath, 1, "gzip", "providers/gpu/gpu_catalog.bin"],
+          [desc.archivePath, 2, "gzip", "providers/gpu/gpu.a"],
+          [desc.bindings.webgl, 2, "identity", "providers/gpu/gpu-webgl.bindings.mjs"],
+          [desc.noticesPath, 2, "identity", "licenses/gpu-NOTICES.txt"],
+        ];
+      const allowedBindingKeys = id === "cui" ? new Set(["base", "panel", "webgl", "hud"]) : new Set(["webgl"]);
+      for (const key of Object.keys(desc.bindings)) {
+        if (!allowedBindingKeys.has(key)) bad(`provider ${id} declares unexpected binding key ${JSON.stringify(key)}`);
+      }
       for (const [assetPath, tier, encoding, expectedPath] of expected) {
-        if (assetPath !== expectedPath) bad(`provider cui path ${String(assetPath)} != ${expectedPath}`);
+        if (assetPath !== expectedPath) bad(`provider ${id} path ${String(assetPath)} != ${expectedPath}`);
         const row = byPath.get(expectedPath);
-        if (!row) bad(`provider cui asset ${expectedPath} is missing from assets`);
+        if (!row) bad(`provider ${id} asset ${expectedPath} is missing from assets`);
         if (row.tier !== tier || row.encoding !== encoding) {
-          bad(`provider cui asset ${expectedPath} must have tier ${tier} and encoding ${encoding}`);
+          bad(`provider ${id} asset ${expectedPath} must have tier ${tier} and encoding ${encoding}`);
         }
       }
     }
@@ -176,51 +197,54 @@ function expectedTopLevelDigests(manifest) {
   if (manifest.sdkArchiveSha256) map.set("titan.a", manifest.sdkArchiveSha256);
   if (manifest.sdkSqliteSha256) map.set("titan-sqlite3-service.wasm", manifest.sdkSqliteSha256);
   if (manifest.sdkStorageWorkerSha256) map.set("titan-storage-relay-worker.mjs", manifest.sdkStorageWorkerSha256);
-  const cui = manifest.providers?.cui;
-  if (cui) {
-    map.set(cui.archivePath, cui.archiveSha256);
-    map.set(cui.catalogPath, cui.catalogSha256);
+  for (const id of ["cui", "gpu"]) {
+    const desc = manifest.providers?.[id];
+    if (desc) {
+      map.set(desc.archivePath, desc.archiveSha256);
+      map.set(desc.catalogPath, desc.catalogSha256);
+    }
   }
   return map;
 }
 
-/** Validates distributed `cui.lock.json` wrapper & lock field bindings against manifest (`P4C-6`). */
-function validateCuiLockPayload(bytes, manifest, where) {
-  const cui = manifest.providers?.cui;
-  if (!cui) return;
+/** Validates a distributed provider `<id>.lock.json` wrapper & lock field bindings against manifest (`P4C-6`, `B6.4`). */
+function validateProviderLockPayload(id, bytes, manifest, where) {
+  const desc = manifest.providers?.[id];
+  if (!desc) return;
+  const lockFile = `${id}.lock.json`;
   const byPath = new Map(manifest.assets.map((row) => [row.path, row]));
-  const archiveRow = byPath.get(cui.archivePath);
-  const catalogRow = byPath.get(cui.catalogPath);
+  const archiveRow = byPath.get(desc.archivePath);
+  const catalogRow = byPath.get(desc.catalogPath);
   let wrapper;
   try {
     wrapper = JSON.parse(bytes.toString("utf8"));
   } catch (error) {
-    fail(`${where}: invalid JSON in cui.lock.json (${error.message})`);
+    fail(`${where}: invalid JSON in ${lockFile} (${error.message})`);
   }
   if (!wrapper || typeof wrapper !== "object" || Array.isArray(wrapper) ||
       !wrapper.lock || typeof wrapper.lock !== "object" || Array.isArray(wrapper.lock) ||
       !wrapper.archive || typeof wrapper.archive !== "object" || Array.isArray(wrapper.archive) ||
       !wrapper.catalog || typeof wrapper.catalog !== "object" || Array.isArray(wrapper.catalog)) {
-    fail(`${where}: cui.lock.json must contain non-optional lock, archive, and catalog objects`);
+    fail(`${where}: ${lockFile} must contain non-optional lock, archive, and catalog objects`);
   }
-  if (wrapper.archive.path !== "cui.a.gz" || wrapper.archive.encoding !== "gzip" ||
+  if (wrapper.archive.path !== `${id}.a.gz` || wrapper.archive.encoding !== "gzip" ||
       !archiveRow || wrapper.archive.bytes !== archiveRow.bytes) {
-    fail(`${where}: cui.lock.json archive metadata does not match manifest ${cui.archivePath}`);
+    fail(`${where}: ${lockFile} archive metadata does not match manifest ${desc.archivePath}`);
   }
-  if (wrapper.catalog.path !== "cui_catalog.bin" || !catalogRow || wrapper.catalog.bytes !== catalogRow.bytes) {
-    fail(`${where}: cui.lock.json catalog metadata does not match manifest ${cui.catalogPath}`);
+  if (wrapper.catalog.path !== `${id}_catalog.bin` || !catalogRow || wrapper.catalog.bytes !== catalogRow.bytes) {
+    fail(`${where}: ${lockFile} catalog metadata does not match manifest ${desc.catalogPath}`);
   }
   const { lock } = wrapper;
   if (lock.abi !== "2" || lock.series !== "0.6" || lock.build_profile !== manifest.profile ||
-      lock.name !== cui.archiveName || typeof lock.release !== "string" || !lock.release ||
+      lock.name !== desc.archiveName || typeof lock.release !== "string" || !lock.release ||
       typeof lock.target_fingerprint_sha256 !== "string" || !HEX64.test(lock.target_fingerprint_sha256)) {
-    fail(`${where}: cui.lock.json lock identity fields are missing or invalid`);
+    fail(`${where}: ${lockFile} lock identity fields are missing or invalid`);
   }
-  if (lock.archive_sha256 !== cui.archiveSha256) {
-    fail(`${where}: cui.lock.json archive_sha256 (${String(lock.archive_sha256)}) != manifest (${cui.archiveSha256})`);
+  if (lock.archive_sha256 !== desc.archiveSha256) {
+    fail(`${where}: ${lockFile} archive_sha256 (${String(lock.archive_sha256)}) != manifest (${desc.archiveSha256})`);
   }
-  if (lock.catalog_sha256 !== cui.catalogSha256) {
-    fail(`${where}: cui.lock.json catalog_sha256 (${String(lock.catalog_sha256)}) != manifest (${cui.catalogSha256})`);
+  if (lock.catalog_sha256 !== desc.catalogSha256) {
+    fail(`${where}: ${lockFile} catalog_sha256 (${String(lock.catalog_sha256)}) != manifest (${desc.catalogSha256})`);
   }
 }
 
@@ -242,8 +266,10 @@ function checkPayload(row, bytes, where, expectedDigest = null, manifest = null)
       fail(`${where}: decoded SHA-256 ${actual} does not match manifest ${expectedDigest}`);
     }
   }
-  if (manifest?.providers?.cui && row.path === manifest.providers.cui.lockPath) {
-    validateCuiLockPayload(decoded, manifest, where);
+  for (const id of ["cui", "gpu"]) {
+    if (manifest?.providers?.[id] && row.path === manifest.providers[id].lockPath) {
+      validateProviderLockPayload(id, decoded, manifest, where);
+    }
   }
 }
 
@@ -496,13 +522,19 @@ async function readStreamExact(response, url, expectedBytes) {
   return bytes;
 }
 
-async function verifyLive({ version, titanRevision, cuiRevision, cuiRepo, base, download }) {
+async function verifyLive({ version, titanRevision, cuiRevision, cuiRepo, gpuRevision, gpuRepo, base, download }) {
   if (!isValidVersionId(version)) fail(`invalid --version: ${version}`);
   if (!HEX40.test(titanRevision)) fail(`--titan-revision must be a full lowercase commit ID: ${titanRevision}`);
   if (cuiRevision !== undefined) {
     if (!HEX40.test(cuiRevision)) fail(`--cui-revision must be a full lowercase commit ID: ${cuiRevision}`);
     if (cuiRepo !== undefined && cuiRepo !== ALLOWED_CUI_REPO) {
       fail(`--cui-repo must be ${ALLOWED_CUI_REPO}: ${cuiRepo}`);
+    }
+  }
+  if (gpuRevision !== undefined) {
+    if (!HEX40.test(gpuRevision)) fail(`--gpu-revision must be a full lowercase commit ID: ${gpuRevision}`);
+    if (gpuRepo !== undefined && gpuRepo !== ALLOWED_GPU_REPO) {
+      fail(`--gpu-repo must be ${ALLOWED_GPU_REPO}: ${gpuRepo}`);
     }
   }
   const versionUrl = new URL(`${version}/`, normalizeBase(base)).href;
@@ -543,6 +575,20 @@ async function verifyLive({ version, titanRevision, cuiRevision, cuiRepo, base, 
     }
     if (!manifest.sdkArchiveSha256 || !manifest.sdkSqliteSha256 || !manifest.sdkStorageWorkerSha256) {
       fail(`${manifestUrl} is missing top-level SDK digests required for 0.6.5+ CUI/SQLite verification`);
+    }
+  }
+  if (gpuRevision !== undefined) {
+    const gpu = manifest.providers?.gpu;
+    const expectedRepo = gpuRepo ?? ALLOWED_GPU_REPO;
+    if (!gpu) fail(`${manifestUrl} has no providers.gpu descriptor, but --gpu-revision ${gpuRevision} is pinned`);
+    if (gpu.repo !== expectedRepo) {
+      fail(`${manifestUrl} providers.gpu repo is ${gpu.repo}, expected ${expectedRepo}`);
+    }
+    if (gpu.revision !== gpuRevision) {
+      fail(`${manifestUrl} was built from titan-gpu ${gpu.revision}, but the pinned titan-gpu revision is ${gpuRevision}`);
+    }
+    if (!manifest.sdkArchiveSha256) {
+      fail(`${manifestUrl} is missing top-level sdkArchiveSha256 required for GPU verification`);
     }
   }
   console.log(`[upload-r2] verifying ${versionUrl} (${manifest.assets.length} assets)`);
@@ -590,6 +636,8 @@ async function main() {
       "titan-revision": { type: "string" },
       "cui-revision": { type: "string" },
       "cui-repo": { type: "string" },
+      "gpu-revision": { type: "string" },
+      "gpu-repo": { type: "string" },
       base: { type: "string", default: DEFAULT_BASE },
       download: { type: "string" },
     },
@@ -597,18 +645,21 @@ async function main() {
   });
   if (values["verify-live"]) {
     if (!values.version || !values["titan-revision"] || values.dir || values["dry-run"]) {
-      fail("usage: --verify-live --version <id> --titan-revision <commit> [--cui-revision <commit>] [--cui-repo <owner/repo>] [--base <url>] [--download <dir>]");
+      fail("usage: --verify-live --version <id> --titan-revision <commit> [--cui-revision <commit>] [--cui-repo <owner/repo>] [--gpu-revision <commit>] [--gpu-repo <owner/repo>] [--base <url>] [--download <dir>]");
     }
     await verifyLive({
       version: values.version,
       titanRevision: values["titan-revision"],
       cuiRevision: values["cui-revision"],
       cuiRepo: values["cui-repo"],
+      gpuRevision: values["gpu-revision"],
+      gpuRepo: values["gpu-repo"],
       base: values.base,
       download: values.download,
     });
   } else {
-    if (!values.dir || values.version || values["titan-revision"] || values["cui-revision"] || values["cui-repo"] || values.download) {
+    if (!values.dir || values.version || values["titan-revision"] || values["cui-revision"] || values["cui-repo"] ||
+        values["gpu-revision"] || values["gpu-repo"] || values.download) {
       fail("usage: --dir <staged-dir> [--dry-run]");
     }
     await publish({ dir: values.dir, dryRun: values["dry-run"] });

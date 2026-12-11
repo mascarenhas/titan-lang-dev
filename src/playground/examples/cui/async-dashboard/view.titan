@@ -7,9 +7,9 @@ local cui = import "cui"
 local layout = import "cui.layout"
 local controls = import "cui.controls"
 local charts = import "cui.charts"
-local data = import "cui.data"
+local views = import "cui.views"
+local commands = import "cui.commands"
 local navigation = import "cui.navigation"
-local overlay = import "cui.overlay"
 local icons = import "cui.icons"
 local strings = import "string"
 local model = import "model"
@@ -19,58 +19,79 @@ local telemetry = import "telemetry"
 const THEME: cui.ThemeMode = cui.THEME_DARK
 const ACCENT: cui.Accent = cui.ACCENT_GREEN
 
---- The palette's commands, in order.
-const COMMAND_OVERVIEW: integer = 1
-const COMMAND_SERVICES: integer = 2
-const COMMAND_EVENTS: integer = 3
-const COMMAND_TOGGLE: integer = 4
-const COMMAND_SORT_LATENCY: integer = 5
+local type Svc = telemetry.ServiceSample
 
-local const COMMANDS: {overlay.Command} = {
-  overlay.Command { title = "Go to overview", icon = icons.LAYOUT_DASHBOARD, group = "Navigate" },
-  overlay.Command { title = "Go to services", icon = icons.CHART_BAR, group = "Navigate" },
-  overlay.Command { title = "Go to events", icon = icons.BELL, group = "Navigate" },
-  overlay.Command { title = "Pause or resume telemetry", icon = icons.PAUSE, group = "Telemetry" },
-  overlay.Command { title = "Sort services by latency", icon = icons.ARROW_DOWN, group = "Telemetry" },
-}
+local function count(n: integer): string
+  return strings.format("%d", n)
+end
 
-local const COLUMNS: {data.TableColumn} = {
-  data.TableColumn { title = "Service", sortable = true },
-  data.TableColumn { title = "Requests/s", align = cui.TEXT_RIGHT, sortable = true, descending_first = true },
-  data.TableColumn { title = "p95 (ms)", align = cui.TEXT_RIGHT, sortable = true, descending_first = true },
-  data.TableColumn { title = "Errors", align = cui.TEXT_RIGHT, sortable = true, descending_first = true },
-}
+--- The services table's columns; `P95` and `RPS` are also used by the default sort and palette.
+const NAME: views.Column<|Svc|> = views.Column<|Svc|> { title = "Service",
+  text = function (s: Svc): string return s.name end,
+  less = function (a: Svc, b: Svc): boolean return a.name < b.name end }
+const RPS: views.Column<|Svc|> = views.Column<|Svc|> { title = "Requests/s", align = cui.TEXT_RIGHT,
+  descending_first = true,
+  text = function (s: Svc): string return count(s.rps) end,
+  less = function (a: Svc, b: Svc): boolean return a.rps < b.rps end }
+const P95: views.Column<|Svc|> = views.Column<|Svc|> { title = "p95 (ms)", align = cui.TEXT_RIGHT,
+  descending_first = true,
+  text = function (s: Svc): string return count(s.p95_ms) end,
+  less = function (a: Svc, b: Svc): boolean return a.p95_ms < b.p95_ms end }
+const ERRORS: views.Column<|Svc|> = views.Column<|Svc|> { title = "Errors", align = cui.TEXT_RIGHT,
+  descending_first = true,
+  text = function (s: Svc): string return count(s.errors) end,
+  less = function (a: Svc, b: Svc): boolean return a.errors < b.errors end }
+local const COLUMNS: {views.Column<|Svc|>} = { NAME, RPS, P95, ERRORS }
 
 --- What the window shows, and the feed its controls drive (nil in snapshot mode).
 record Screen
   const m: model.Model
   feed: telemetry.Feed?
-  palette_open: boolean
-  --- The table's sort, kept in step with the model's.
-  const sort: data.TableSort
+  --- The command palette (Ctrl+K): each command carries its action.
+  const palette: commands.Palette
+  --- The services table, sorted by header clicks or the palette.
+  const rows: views.Table<|Svc|>
   --- The sidebar items' rectangles in window points (by section), as of the previous frame.
   const nav: {cui.Rect}
+  --- The latest sample already installed into `rows`.
+  shown: telemetry.Sample?
   --- The services table's rectangle, as of the previous frame it was shown.
   table: cui.Rect
-end
-
---- A screen on `m`, showing the overview.
-function Screen.new(m: model.Model, feed: telemetry.Feed?): Screen
-  const none = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
-  return { m = m, feed = feed, palette_open = false,
-           sort = data.TableSort { column = m.sort_column, descending = m.sort_desc },
-           nav = { none, none, none }, table = none }
-end
-
-local function Screen:is_live(): boolean
-  const f? = self.feed
-  return f ~= nil and f:is_running()
 end
 
 local function Screen:toggle()
   const f? = self.feed
   if f == nil then return end
   if f:is_running() then f:pause() else f:start() end
+end
+
+--- A screen on `m`, showing the overview.
+function Screen.new(m: model.Model, feed: telemetry.Feed?): Screen
+  const none = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
+  const s: Screen = { m = m, feed = feed, palette = commands.Palette(), rows = views.Table<|Svc|>(),
+                      nav = { none, none, none }, shown = nil, table = none }
+  s.rows:sort_by(RPS, true)
+  const go = function (section: integer): function ()
+    return function () m.section = section end
+  end
+  s.palette:add { title = "Go to overview", icon = icons.LAYOUT_DASHBOARD, group = "Navigate",
+                  run = go(model.SECTION_OVERVIEW) }
+  s.palette:add { title = "Go to services", icon = icons.CHART_BAR, group = "Navigate",
+                  run = go(model.SECTION_SERVICES) }
+  s.palette:add { title = "Go to events", icon = icons.BELL, group = "Navigate",
+                  run = go(model.SECTION_EVENTS) }
+  s.palette:add { title = "Pause or resume telemetry", icon = icons.PAUSE, group = "Telemetry",
+                  run = function () s:toggle() end }
+  s.palette:add { title = "Sort services by latency", icon = icons.ARROW_DOWN, group = "Telemetry", run = function ()
+    m.section = model.SECTION_SERVICES
+    s.rows:sort_by(P95, true)
+  end }
+  return s
+end
+
+local function Screen:is_live(): boolean
+  const f? = self.feed
+  return f ~= nil and f:is_running()
 end
 
 local const SECTIONS: {string} = { "Overview", "Services", "Events" }
@@ -134,23 +155,16 @@ local function Screen:overview(ui: cui.Context)
 end
 
 local function Screen:services(ui: cui.Context)
-  const m = self.m
   self:header(ui, "Services")
+  const latest? = self.m:latest()
+  -- Only a new sample re-sorts the rows.
+  if latest ~= nil and latest ~= self.shown then
+    self.rows:set_rows(latest.services)
+    self.shown = latest
+  end
   -- A box around the table alone, so the box's rectangle is the table's.
   layout.column { ui = ui, id = "services-box", width = cui.FILL, body = function ()
-    data.table { ui = ui, id = "services", columns = COLUMNS, sort = self.sort, striped = true, body = function ()
-      -- A header click updated `self.sort` when the table began: follow it.
-      m.sort_column, m.sort_desc = self.sort.column, self.sort.descending
-      const rows = m:rows()
-      for i = 1, #rows do
-        const r = rows[i]
-        data.table_row(ui, false)
-        data.table_cell_text(ui, r.name)
-        data.table_cell_text(ui, strings.format("%d", r.rps))
-        data.table_cell_text(ui, strings.format("%d", r.p95_ms))
-        data.table_cell_text(ui, strings.format("%d", r.errors))
-      end
-    end }
+    self.rows:show { ui = ui, id = "services", columns = COLUMNS, striped = true }
   end }
   self.table = ui:rect_of(ui:make_id("services-box"))
 end
@@ -179,24 +193,10 @@ local function Screen:status(ui: cui.Context)
   end }
 end
 
-local function Screen:run_command(chosen: integer)
-  const m = self.m
-  if chosen == COMMAND_OVERVIEW then m.section = model.SECTION_OVERVIEW
-  elseif chosen == COMMAND_SERVICES then m.section = model.SECTION_SERVICES
-  elseif chosen == COMMAND_EVENTS then m.section = model.SECTION_EVENTS
-  elseif chosen == COMMAND_TOGGLE then self:toggle()
-  elseif chosen == COMMAND_SORT_LATENCY then
-    m.section = model.SECTION_SERVICES
-    m.sort_column, m.sort_desc = model.COLUMN_P95, true
-    self.sort.column, self.sort.descending = model.COLUMN_P95, true
-  end
-end
-
 --- One frame of the window.
 -- @param ui The frame's context.
 function Screen:build(ui: cui.Context)
   const m = self.m
-  if ui:shortcut(cui.MOD_PRIMARY, cui.KEY_K) then self.palette_open = true end
   layout.column { ui = ui, width = cui.FILL, height = cui.FILL, bg = cui.COLOR_BACKGROUND, body = function ()
     layout.row { ui = ui, width = cui.FILL, height = cui.FILL, body = function ()
       self:sidebar(ui)
@@ -208,7 +208,5 @@ function Screen:build(ui: cui.Context)
     end }
     self:status(ui)
   end }
-  const chosen, open = overlay.command_palette { ui = ui, commands = COMMANDS, open = self.palette_open }
-  self.palette_open = open
-  if chosen > 0 then self:run_command(chosen) end
+  self.palette:show(ui, "palette", cui.MOD_PRIMARY, cui.KEY_K)
 end

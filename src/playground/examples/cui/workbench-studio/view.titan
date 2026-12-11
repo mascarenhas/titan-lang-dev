@@ -5,7 +5,7 @@
 local cui = import "cui"
 local layout = import "cui.layout"
 local controls = import "cui.controls"
-local data = import "cui.data"
+local views = import "cui.views"
 local ai = import "cui.ai"
 local social = import "cui.social"
 local icons = import "cui.icons"
@@ -13,13 +13,10 @@ local strings = import "string"
 local project = import "project"
 local assistant = import "assistant"
 local workspace = import "workspace"
-local board = import "board"
 
 --- The window's theme and accent (tests draw offscreen with the same).
 const THEME: cui.ThemeMode = cui.THEME_DARK
 const ACCENT: cui.Accent = cui.ACCENT_ORANGE
-
-local const COLUMNS: {data.GridColumn} = { data.GridColumn { title = "Name", width = 196.0 } }
 
 --- What the window shows, and how it asks the assistant something.
 record Screen
@@ -29,78 +26,45 @@ record Screen
   const composer: cui.TextBuffer
   --- Ask the assistant (main restarts its Task; tests run its steps themselves).
   const ask: function(string)
-  ratio: float
+  --- Split ratio between editor/diff and assistant/board.
+  const ratio: cui.Float
   --- The file tree's rectangle in window points, as of the previous frame.
   tree: cui.Rect
-  --- Each card's title rectangle by card id, as of the previous frame.
-  const cards: {cui.Rect}
-  --- Calls of the tree's label and can_drop callbacks so far.
-  labels: integer
-  drop_checks: integer
-  --- The last drop on the tree: its nodes, and where they went.
-  const dropped: {integer}
-  drop_target: integer
-  --- Current keyboard/click cursor in the file tree (1-based; 0 for none).
-  cursor: integer
-end
-
-local function clear<|T|>(items: {T})
-  for i = #items, 1, -1 do items[i] = nil end
+  --- Each card's title rectangle by card, as of the previous frame.
+  const cards: {project.Card: cui.Rect}
+  --- The file tree's single column: a node's name and icon.
+  const columns: {views.Column<|project.Node|>}
+  --- The last drop on the tree.
+  dropped: views.Moved<|project.Node|>?
 end
 
 --- A screen on the project, its workspace and an assistant.
 function Screen.new(p: project.Project, w: workspace.Workspace, a: assistant.Assistant, ask: function(string)): Screen
   const none = cui.Rect { x = 0.0, y = 0.0, w = 0.0, h = 0.0 }
-  return { p = p, w = w, a = a, composer = cui.TextBuffer("", 512), ask = ask, ratio = 0.58, tree = none,
-           cards = {}, labels = 0, drop_checks = 0, dropped = {}, drop_target = 0, cursor = 0 }
-end
-
-local function icon_of(p: project.Project, n: integer): string
-  case p.nodes[n]
-  when folder() then
-    if p:is_open(n) then return icons.FOLDER_OPEN end
-    return icons.FOLDER
-  when file() then
-    return icons.FILE
-  end
+  const name = views.Column<|project.Node|> { title = "Name", width = 196.0,
+    text = function (n: project.Node): string return n:name() end,
+    icon = function (n: project.Node): string
+      if not p.files:is_branch(n) then return icons.FILE end
+      return p.files:is_open(n) and icons.FOLDER_OPEN or icons.FOLDER
+    end }
+  return { p = p, w = w, a = a, composer = cui.TextBuffer("", 512), ask = ask, ratio = cui.Float(0.58),
+           tree = none, cards = {}, columns = { name }, dropped = nil }
 end
 
 local function Screen:files(ui: cui.Context)
-  const p = self.p
   layout.column { ui = ui, id = "files-box", width = cui.px(220.0), height = cui.FILL, pad = 8.0, gap = 6.0,
                   bg = cui.COLOR_SURFACE, body = function ()
     controls.text { ui = ui, text = "PROJECT", size = 12.0, color = cui.COLOR_TEXT_MUTED }
-    const events, cursor = data.tree_table { ui = ui, id = "files", columns = COLUMNS, nodes = p.tree_nodes,
-                                             height = cui.FILL, root = p.root, cursor = self.cursor,
-                                             draggable = true,
-      label = function (n: integer): string
-        self.labels = self.labels + 1
-        return p.nodes[n]:name()
-      end,
-      can_drop = function (_target: integer, _where: integer): boolean
-        self.drop_checks = self.drop_checks + 1
-        return true
-      end,
-      body = function ()
-        while true do
-          const n = data.tree_table_row(ui)
-          if n == 0 then break end
-          data.tree_table_name(ui, p.nodes[n]:name(), icon_of(p, n))
-        end
-      end }
-    p:clear_loading(events.load)
-    const picked = events.activated > 0 and events.activated or (cursor ~= self.cursor and cursor or 0)
-    self.cursor = cursor
-    if picked > 0 then
-      const file? = p:file_at(picked)
-      if file ~= nil then self.w.file = file end
+    const ev = self.p.files:show { ui = ui, id = "files", columns = self.columns, height = cui.FILL, draggable = true }
+    const picked? = ev.activated or ev.clicked or ev.cursor_moved
+    if picked ~= nil then
+      case picked
+      when file(_, f) then
+        if f ~= nil then self.w.file = f end
+      when folder() then
+      end
     end
-    if #events.dropped > 0 then
-      clear(self.dropped)
-      for i = 1, #events.dropped do self.dropped[i] = events.dropped[i] end
-      self.drop_target = events.drop_target
-      p:move_nodes(events.dropped, events.drop_target, events.drop_where)
-    end
+    if ev.moved ~= nil then self.dropped = ev.moved end
   end }
   self.tree = ui:rect_of(ui:make_id("files-box"))
 end
@@ -141,13 +105,21 @@ local function Screen:build_composer(ui: cui.Context)
   end
 end
 
+local function Screen:build_board(ui: cui.Context)
+  self.p.board:show(ui, "board", function (u: cui.Context, card: project.Card)
+    controls.text { ui = u, text = card.title }
+    self.cards[card] = u:last_rect()
+    controls.badge { ui = u, text = card.tag, size = cui.SIZE_SM }
+  end, 128.0)
+end
+
 --- One frame of the window.
 -- @param ui The frame's context.
 function Screen:build(ui: cui.Context)
   self.w:copy_log(self.a.log, ui:time())
   layout.row { ui = ui, width = cui.FILL, height = cui.FILL, bg = cui.COLOR_BACKGROUND, body = function ()
     self:files(ui)
-    self.ratio = layout.split { ui = ui, id = "main", ratio = self.ratio, min_first = 420.0, min_second = 360.0,
+    layout.split { ui = ui, id = "main", ratio_cell = self.ratio, min_first = 420.0, min_second = 360.0,
       body_first = function ()
         layout.column { ui = ui, width = cui.FILL, height = cui.FILL, pad = 12.0, body = function ()
           self.w:build(ui)
@@ -159,7 +131,7 @@ function Screen:build(ui: cui.Context)
             layout.column { ui = ui, width = cui.FILL, gap = 8.0, body = function () self:conversation(ui) end }
           end }
           self:build_composer(ui)
-          board.build(ui, self.p, self.cards)
+          self:build_board(ui)
         end }
       end }
   end }

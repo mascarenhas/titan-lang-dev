@@ -186,6 +186,7 @@ async function start(message) {
   const providerMods = [];
   let hasWebglMod = false;
   let hasHudMod = false;
+  let hasGpuWebglMod = false;
   if (isCui) {
     try {
       providerMods.push(await import(blob(message.cuiBindings.base, 'text/javascript')));
@@ -203,7 +204,16 @@ async function start(message) {
       return;
     }
   }
-
+  if (message.gpuBindings && typeof message.gpuBindings.webgl === 'string' &&
+      typeof WebGL2RenderingContext === 'function') {
+    try {
+      providerMods.push(await import(blob(message.gpuBindings.webgl, 'text/javascript')));
+      hasGpuWebglMod = true;
+    } catch (error) {
+      send({ type: 'error', message: `GPU bindings: ${describe([error])}` });
+      return;
+    }
+  }
   let genMod = null;
   if (typeof message.generatedBindings === 'string') {
     try {
@@ -235,6 +245,7 @@ async function start(message) {
       labels.push(hasWebglMod ? 'cui (WebGL2 bindings)' : 'cui (Canvas 2D)');
       if (hasHudMod) labels.push('cui-hud');
     }
+    if (hasGpuWebglMod) labels.push('gpu (WebGL2 bindings)');
     labels.push(...customKeys);
     if (labels.length === 0 && resolved.hasGenerated) labels.push('generated (.d.ts)');
     if (labels.length > 0) send({ type: 'bindings', names: labels });

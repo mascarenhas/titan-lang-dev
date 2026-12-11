@@ -8,9 +8,9 @@ export type Files = Record<string, string>;
 
 export type PreviewMode = 'console' | 'canvas2d' | 'dom' | 'three' | 'cui';
 
-export type ProviderId = 'cui';
+export type ProviderId = 'cui' | 'gpu';
 
-export type ProfileKey = 'base' | 'cui';
+export type ProfileKey = 'base' | 'cui' | 'gpu' | 'cui+gpu';
 
 /** Explicit opt-in host OPFS storage profile for standalone ZIP exports (never inferred). */
 export interface BundleStorageProfile {
@@ -158,10 +158,12 @@ export interface Build {
   ms: { check: number; compile: number; link: number };
   /** Generated `.bindings.mjs` bundle when the project includes `.d.ts` files. */
   generatedBindings?: GeneratedBindings | null;
-  /** Linked extra provider IDs reached by `emit_c` (e.g. `['cui']`). */
+  /** Linked extra provider IDs reached by `emit_c` in dependency link order (e.g. `['gpu', 'cui']`). */
   providers?: ProviderId[];
   /** Whether any reached emitted module imports `cui.web` (activates optional HUD bindings). */
   cuiHud?: boolean;
+  /** Whether any reached emitted module imports `gpu` or `gpu.cui` (activates WebGL2 GPU bindings). */
+  gpuWebgl?: boolean;
 }
 
 export interface Cursor {
@@ -183,7 +185,7 @@ export interface PlaygroundAsset {
   wireBytes: number;
 }
 
-export interface PlaygroundProviderDescriptor {
+export interface PlaygroundCuiProviderDescriptor {
   id: 'cui';
   repo: 'mascarenhas/titan-cui';
   revision: string;
@@ -203,6 +205,32 @@ export interface PlaygroundProviderDescriptor {
   noticesPath: 'licenses/cui-NOTICES.txt';
 }
 
+export interface PlaygroundGpuProviderDescriptor {
+  id: 'gpu';
+  repo: 'mascarenhas/titan-gpu';
+  revision: string;
+  version: string;
+  archiveName: 'gpu.a';
+  lockPath: 'providers/gpu/gpu.lock.json';
+  catalogPath: 'providers/gpu/gpu_catalog.bin';
+  archivePath: 'providers/gpu/gpu.a';
+  archiveSha256: string;
+  catalogSha256: string;
+  bindings: {
+    webgl: 'providers/gpu/gpu-webgl.bindings.mjs';
+  };
+  noticesPath: 'licenses/gpu-NOTICES.txt';
+}
+
+export type PlaygroundProviderDescriptor =
+  | PlaygroundCuiProviderDescriptor
+  | PlaygroundGpuProviderDescriptor;
+
+export interface PlaygroundProviders {
+  cui?: PlaygroundCuiProviderDescriptor;
+  gpu?: PlaygroundGpuProviderDescriptor;
+}
+
 export interface PlaygroundManifest {
   schema: 2;
   version: string;
@@ -212,7 +240,7 @@ export interface PlaygroundManifest {
   sdkArchiveSha256?: string;
   sdkSqliteSha256?: string;
   sdkStorageWorkerSha256?: string;
-  providers?: Partial<Record<ProviderId, PlaygroundProviderDescriptor>>;
+  providers?: PlaygroundProviders;
   assets: PlaygroundAsset[];
 }
 

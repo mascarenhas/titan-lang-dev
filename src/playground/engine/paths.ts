@@ -20,7 +20,7 @@ export function isValidBuildProviders(value: unknown): value is ProviderId[] | u
   if (!Array.isArray(value)) return false;
   const seen = new Set<string>();
   for (const item of value) {
-    if (item !== 'cui' || seen.has(item)) return false;
+    if ((item !== 'cui' && item !== 'gpu') || seen.has(item)) return false;
     seen.add(item);
   }
   return true;

@@ -26,6 +26,11 @@ export interface CuiBindingsSources {
   hud: string | null;
 }
 
+/** Verified GPU provider generated bindings handed to the opaque preview frame (`B6.4`, never capture). */
+export interface GpuBindingsSources {
+  webgl: string;
+}
+
 export interface PreviewOptions {
   mount: HTMLElement;
   image: Image;
@@ -36,6 +41,8 @@ export interface PreviewOptions {
   three: ThreeSources | null;
   /** Host-authenticated CUI provider bindings when `build.providers` includes `'cui'`. */
   cuiBindings?: CuiBindingsSources | null;
+  /** Host-authenticated GPU WebGL2 bindings when `build.gpuWebgl === true` (never `gpu-capture`). */
+  gpuBindings?: GpuBindingsSources | null;
   /** Host-authenticated SDK storage worker + SQLite service ONLY when `image.capabilities.storage === 'sql'`. */
   storageAssets?: AuthenticatedStorageAssets | null;
   mode: PreviewMode;
@@ -207,6 +214,7 @@ export function startPreview(options: PreviewOptions): { stop(): void } {
         bindings: options.bindings,
         generatedBindings: options.generatedBindings,
         cuiBindings: options.cuiBindings ?? null,
+        gpuBindings: options.gpuBindings ?? null,
         three: options.three,
         env: options.env,
         style: inheritedStyle(options.mount),

@@ -66,6 +66,32 @@ function validatePinnedManifest(parsed, sources, { allowPreviewSuffix }) {
       if (!paths.has(req)) return `missing required asset ${req}`;
     }
   }
+  if (sources.titanGpu) {
+    if (typeof sources.titanGpu.sha !== "string" || !HEX40.test(sources.titanGpu.sha)) {
+      return "sources.json titanGpu.sha is not a 40-hex lowercase commit SHA";
+    }
+    const gpu = parsed.providers?.gpu;
+    if (!gpu || typeof gpu !== "object") return "missing providers.gpu descriptor";
+    if (gpu.repo !== sources.titanGpu.repo) return `providers.gpu.repo is ${String(gpu.repo)}, expected ${sources.titanGpu.repo}`;
+    if (gpu.revision !== sources.titanGpu.sha) {
+      return `providers.gpu.revision is ${String(gpu.revision)}, expected ${sources.titanGpu.sha}`;
+    }
+    if (typeof parsed.sdkArchiveSha256 !== "string" || !HEX64.test(parsed.sdkArchiveSha256)) {
+      return "missing or invalid sdkArchiveSha256";
+    }
+    if (typeof gpu.archiveSha256 !== "string" || !HEX64.test(gpu.archiveSha256) ||
+        typeof gpu.catalogSha256 !== "string" || !HEX64.test(gpu.catalogSha256)) {
+      return "missing or invalid providers.gpu archive/catalog SHA-256";
+    }
+    const paths = new Set(parsed.assets.map((row) => row?.path));
+    if (paths.has("providers/gpu/gpu-capture.bindings.mjs")) {
+      return "forbidden asset providers/gpu/gpu-capture.bindings.mjs must not be shipped";
+    }
+    for (const req of ["providers/gpu/gpu.lock.json", "providers/gpu/gpu_catalog.bin",
+      "providers/gpu/gpu.a", "providers/gpu/gpu-webgl.bindings.mjs", "licenses/gpu-NOTICES.txt"]) {
+      if (!paths.has(req)) return `missing required asset ${req}`;
+    }
+  }
   return null;
 }
 

@@ -14,7 +14,7 @@ import type {
 } from '../types.ts';
 import type { BuildStore } from './build-cache.ts';
 import { hasDtsFiles, isCompilerSourcePath, isValidBuildProviders, isValidGeneratedBindings, unsupportedDtsImports } from './paths.ts';
-import { analysisProfile, detectReachedCuiHud } from './providers.ts';
+import { buildProfile, detectProviderConflicts, detectReachedCuiHud, detectReachedGpuWebgl } from './providers.ts';
 import { tarTree, type Tree } from './tar.ts';
 import { wasmSections } from './wasm-sections.ts';
 
@@ -309,7 +309,7 @@ async function recipeDigest(fields: string[]): Promise<string> {
 }
 
 // Bump when this file changes how sources become an image or an object.
-const IMAGE_RECIPE = 'titan-playground-image/5';
+const IMAGE_RECIPE = 'titan-playground-image/6';
 const OBJECT_RECIPE = 'titan-playground-object/1';
 
 /**
@@ -855,8 +855,12 @@ export class Builder {
   }
 
   async emit(files: Files): Promise<Emit> {
+    const conflicts = detectProviderConflicts(files, 'reached');
+    if (conflicts.length > 0) {
+      return { files: {}, units: [], entry: '', providers: [], diagnostics: conflicts };
+    }
     const sources = compilerSources(files);
-    const profile = analysisProfile(files);
+    const profile = buildProfile(files);
     const compiler = await this.compilerFor(profile);
     return compiler.emit_c(sources, await imageIdentity(this.version, sources, profile));
   }
@@ -872,8 +876,9 @@ export class Builder {
       if (options.isCancelled?.()) throw options.onCancelled ? options.onCancelled() : new ToolchainError('build cancelled');
     };
     checkCancelled();
+    if (detectProviderConflicts(files, 'reached').length > 0) return null;
     const sources = compilerSources(files);
-    const profile = analysisProfile(files);
+    const profile = buildProfile(files);
     const requiresDts = hasDtsFiles(sources);
     const identity = await imageIdentity(this.version, sources, profile);
     checkCancelled();
@@ -911,11 +916,13 @@ export class Builder {
       onStage(stage, 'end', ms);
       return [value, ms];
     };
+    const conflicts = detectProviderConflicts(files, 'reached');
+    if (conflicts.length > 0) throw new DiagnosticsError(conflicts);
     const cached = await this.cachedBuild(files, options);
     if (cached) return cached;
     checkCancelled();
     const sources = compilerSources(files);
-    const profile = analysisProfile(files);
+    const profile = buildProfile(files);
     const identity = await imageIdentity(this.version, sources, profile);
     const compiler = await this.compilerFor(profile);
     checkCancelled();
@@ -1013,6 +1020,7 @@ export class Builder {
     });
     checkCancelled();
     const cuiHud = linkPlan.extraIds.includes('cui') && detectReachedCuiHud(files, emit.units);
+    const gpuWebgl = linkPlan.extraIds.includes('gpu') && detectReachedGpuWebgl(files, emit.units);
     const build: Build = {
       image,
       sections: wasmSections(image.wasm),
@@ -1021,8 +1029,8 @@ export class Builder {
       ...(generatedBindings !== null ? { generatedBindings } : {}),
       ...(linkPlan.extraIds.length > 0 ? { providers: linkPlan.extraIds } : {}),
       ...(cuiHud ? { cuiHud: true } : {}),
+      ...(gpuWebgl ? { gpuWebgl: true } : {}),
     };
-    checkCancelled();
     await this.store?.putBuild(identity, { units: emit.units, build });
     checkCancelled();
     this.last = { identity, units: emit.units, build };

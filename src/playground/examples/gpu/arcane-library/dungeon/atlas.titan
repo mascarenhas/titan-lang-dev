@@ -1,0 +1,168 @@
+--- The sprite atlas: every sprite's rectangle and pivot, and its GPU textures.
+--
+-- The atlas travels as palette indices (`dungeon.atlas_data`, made by tools/pack_atlas.py). The
+-- GPU expands them: one pass draws the full-resolution premultiplied RGBA level from an 8-bit
+-- index texture and a 256 x 1 palette texture, two more passes box-filter it to 1/2 and 1/4
+-- (a hand-made mip chain: `gpu` v1 has no mipmaps), and the renderer samples the level that
+-- matches the zoom. Textures are premultiplied: blend them with `gpu.BLEND_PREMULTIPLIED`.
+-- @module dungeon.atlas
+local gpu = import "gpu"
+local data = import "dungeon.atlas_data"
+local inflate = import "dungeon.inflate"
+
+--- One sprite: its rectangle in the atlas (level-0 pixels), the offset of its top-left corner
+-- from its pivot, and its texture coordinates (v = 0 at the atlas's first row).
+record Sprite
+  const x: integer
+  const y: integer
+  const w: integer
+  const h: integer
+  const ox: integer
+  const oy: integer
+  const u0: float
+  const v0: float
+  const u1: float
+  const v1: float
+end
+
+--- All sprites, by id (1-based) and by name.
+record Catalog
+  const sprites: const {Sprite}
+  local const ids: {string: integer}
+end
+
+--- The atlas's sprite table.
+function catalog(): Catalog
+  const sprites: {Sprite} = {}
+  const ids: {string: integer} = {}
+  const fw, fh = data.WIDTH * 1.0, data.HEIGHT * 1.0
+  for i = 1, #data.NAMES do
+    const r = (i - 1) * 6
+    const x, y, w, h = data.RECTS[r + 1], data.RECTS[r + 2], data.RECTS[r + 3], data.RECTS[r + 4]
+    sprites[i] = Sprite { x = x, y = y, w = w, h = h, ox = data.RECTS[r + 5], oy = data.RECTS[r + 6],
+                          u0 = x / fw, v0 = y / fh, u1 = (x + w) / fw, v1 = (y + h) / fh }
+    ids[data.NAMES[i]] = i
+  end
+  return Catalog { sprites = sprites as const {Sprite}, ids = ids }
+end
+
+--- The id of sprite `name`; raises when the atlas has no such sprite.
+function Catalog:id(name: string): integer
+  const id? = self.ids[name]
+  if id == nil then raise "dungeon.atlas: no sprite named " .. name end
+  return id
+end
+
+--- Sprite `id`.
+function Catalog:sprite(id: integer): Sprite
+  return self.sprites[id]
+end
+
+--- The decoded atlas on the CPU: palette indices (one byte per pixel, rows from the top) and
+-- the 256-entry premultiplied RGBA palette. Kept, so that a restored context can upload again
+-- without inflating again.
+record Pixels
+  const indices: string
+  const palette: string
+  const width: integer
+  const height: integer
+end
+
+--- Inflates the embedded atlas.
+function decode(): Pixels
+  const blob = inflate.base64_chunks(data.DATA)
+  const indices = inflate.inflate(blob, data.WIDTH * data.HEIGHT)
+  return Pixels { indices = indices, palette = inflate.base64(data.PALETTE), width = data.WIDTH,
+                  height = data.HEIGHT }
+end
+
+local const FULLSCREEN_VS: string = [[
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+]]
+
+local const EXPAND_FS: string = [[
+uniform sampler2D u_index;
+uniform sampler2D u_palette;
+out vec4 frag;
+void main() {
+  int i = int(texelFetch(u_index, ivec2(gl_FragCoord.xy), 0).r * 255.0 + 0.5);
+  frag = texelFetch(u_palette, ivec2(i, 0), 0);
+}
+]]
+
+local const HALVE_FS: string = [[
+uniform sampler2D u_source;
+out vec4 frag;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy) * 2;
+  frag = 0.25 * (texelFetch(u_source, p, 0) + texelFetch(u_source, p + ivec2(1, 0), 0)
+               + texelFetch(u_source, p + ivec2(0, 1), 0) + texelFetch(u_source, p + ivec2(1, 1), 0));
+}
+]]
+
+--- The atlas on one device: level 1 is full resolution, 2 is half, 3 is a quarter. Sprite
+-- texture coordinates are the same on every level.
+record Textures
+  const levels: const {gpu.Texture}
+  local closed: boolean
+end
+
+--- How many levels `upload` makes.
+const LEVELS: integer = 3
+
+-- Draws a full-screen triangle with `pipeline` into a new plain `width` x `height` texture,
+-- reading `inputs` through `sampler`.
+local function render_level(dev: gpu.Device, pipeline: gpu.Pipeline, inputs: {gpu.Texture}, sampler: gpu.Sampler,
+                            width: integer, height: integer): gpu.Texture
+  const tex = dev:create_texture(width, height)
+  local ok = false
+  defer if not ok then tex:close() end
+  const target = dev:create_target(tex, false, false)
+  defer target:close()
+  dev:pass(target, function (pass: gpu.Pass)
+    pass:set_pipeline(pipeline)
+    for i = 1, #inputs do pass:set_texture(i - 1, inputs[i], sampler) end
+    pass:draw(0, 3)
+  end)
+  ok = true
+  return tex
+end
+
+--- Uploads `pixels` and builds the level chain on `dev` (four passes, no CPU expansion).
+function upload(dev: gpu.Device, pixels: Pixels): Textures
+  const w, h = pixels.width, pixels.height
+  const sampler = dev:create_sampler(gpu.FILTER_NEAREST, gpu.WRAP_CLAMP, gpu.WRAP_CLAMP)
+  defer sampler:close()
+  const index = dev:create_texture(w, h, pixels.indices, gpu.FORMAT_R8)
+  defer index:close()
+  const palette = dev:create_texture(256, 1, pixels.palette, gpu.FORMAT_RGBA8)
+  defer palette:close()
+  const expand_shader = dev:create_shader(FULLSCREEN_VS, EXPAND_FS)
+  defer expand_shader:close()
+  const expand = dev:create_pipeline { shader = expand_shader, samplers = { "u_index", "u_palette" } }
+  defer expand:close()
+  const halve_shader = dev:create_shader(FULLSCREEN_VS, HALVE_FS)
+  defer halve_shader:close()
+  const halve = dev:create_pipeline { shader = halve_shader, samplers = { "u_source" } }
+  defer halve:close()
+  const levels: {gpu.Texture} = {}
+  local ok = false
+  defer if not ok then
+    for i = 1, #levels do levels[i]:close() end
+  end
+  levels[1] = render_level(dev, expand, { index, palette }, sampler, w, h)
+  levels[2] = render_level(dev, halve, { levels[1] }, sampler, w // 2, h // 2)
+  levels[3] = render_level(dev, halve, { levels[2] }, sampler, w // 4, h // 4)
+  ok = true
+  return Textures { levels = levels as const {gpu.Texture}, closed = false }
+end
+
+--- Idempotent.
+function Textures:close()
+  if self.closed then return end
+  self.closed = true
+  for i = 1, #self.levels do self.levels[i]:close() end
+end

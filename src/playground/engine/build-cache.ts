@@ -104,6 +104,7 @@ function isValidStoredBuild(value: unknown, version: string): value is StoredBui
   }
   if (!isValidBuildProviders(build.providers)) return false;
   if (build.cuiHud !== undefined && typeof build.cuiHud !== 'boolean') return false;
+  if (build.gpuWebgl !== undefined && typeof build.gpuWebgl !== 'boolean') return false;
   return true;
 }
 

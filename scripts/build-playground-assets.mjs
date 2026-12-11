@@ -1234,7 +1234,14 @@ const CUI_NOTICE_FILES = [
   ['vendor/cui/assets/fonts/LICENSE-Lucide.txt', 'cui-LICENSE-Lucide.txt'],
   ['vendor/cui/third_party/LICENSE-Unicode.txt', 'cui-LICENSE-Unicode.txt'],
 ];
+const GPU_BINDING_FILES = [
+  ['gpu-webgl.bindings.mjs', 'providers/gpu/gpu-webgl.bindings.mjs'],
+];
+const GPU_NOTICE_FILES = [
+  ['LICENSE', 'titan-gpu-LICENSE.txt'],
+];
 const ALLOWED_CUI_REPO = 'mascarenhas/titan-cui';
+const ALLOWED_GPU_REPO = 'mascarenhas/titan-gpu';
 const HEX40 = /^[0-9a-f]{40}$/;
 
 function verifyCleanCuiCheckout(cuiDir, expectedSha) {
@@ -1251,6 +1258,23 @@ function verifyCleanCuiCheckout(cuiDir, expectedSha) {
   const dirty = execFileSync('git', ['-C', cuiDir, 'status', '--porcelain', '--', ...tracked], { encoding: 'utf8' }).trim();
   if (dirty) {
     fail(`--cui-dir ${cuiDir} has uncommitted tracked provider changes:\n${dirty}`);
+  }
+}
+
+function verifyCleanGpuCheckout(gpuDir, expectedSha) {
+  let head;
+  try {
+    head = execFileSync('git', ['-C', gpuDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  } catch (error) {
+    fail(`--gpu-dir ${gpuDir} is not a readable git checkout: ${error.message}`);
+  }
+  if (head !== expectedSha) {
+    fail(`--gpu-dir ${gpuDir} HEAD is ${head}, expected --gpu-revision ${expectedSha}`);
+  }
+  const tracked = ['src/gpu', 'web/gpu-webgl.d.ts', 'web/gpu-webgl.bindings.mjs', ':(glob)LICENSE*'];
+  const dirty = execFileSync('git', ['-C', gpuDir, 'status', '--porcelain', '--', ...tracked], { encoding: 'utf8' }).trim();
+  if (dirty) {
+    fail(`--gpu-dir ${gpuDir} has uncommitted tracked provider changes:\n${dirty}`);
   }
 }
 
@@ -1339,6 +1363,73 @@ async function probeToolchain(staging, assets, probeManifest) {
       if (lldCalls !== 0) fail(`negative link probe invoked wasm-ld ${lldCalls} time(s) instead of 0`);
     } finally {
       compiler.dispose();
+    }
+  }
+  if (probeManifest.providers?.gpu) {
+    const gpuDesc = probeManifest.providers.gpu;
+    const badHex = '0'.repeat(64);
+    let gpuDigestThrew = false;
+    try {
+      verifyEmittedProviders(
+        [{ name: 'gpu.a', archiveSha256: badHex }, { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 }],
+        toolchain.sdkArchiveSha256,
+        probeManifest,
+      );
+    } catch (error) {
+      gpuDigestThrew = error instanceof ToolchainError;
+    }
+    if (!gpuDigestThrew) fail('negative link-digest probe (wrong gpu.a digest) did not fail closed with ToolchainError');
+
+    // Positive pack-time gpu-only (gpu.math) probe: must link gpu.a alone (no cui.a) and NOT grant WebGL2.
+    const gpuCat = await loadProviderCatalog(assetSource, 'gpu');
+    const gpuOnlyCompiler = await openCompiler(assetSource, { providers: [gpuCat] });
+    try {
+      const builder = new Builder(gpuOnlyCompiler, 'pack-probe-gpu-only', null, probeManifest);
+      const mathProbeFiles = {
+        'main.titan': 'local gmath = import "gpu.math"\nfunction main(_args: {string}): integer\n  const v = gmath.vec3(1.0, 2.0, 3.0)\n  if v.x > 0.5 then return 0 end\n  return 1\nend\n',
+      };
+      lldCalls = 0;
+      const builtMath = await builder.build(mathProbeFiles, toolchain);
+      if (!builtMath.providers?.includes('gpu') || builtMath.providers.includes('cui') || builtMath.gpuWebgl === true) {
+        fail(`pack-time gpu.math probe produced unexpected providers=${JSON.stringify(builtMath.providers)} gpuWebgl=${String(builtMath.gpuWebgl)}`);
+      }
+      if (lldCalls !== 1) fail(`expected positive gpu.math probe to invoke wasm-ld once, observed ${lldCalls}`);
+      // Verify forged gpu archive handle is rejected before wasm-ld runs.
+      const authGpuHandle = await toolchain.loadProviderArchive('gpu');
+      if ('bytes' in authGpuHandle) fail('loadProviderArchive("gpu") leaked writable archive bytes');
+      const emittedMath = gpuOnlyCompiler.emit_c(mathProbeFiles, '0'.repeat(64));
+      lldCalls = 0;
+      let forgedThrew = false;
+      try {
+        await toolchain.link(new Uint8Array(0), [], emittedMath.providers, [
+          { id: 'gpu', name: 'gpu.a', sha256: gpuDesc.archiveSha256 },
+        ]);
+      } catch (error) {
+        forgedThrew = error instanceof ToolchainError && /not authenticated by this Toolchain/.test(error.message);
+      }
+      if (!forgedThrew || lldCalls !== 0) fail('negative forged gpu archive handle probe did not fail closed before lld');
+    } finally {
+      gpuOnlyCompiler.dispose();
+    }
+
+    // Positive pack-time cui+gpu probe when both providers are present: verifies [gpu.a, cui.a, titan.a] order + gpuWebgl=true.
+    if (probeManifest.providers?.cui) {
+      const cuiCat = await loadProviderCatalog(assetSource, 'cui');
+      const comboCompiler = await openCompiler(assetSource, { providers: [cuiCat, gpuCat] });
+      try {
+        const builder = new Builder(comboCompiler, 'pack-probe-cui-gpu', null, probeManifest);
+        const comboFiles = {
+          'main.titan': 'local cui = import "cui"\nlocal gcui = import "gpu.cui"\nfunction main(_args: {string}): integer\n  const _c = cui.rgb(0x112233)\n  local h: gcui.Host? = nil\n  if h == nil then return 0 end\n  return 1\nend\n',
+        };
+        lldCalls = 0;
+        const builtCombo = await builder.build(comboFiles, toolchain);
+        if (!builtCombo.providers || builtCombo.providers.join(',') !== 'gpu,cui' || builtCombo.gpuWebgl !== true) {
+          fail(`pack-time cui+gpu probe produced unexpected providers=${JSON.stringify(builtCombo.providers)} gpuWebgl=${String(builtCombo.gpuWebgl)}`);
+        }
+        if (lldCalls !== 1) fail(`expected positive cui+gpu probe to invoke wasm-ld once, observed ${lldCalls}`);
+      } finally {
+        comboCompiler.dispose();
+      }
     }
   }
 }
@@ -1531,6 +1622,7 @@ async function pack(options) {
     }).join('\n');
     add('licenses/cui-NOTICES.txt', 2, text.encode(cuiNoticesText));
     providers = {
+      ...(providers ?? {}),
       cui: {
         id: 'cui',
         repo: cuiRepo,
@@ -1553,10 +1645,98 @@ async function pack(options) {
     };
   }
 
+  const gpuProviderDir = options['gpu-provider'] ? path.resolve(options['gpu-provider']) : null;
+  const gpuCheckoutDir = (options['gpu-dir'] ?? process.env.TITAN_GPU_DIR)
+    ? path.resolve(options['gpu-dir'] ?? process.env.TITAN_GPU_DIR)
+    : null;
+  if (gpuProviderDir || options['gpu-dir']) {
+    if (!gpuProviderDir || !gpuCheckoutDir) {
+      fail('--gpu-provider and --gpu-dir (or TITAN_GPU_DIR) must be provided together');
+    }
+    const gpuRepo = options['gpu-repo'] ?? sourcesJson.titanGpu?.repo ?? ALLOWED_GPU_REPO;
+    if (gpuRepo !== ALLOWED_GPU_REPO) fail(`unsupported --gpu-repo ${gpuRepo} (only ${ALLOWED_GPU_REPO} allowed)`);
+    const gpuRevision = options['gpu-revision'] ?? sourcesJson.titanGpu?.sha;
+    if (typeof gpuRevision !== 'string' || !HEX40.test(gpuRevision)) {
+      fail(`--gpu-revision must be a 40-hex lowercase commit SHA (got ${String(gpuRevision)})`);
+    }
+    const gpuVersion = sourcesJson.titanGpu?.version ?? '0.1.0';
+    verifyCleanGpuCheckout(gpuCheckoutDir, gpuRevision);
+    const gpuLockRaw = read(path.join(gpuProviderDir, 'gpu.lock.json'));
+    const gpuLockWrapper = JSON.parse(new TextDecoder().decode(gpuLockRaw));
+    if (!gpuLockWrapper || typeof gpuLockWrapper !== 'object' || Array.isArray(gpuLockWrapper) ||
+        !gpuLockWrapper.lock || typeof gpuLockWrapper.lock !== 'object' || Array.isArray(gpuLockWrapper.lock) ||
+        !gpuLockWrapper.catalog || typeof gpuLockWrapper.catalog !== 'object' || Array.isArray(gpuLockWrapper.catalog) ||
+        !gpuLockWrapper.archive || typeof gpuLockWrapper.archive !== 'object' || Array.isArray(gpuLockWrapper.archive)) {
+      fail('gpu.lock.json must contain non-optional lock, archive, and catalog objects');
+    }
+    const lock = gpuLockWrapper.lock;
+    if (lock.name !== 'gpu.a' || lock.build_profile !== 'validation' || lock.abi !== '2' || lock.series !== '0.6' ||
+        typeof lock.release !== 'string' || !lock.release ||
+        typeof lock.target_fingerprint_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(lock.target_fingerprint_sha256)) {
+      fail(`unexpected gpu.lock.json identity (${lock.name}/${lock.build_profile}/abi=${lock.abi}/series=${lock.series})`);
+    }
+    const gpuCatalogRaw = read(path.join(gpuProviderDir, 'gpu_catalog.bin'));
+    const gpuCatalogSha = sha256(gpuCatalogRaw);
+    if (gpuLockWrapper.catalog.path !== 'gpu_catalog.bin' || gpuLockWrapper.catalog.bytes !== gpuCatalogRaw.length) {
+      fail(`gpu_catalog.bin (${gpuCatalogRaw.length} B) does not match gpu.lock.json catalog metadata`);
+    }
+    if (gpuCatalogSha !== lock.catalog_sha256) {
+      fail(`gpu_catalog.bin (${gpuCatalogSha}) does not match gpu.lock.json (${lock.catalog_sha256})`);
+    }
+    const gpuArchiveGz = read(path.join(gpuProviderDir, 'gpu.a.gz'));
+    let gpuArchiveRaw;
+    try {
+      gpuArchiveRaw = new Uint8Array(zlib.gunzipSync(gpuArchiveGz, { maxOutputLength: MAX_DECODED_BYTES }));
+    } catch (error) {
+      fail(`cannot gunzip gpu.a.gz: ${error.message}`);
+    }
+    if (gpuLockWrapper.archive.path !== 'gpu.a.gz' || gpuLockWrapper.archive.encoding !== 'gzip' ||
+        gpuLockWrapper.archive.bytes !== gpuArchiveRaw.length) {
+      fail(`gpu.a.gz decoded (${gpuArchiveRaw.length} B) does not match gpu.lock.json archive metadata`);
+    }
+    const gpuArchiveSha = sha256(gpuArchiveRaw);
+    if (gpuArchiveSha !== lock.archive_sha256) {
+      fail(`gpu.a.gz decoded payload (${gpuArchiveSha}) does not match gpu.lock.json (${lock.archive_sha256})`);
+    }
+    add('providers/gpu/gpu.lock.json', 1, gpuLockRaw);
+    add('providers/gpu/gpu_catalog.bin', 1, gpuCatalogRaw);
+    add('providers/gpu/gpu.a', 2, gpuArchiveRaw);
+    for (const [srcName, assetPath] of GPU_BINDING_FILES) {
+      add(assetPath, 2, read(path.join(gpuCheckoutDir, 'web', srcName)));
+    }
+    const gpuNoticesText = GPU_NOTICE_FILES.map(([rel, label]) => {
+      const body = new TextDecoder().decode(read(path.join(gpuCheckoutDir, rel))).trimEnd();
+      return `${'='.repeat(78)}\n${label}\n${'='.repeat(78)}\n\n${body}\n`;
+    }).join('\n');
+    add('licenses/gpu-NOTICES.txt', 2, text.encode(gpuNoticesText));
+    providers = {
+      ...(providers ?? {}),
+      gpu: {
+        id: 'gpu',
+        repo: gpuRepo,
+        revision: gpuRevision,
+        version: gpuVersion,
+        archiveName: 'gpu.a',
+        lockPath: 'providers/gpu/gpu.lock.json',
+        catalogPath: 'providers/gpu/gpu_catalog.bin',
+        archivePath: 'providers/gpu/gpu.a',
+        archiveSha256: gpuArchiveSha,
+        catalogSha256: gpuCatalogSha,
+        bindings: {
+          webgl: 'providers/gpu/gpu-webgl.bindings.mjs',
+        },
+        noticesPath: 'licenses/gpu-NOTICES.txt',
+      },
+    };
+  }
+
   const baseVersion = options.version ?? sourcesJson.playground?.version;
   const versionId = options.preview ? `${baseVersion}-preview-${randomBytes(4).toString('hex')}` : baseVersion;
   if (!isValidVersionId(versionId)) fail(`invalid playground version ${JSON.stringify(versionId)}`);
-  for (const inputDir of [options['titan-bundle'], options['wasm-opt'], options['wasi-sdk'], cuiProviderDir, cuiCheckoutDir]) {
+  for (const inputDir of [
+    options['titan-bundle'], options['wasm-opt'], options['wasi-sdk'],
+    cuiProviderDir, cuiCheckoutDir, gpuProviderDir, gpuCheckoutDir,
+  ]) {
     if (inputDir && pathsOverlap(out, inputDir)) {
       fail(`--out (${out}) overlaps input path (${path.resolve(inputDir)})`);
     }
@@ -1692,6 +1872,8 @@ if (import.meta.main) {
       'titan-bundle': { type: 'string' }, 'titan-revision': { type: 'string' }, 'wasm-opt': { type: 'string' },
       'wasi-sdk': { type: 'string' }, 'cui-provider': { type: 'string' }, 'cui-dir': { type: 'string' },
       'cui-revision': { type: 'string' }, 'cui-repo': { type: 'string' },
+      'gpu-provider': { type: 'string' }, 'gpu-dir': { type: 'string' },
+      'gpu-revision': { type: 'string' }, 'gpu-repo': { type: 'string' },
       out: { type: 'string' }, version: { type: 'string' },
       preview: { type: 'boolean' }, 'site-manifest': { type: 'string' }, measure: { type: 'boolean' },
       dir: { type: 'string' }, port: { type: 'string' },

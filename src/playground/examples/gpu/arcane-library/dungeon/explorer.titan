@@ -1,0 +1,156 @@
+--- The explorer: continuous movement with wall sliding, eight facing directions, the ten-frame
+-- run cycle, click-to-walk routes and an optional patrol loop.
+-- @module dungeon.explorer
+local math = import "math"
+local map = import "dungeon.map"
+
+--- Tiles per second.
+const SPEED: float = 2.7
+--- Collision radius, tiles.
+const RADIUS: float = 0.22
+--- Run-cycle frames per tile walked.
+local const FRAMES_PER_TILE: float = 10.0 / 1.65
+
+record Explorer
+  --- Position (world tiles).
+  x: float
+  y: float
+  --- Facing: the Kenney sprite direction 0 .. 7.
+  dir: integer
+  --- Run-cycle phase in frames [0, 10).
+  phase: float
+  --- Moved during the last update.
+  moving: boolean
+  --- Walking toward these points (x, y pairs), first first.
+  local route: {float}
+  local route_at: integer
+  --- Patrol: walk the level's patrol loop when idle.
+  patrol: boolean
+  local patrol_next: integer
+  local stuck: float
+  --- Tiles walked in total.
+  walked: float
+end
+
+function new(x: float, y: float): Explorer
+  return Explorer { x = x, y = y, dir = 3, phase = 0.0, moving = false, route = {}, route_at = 1, patrol = false,
+                    patrol_next = 1, stuck = 0.0, walked = 0.0 }
+end
+
+--- The sprite name of the current frame.
+function Explorer:frame_name(): string
+  if not self.moving then return "Male_" .. self.dir .. "_Idle0" end
+  return "Male_" .. self.dir .. "_Run" .. (math.tointeger(math.floor(self.phase)) or 0)
+end
+
+--- Whether a route is being walked.
+function Explorer:has_route(): boolean
+  return self.route_at <= #self.route
+end
+
+--- The remaining route (x, y pairs), for the overlay.
+function Explorer:route_points(): ({float}, integer)
+  return self.route, self.route_at
+end
+
+--- Forgets the current route.
+function Explorer:stop()
+  self.route = {}
+  self.route_at = 1
+end
+
+local function cell(v: float): integer
+  return math.tointeger(math.floor(v + 0.5)) or 0
+end
+
+--- Walks to ground point (x, y) along a route; false when it cannot be reached.
+function Explorer:walk_to(world: map.World, x: float, y: float): boolean
+  const tx, ty = cell(x), cell(y)
+  const r? = world:route(cell(self.x), cell(self.y), tx, ty)
+  if r == nil then return false end
+  -- End exactly where asked (inside the target cell), not at its center.
+  if #r >= 2 then
+    r[#r - 1] = math.max(tx - 0.3, math.min(tx + 0.3, x))
+    r[#r] = math.max(ty - 0.3, math.min(ty + 0.3, y))
+  else
+    r[1] = math.max(tx - 0.3, math.min(tx + 0.3, x))
+    r[2] = math.max(ty - 0.3, math.min(ty + 0.3, y))
+  end
+  self.route = r
+  self.route_at = 1
+  self.stuck = 0.0
+  return true
+end
+
+-- Facing for a world-space direction: the eight sprites face along the world axes and diagonals
+-- (2 = +x, 3 = +x+y, 4 = +y, ... 0 = -y).
+local function facing(vx: float, vy: float): integer
+  const a = math.atan(vy, vx)
+  const k = math.tointeger(math.floor(a / (math.pi / 4.0) + 0.5)) or 0
+  return (k + 2) % 8
+end
+
+-- Moves by (dx, dy) with sliding along walls; returns the distance moved.
+local function Explorer:slide(world: map.World, dx: float, dy: float): float
+  const x0, y0 = self.x, self.y
+  if not world:collides(self.x + dx, self.y + dy, RADIUS) then
+    self.x, self.y = self.x + dx, self.y + dy
+  else
+    if dx ~= 0.0 and not world:collides(self.x + dx, self.y, RADIUS) then self.x = self.x + dx end
+    if dy ~= 0.0 and not world:collides(self.x, self.y + dy, RADIUS) then self.y = self.y + dy end
+  end
+  const mx, my = self.x - x0, self.y - y0
+  return math.sqrt(mx * mx + my * my)
+end
+
+--- Advances by `dt` seconds. (`sx`, `sy`) is the keyboard's direction in screen terms (x right,
+-- y down; zero when no key is held): keys take over from any route and from the patrol.
+function Explorer:update(world: map.World, dt: float, sx: float, sy: float)
+  local vx, vy = 0.0, 0.0
+  if sx ~= 0.0 or sy ~= 0.0 then
+    self:stop()
+    self.patrol = false
+    -- Screen right is world (1, -1), screen down is world (1, 1).
+    vx, vy = sx + sy, sy - sx
+  else
+    if not self:has_route() and self.patrol and #world.patrol >= 2 then
+      const n = #world.patrol // 2
+      if self.patrol_next > n then self.patrol_next = 1 end
+      const i = self.patrol_next
+      self.patrol_next = i + 1
+      self:walk_to(world, world.patrol[2 * i - 1], world.patrol[2 * i])
+    end
+    if self:has_route() then
+      const tx, ty = self.route[self.route_at], self.route[self.route_at + 1]
+      const ex, ey = tx - self.x, ty - self.y
+      const d = math.sqrt(ex * ex + ey * ey)
+      if d < 0.06 then
+        self.route_at = self.route_at + 2
+      else
+        vx, vy = ex, ey
+      end
+    end
+  end
+  const len = math.sqrt(vx * vx + vy * vy)
+  if len < 1.0e-6 then
+    self.moving = false
+    return
+  end
+  local step = SPEED * dt
+  if self:has_route() then
+    const tx, ty = self.route[self.route_at], self.route[self.route_at + 1]
+    const ex, ey = tx - self.x, ty - self.y
+    step = math.min(step, math.sqrt(ex * ex + ey * ey))
+  end
+  self.dir = facing(vx, vy)
+  const moved = self:slide(world, vx / len * step, vy / len * step)
+  self.moving = moved > 1.0e-4
+  if self.moving then
+    self.phase = math.fmod(self.phase + moved * FRAMES_PER_TILE, 10.0)
+    self.walked = self.walked + moved
+    self.stuck = 0.0
+  elseif self:has_route() then
+    self.stuck = self.stuck + dt
+    if self.stuck > 0.4 then self:stop() end
+  end
+end

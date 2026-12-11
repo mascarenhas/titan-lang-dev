@@ -19,8 +19,12 @@ const ASSET_PATH = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const ALLOWED_CUI_REPO = 'mascarenhas/titan-cui';
-
-/** Computes the dev-safe cache bucket & IndexedDB scope for a validated manifest (Addendum A4). */
+const ALLOWED_GPU_REPO = 'mascarenhas/titan-gpu';
+const ALLOWED_BINDING_KEYS: Record<'cui' | 'gpu', Record<string, true>> = {
+  cui: { base: true, panel: true, webgl: true, hud: true },
+  gpu: { webgl: true },
+};
+/** Computes the dev-safe cache bucket & IndexedDB scope for a validated manifest (Addendum A4, B6.4). */
 export function manifestCacheScope(manifest: PlaygroundManifest): string {
   const parts = [manifest.version, manifest.titanRevision.slice(0, 12)];
   if (manifest.sdkArchiveSha256) parts.push(manifest.sdkArchiveSha256.slice(0, 8));
@@ -29,6 +33,10 @@ export function manifestCacheScope(manifest: PlaygroundManifest): string {
   const cui = manifest.providers?.cui;
   if (cui) {
     parts.push(cui.revision.slice(0, 12), cui.catalogSha256.slice(0, 8), cui.archiveSha256.slice(0, 8));
+  }
+  const gpu = manifest.providers?.gpu;
+  if (gpu) {
+    parts.push('gpu', gpu.revision.slice(0, 12), gpu.catalogSha256.slice(0, 8), gpu.archiveSha256.slice(0, 8));
   }
   return parts.join(':');
 }
@@ -97,54 +105,74 @@ export function validateManifestStructure(manifest: unknown): asserts manifest i
       throw new Error('playground manifest with sdkStorageWorkerSha256 must declare tier-2 identity titan-storage-relay-worker.mjs');
     }
   }
+  if (byPath.has('providers/gpu/gpu-capture.bindings.mjs')) {
+    throw new Error('playground manifest must not include providers/gpu/gpu-capture.bindings.mjs');
+  }
   if (candidate.providers !== undefined) {
     if (!candidate.providers || typeof candidate.providers !== 'object' || Array.isArray(candidate.providers)) {
       throw new Error('playground manifest providers must be an object');
     }
     for (const [id, rawDesc] of Object.entries(candidate.providers as Record<string, unknown>)) {
-      if (id !== 'cui') throw new Error(`unsupported playground provider ${JSON.stringify(id)}`);
+      if (id !== 'cui' && id !== 'gpu') throw new Error(`unsupported playground provider ${JSON.stringify(id)}`);
       if (!rawDesc || typeof rawDesc !== 'object' || Array.isArray(rawDesc)) {
         throw new Error(`playground provider ${id} descriptor must be an object`);
       }
       const desc = rawDesc as Partial<PlaygroundProviderDescriptor>;
-      if (desc.id !== 'cui' || desc.repo !== ALLOWED_CUI_REPO || desc.archiveName !== 'cui.a') {
-        throw new Error('playground provider cui has invalid identity or repository');
+      const expectedRepo = id === 'cui' ? ALLOWED_CUI_REPO : ALLOWED_GPU_REPO;
+      const expectedArchive = `${id}.a`;
+      if (desc.id !== id || desc.repo !== expectedRepo || desc.archiveName !== expectedArchive) {
+        throw new Error(`playground provider ${id} has invalid identity or repository`);
       }
       if (typeof desc.revision !== 'string' || !HEX40.test(desc.revision)) {
-        throw new Error('playground provider cui revision must be a 40-hex lowercase commit SHA');
+        throw new Error(`playground provider ${id} revision must be a 40-hex lowercase commit SHA`);
       }
       if (typeof desc.version !== 'string' || !desc.version || desc.version.length > 64) {
-        throw new Error('playground provider cui version is invalid');
+        throw new Error(`playground provider ${id} version is invalid`);
       }
       if (typeof desc.archiveSha256 !== 'string' || !HEX64.test(desc.archiveSha256) ||
           typeof desc.catalogSha256 !== 'string' || !HEX64.test(desc.catalogSha256)) {
-        throw new Error('playground provider cui digests must be 64-hex lowercase SHA-256');
+        throw new Error(`playground provider ${id} digests must be 64-hex lowercase SHA-256`);
       }
-      if (!desc.bindings || typeof desc.bindings !== 'object') {
-        throw new Error('playground provider cui bindings map is missing');
+      if (!desc.bindings || typeof desc.bindings !== 'object' || Array.isArray(desc.bindings)) {
+        throw new Error(`playground provider ${id} bindings map is missing`);
       }
-      const expectedRows: ReadonlyArray<readonly [unknown, 1 | 2, 'identity' | 'gzip', string]> = [
-        [desc.lockPath, 1, 'identity', 'providers/cui/cui.lock.json'],
-        [desc.catalogPath, 1, 'gzip', 'providers/cui/cui_catalog.bin'],
-        [desc.archivePath, 2, 'gzip', 'providers/cui/cui.a'],
-        [desc.bindings.base, 2, 'identity', 'providers/cui/cui.bindings.mjs'],
-        [desc.bindings.panel, 2, 'identity', 'providers/cui/cui-panel.bindings.mjs'],
-        [desc.bindings.webgl, 2, 'identity', 'providers/cui/cui-webgl.bindings.mjs'],
-        [desc.bindings.hud, 2, 'identity', 'providers/cui/cui-hud.bindings.mjs'],
-        [desc.noticesPath, 2, 'identity', 'licenses/cui-NOTICES.txt'],
-      ];
+      const rawBindings = desc.bindings as Record<string, unknown>;
+      const allowedKeys = ALLOWED_BINDING_KEYS[id];
+      for (const key of Object.keys(rawBindings)) {
+        if (!Object.hasOwn(allowedKeys, key)) {
+          throw new Error(`playground provider ${id} declares unexpected binding key ${JSON.stringify(key)}`);
+        }
+      }
+      const expectedRows: ReadonlyArray<readonly [unknown, 1 | 2, 'identity' | 'gzip', string]> = id === 'cui'
+        ? [
+          [desc.lockPath, 1, 'identity', 'providers/cui/cui.lock.json'],
+          [desc.catalogPath, 1, 'gzip', 'providers/cui/cui_catalog.bin'],
+          [desc.archivePath, 2, 'gzip', 'providers/cui/cui.a'],
+          [rawBindings.base, 2, 'identity', 'providers/cui/cui.bindings.mjs'],
+          [rawBindings.panel, 2, 'identity', 'providers/cui/cui-panel.bindings.mjs'],
+          [rawBindings.webgl, 2, 'identity', 'providers/cui/cui-webgl.bindings.mjs'],
+          [rawBindings.hud, 2, 'identity', 'providers/cui/cui-hud.bindings.mjs'],
+          [desc.noticesPath, 2, 'identity', 'licenses/cui-NOTICES.txt'],
+        ]
+        : [
+          [desc.lockPath, 1, 'identity', 'providers/gpu/gpu.lock.json'],
+          [desc.catalogPath, 1, 'gzip', 'providers/gpu/gpu_catalog.bin'],
+          [desc.archivePath, 2, 'gzip', 'providers/gpu/gpu.a'],
+          [rawBindings.webgl, 2, 'identity', 'providers/gpu/gpu-webgl.bindings.mjs'],
+          [desc.noticesPath, 2, 'identity', 'licenses/gpu-NOTICES.txt'],
+        ];
       for (const [assetPath, tier, encoding, expectedPath] of expectedRows) {
         if (assetPath !== expectedPath) {
-          throw new Error(`playground provider cui expected path ${expectedPath}, got ${String(assetPath)}`);
+          throw new Error(`playground provider ${id} expected path ${expectedPath}, got ${String(assetPath)}`);
         }
         const row = byPath.get(expectedPath);
-        if (!row) throw new Error(`playground provider cui asset ${expectedPath} is missing from manifest.assets`);
+        if (!row) throw new Error(`playground provider ${id} asset ${expectedPath} is missing from manifest.assets`);
         if (row.tier !== tier || row.encoding !== encoding) {
-          throw new Error(`playground provider cui asset ${expectedPath} must have tier ${tier} and encoding ${encoding}`);
+          throw new Error(`playground provider ${id} asset ${expectedPath} must have tier ${tier} and encoding ${encoding}`);
         }
       }
       if (typeof candidate.sdkArchiveSha256 !== 'string' || !HEX64.test(candidate.sdkArchiveSha256)) {
-        throw new Error('playground manifest with providers.cui must declare sdkArchiveSha256');
+        throw new Error(`playground manifest with providers.${id} must declare sdkArchiveSha256`);
       }
     }
   }

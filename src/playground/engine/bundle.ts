@@ -20,6 +20,10 @@ export interface BundleCuiBindings {
   hud?: Uint8Array;
 }
 
+export interface BundleGpuBindings {
+  webgl: Uint8Array;
+}
+
 export interface BundleSources {
   /** Verified vendored Three files; every project with bindings.js ships them. */
   three(): Promise<{ module: Uint8Array; core: Uint8Array; license: Uint8Array }>;
@@ -31,13 +35,17 @@ export interface BundleSources {
   cuiBindings?(options: { includeHud: boolean }): Promise<BundleCuiBindings>;
   /** Verified CUI third-party notices; fetched lazily ONLY when the build links `cui.a`. */
   cuiNotices?(): Promise<Uint8Array>;
+  /** Verified GPU WebGL2 bindings; fetched lazily ONLY when the build reaches `gpu` / `gpu.cui`. */
+  gpuBindings?(): Promise<BundleGpuBindings>;
+  /** Verified GPU third-party notices; fetched lazily ONLY when the build links `gpu.a`. */
+  gpuNotices?(): Promise<Uint8Array>;
 }
 
 export interface BundleOptions {
   providers?: readonly ProviderId[];
   cuiHud?: boolean;
+  gpuWebgl?: boolean;
 }
-
 const FIXTURE = /["']\/play\/data\/([A-Za-z0-9._-]+)["']/g;
 const ZIP_TIME = new Date('2026-01-01T00:00:00Z');
 const ISOLATION_HEADERS = '/*\n  Cross-Origin-Opener-Policy: same-origin\n  Cross-Origin-Embedder-Policy: require-corp\n';
@@ -49,6 +57,7 @@ function hostPage(
   hasProcess: boolean,
   hasCui: boolean,
   hasCuiHud: boolean,
+  hasGpuWebgl: boolean,
   useBundleStorage: boolean,
 ): string {
   const importMap = needsThree ?
@@ -64,22 +73,38 @@ function hostPage(
     : '';
   const runArgs = useBundleStorage && project.bundleStorage ? JSON.stringify(project.bundleStorage.args) : '[]';
   const isInteractive = hasCui || project.previewMode !== 'console' || hasCustomBindings;
-  const needsBindingsHelper = hasCui || hasCustomBindings || hasGeneratedBindings;
+  const hasProviderBindings = hasCui || hasGpuWebgl;
+  const needsBindingsHelper = hasProviderBindings || hasCustomBindings || hasGeneratedBindings;
   const helperScript = needsBindingsHelper
     ? `\n${bindingsContractSource.replace(/^export function resolveHostBindings/m, 'function resolveHostBindings').trim()}\n`
     : '';
   const genLoad = hasGeneratedBindings ? 'await import("./generated.bindings.mjs")' : 'null';
   const customLoad = hasCustomBindings ? 'await import("./bindings.js")' : 'null';
-  const cuiLoadSetup = hasCui ? `const providerMods = [
-  await import("./cui/cui.bindings.mjs"),
-  await import("./cui/cui-panel.bindings.mjs"),
-];
-if (typeof globalThis.WebGL2RenderingContext === "function") {
-  providerMods.push(await import("./cui/cui-webgl.bindings.mjs"));
-}${hasCuiHud ? `\nproviderMods.push(await import("./cui/cui-hud.bindings.mjs"));` : ''}
-const providerRoots = { canvas, textarea${hasCuiHud ? ', hudtarget: hudTarget' : ''} };` : '';
+  const providerLoadLines: string[] = [];
+  if (hasProviderBindings) {
+    providerLoadLines.push('const providerMods = [];');
+    if (hasCui) {
+      providerLoadLines.push('providerMods.push(await import("./cui/cui.bindings.mjs"));');
+      providerLoadLines.push('providerMods.push(await import("./cui/cui-panel.bindings.mjs"));');
+      providerLoadLines.push('if (typeof globalThis.WebGL2RenderingContext === "function") {');
+      providerLoadLines.push('  providerMods.push(await import("./cui/cui-webgl.bindings.mjs"));');
+      providerLoadLines.push('}');
+      if (hasCuiHud) providerLoadLines.push('providerMods.push(await import("./cui/cui-hud.bindings.mjs"));');
+    }
+    if (hasGpuWebgl) {
+      providerLoadLines.push('if (typeof globalThis.WebGL2RenderingContext === "function") {');
+      providerLoadLines.push('  providerMods.push(await import("./gpu/gpu-webgl.bindings.mjs"));');
+      providerLoadLines.push('}');
+    }
+    providerLoadLines.push(
+      hasCui
+        ? `const providerRoots = { canvas, textarea${hasCuiHud ? ', hudtarget: hudTarget' : ''} };`
+        : 'const providerRoots = {};',
+    );
+  }
+  const providerLoadSetup = providerLoadLines.join('\n  ');
   const bindingsSetup = needsBindingsHelper
-    ? `${cuiLoadSetup}${cuiLoadSetup ? '\n  ' : ''}const { bindings, reflection } = resolveHostBindings(${genLoad}, ${customLoad}, host${hasCui ? ', providerMods, providerRoots' : ''});`
+    ? `${providerLoadSetup}${providerLoadSetup ? '\n  ' : ''}const { bindings, reflection } = resolveHostBindings(${genLoad}, ${customLoad}, host${hasProviderBindings ? ', providerMods, providerRoots' : ''});`
     : `const bindings = {};\n  const reflection = undefined;`;
   const cuiStyles = hasCui ? `\nhtml, body { height: 100%; overflow: hidden; }
 #stage { position: relative; width: 100%; height: 100%; padding: 0; gap: 0; overflow: hidden; }
@@ -193,9 +218,19 @@ export async function buildBundle(
   const hasGeneratedBindings = Boolean(generatedBindings?.combined);
   const hasCui = options.providers?.includes('cui') === true;
   const hasCuiHud = hasCui && options.cuiHud === true;
+  const hasGpu = options.providers?.includes('gpu') === true;
+  const hasGpuWebgl = hasGpu && options.gpuWebgl === true;
   const useBundleStorage = Boolean(project.bundleStorage) && image.capabilities?.storage === 'sql';
   const needsThree = hasCustomBindings || (generatedBindings?.imports.includes('three') ?? false);
   const hasProcess = image.capabilities?.process === true;
+
+  const appendNotice = (base: Uint8Array, extra: Uint8Array): Uint8Array => {
+    const combined = new Uint8Array(base.length + 1 + extra.length);
+    combined.set(base, 0);
+    combined[base.length] = 10;
+    combined.set(extra, base.length + 1);
+    return combined;
+  };
 
   let noticesBytes = await sources.notices();
   let cuiBindings: BundleCuiBindings | null = null;
@@ -208,16 +243,27 @@ export async function buildBundle(
       sources.cuiNotices(),
     ]);
     cuiBindings = loadedCui;
-    const combined = new Uint8Array(noticesBytes.length + 1 + cuiNotices.length);
-    combined.set(noticesBytes, 0);
-    combined[noticesBytes.length] = 10;
-    combined.set(cuiNotices, noticesBytes.length + 1);
-    noticesBytes = combined;
+    noticesBytes = appendNotice(noticesBytes, cuiNotices);
+  }
+  let gpuBindings: BundleGpuBindings | null = null;
+  if (hasGpu) {
+    if (!sources.gpuNotices) {
+      throw new Error('GPU bundle export requires gpuNotices source.');
+    }
+    if (hasGpuWebgl && !sources.gpuBindings) {
+      throw new Error('GPU bundle export requires gpuBindings source.');
+    }
+    const [loadedGpu, gpuNotices] = await Promise.all([
+      hasGpuWebgl ? sources.gpuBindings!() : Promise.resolve(null),
+      sources.gpuNotices(),
+    ]);
+    gpuBindings = loadedGpu;
+    noticesBytes = appendNotice(noticesBytes, gpuNotices);
   }
 
   const files: Zippable = {
     'index.html': utf8.encode(hostPage(
-      project, hasCustomBindings, hasGeneratedBindings, needsThree, hasProcess, hasCui, hasCuiHud, useBundleStorage,
+      project, hasCustomBindings, hasGeneratedBindings, needsThree, hasProcess, hasCui, hasCuiHud, hasGpuWebgl, useBundleStorage,
     )),
     'app.mjs': utf8.encode(image.mjs),
     // Already compressed or high-entropy payloads are stored.
@@ -238,6 +284,11 @@ export async function buildBundle(
     };
     if (hasCuiHud && cuiBindings.hud) cuiDir['cui-hud.bindings.mjs'] = cuiBindings.hud;
     files.cui = cuiDir;
+  }
+  if (hasGpuWebgl && gpuBindings) {
+    files.gpu = {
+      'gpu-webgl.bindings.mjs': gpuBindings.webgl,
+    };
   }
   if (hasProcess) {
     files['virtual-process-policy.js'] = utf8.encode(virtualProcessPolicySource);
