@@ -67,8 +67,6 @@ jobs:
       - name: Check the R2 uploader against a fake bucket (no network)
         run: node scripts/upload-r2.check.mjs
 
-      - name: Check multi-provider closure, shadowing, and grants (no network)
-        run: node scripts/multi-provider.check.mjs
       # Read the pinned Titan, titan-cui, titan-gpu commits, and playground bundle version from sources.json.
       - &pin-titan
         name: Read the pinned Titan, titan-cui, titan-gpu revisions, and playground version
@@ -158,6 +156,10 @@ jobs:
       - name: Install dependencies
         if: env.PLAYGROUND_VERIFY == 'true'
         run: npm ci
+
+      - name: Check multi-provider closure, shadowing, and grants (no network)
+        if: env.PLAYGROUND_VERIFY == 'true'
+        run: node scripts/multi-provider.check.mjs
 
       - name: Checkout titan-cui at the pinned revision (examples sync check)
         if: env.PLAYGROUND_VERIFY == 'true'
@@ -443,6 +445,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Check multi-provider closure, shadowing, and grants (no network)
+        run: node scripts/multi-provider.check.mjs
 
       - name: Stage the playground version
         run: |
