@@ -17,6 +17,7 @@ local cui = import "cui"
 local app = import "cui.app"
 local layout = import "cui.layout"
 local controls = import "cui.controls"
+local icons = import "cui.icons"
 local gpu = import "gpu"
 local io = import "io"
 local math = import "math"
@@ -78,6 +79,7 @@ local record Demo
   cam_y: float
   zoom: float
   follow: boolean
+  hud_open: boolean
   cutaway: boolean
   debug: boolean
   const lighting: boolean
@@ -94,6 +96,9 @@ local record Demo
   -- The pointer moved more than a few points while held: a pan, not a click.
   dragged: boolean
   drag_distance: float
+  -- Bottom arrow pad: 0 idle, 1..4 held direction (L/U/D/R), -1 dragged off.
+  pad_dir: integer
+  pad_held: float
 end
 
 local function Demo:camera_target(): (float, float)
@@ -102,9 +107,25 @@ local function Demo:camera_target(): (float, float)
 end
 
 local function Demo:panel(ui: cui.Context)
+  if not self.hud_open then
+    layout.column { ui = ui, id = "hud-min", pad = 14.0, width = cui.FIT, height = cui.FIT, body = function ()
+      if controls.button { ui = ui, label = "HUD", variant = cui.BUTTON_SECONDARY, size = cui.SIZE_SM,
+                           icon = icons.SLIDERS_HORIZONTAL } then
+        self.hud_open = true
+      end
+    end }
+    return
+  end
   layout.column { ui = ui, pad = 14.0, gap = 10.0, width = cui.px(292.0), height = cui.FIT, body = function ()
     layout.card { ui = ui, id = "hud", width = cui.FILL, pad = 14.0, gap = 8.0, body = function ()
-      controls.heading(ui, "Arcane Library", 3)
+      layout.row { ui = ui, id = "hud-head", width = cui.FILL, height = cui.FIT, justify = cui.JUSTIFY_BETWEEN,
+                   align = cui.ALIGN_CENTER, body = function ()
+        controls.heading(ui, "Arcane Library", 3)
+        if controls.button { ui = ui, label = "Hide", variant = cui.BUTTON_GHOST, size = cui.SIZE_SM,
+                             icon = icons.EYE_OFF } then
+          self.hud_open = false
+        end
+      end }
       controls.text(ui, "Live isometric renderer: titan-gpu in a titan-cui window")
       const zc, z = controls.slider { ui = ui, label = "Zoom", min = MIN_ZOOM, max = MAX_ZOOM, value = self.zoom,
                                       show_value = true, format = "%.2fx" }
@@ -156,9 +177,52 @@ local function Demo:panel(ui: cui.Context)
       else
         controls.text(ui, "No GPU context (software renderer)")
       end
-      controls.text(ui, "WASD / arrows: walk   click: walk there   wheel: zoom   drag: pan")
+      controls.text(ui, "WASD / arrows / pad: walk   tap: walk there   wheel / pinch: zoom   drag: pan")
     end }
   end }
+end
+
+local function Demo:dpad_button(ui: cui.Context, k: integer, icon: string, tip: string, dx: float, dy: float,
+                                m_down: boolean, m_pressed: boolean)
+  const clicked = controls.icon_button {
+    ui = ui, icon = icon, variant = cui.BUTTON_SECONDARY, size = cui.SIZE_MD,
+    selected = self.pad_dir == k, tooltip = tip,
+  }
+  const hovered = ui:last_hovered()
+  if m_down then
+    if self.pad_dir == 0 and hovered and m_pressed then
+      self.pad_dir = k
+      self.pad_held = 0.0
+    elseif self.pad_dir == k and not hovered then
+      self.pad_dir = -1
+    end
+  end
+  if clicked and self.pad_held < 0.16 then
+    const tx = (math.tointeger(math.floor(self.who.x + 0.5)) or 0) * 1.0 + dx
+    const ty = (math.tointeger(math.floor(self.who.y + 0.5)) or 0) * 1.0 + dy
+    if self.who:walk_to(self.world, tx, ty) then self.follow = true end
+  end
+end
+
+local function Demo:dpad(ui: cui.Context)
+  const m_down = ui:mouse_down(cui.MOUSE_LEFT)
+  const m_pressed = ui:mouse_clicked(cui.MOUSE_LEFT)
+  if not m_down and self.pad_dir < 0 then self.pad_dir = 0 end
+  layout.column { ui = ui, id = "dpad-bar", width = cui.FILL, height = cui.FILL,
+                  justify = cui.JUSTIFY_END, align = cui.ALIGN_CENTER, pad_bottom = 14.0, body = function ()
+    layout.card { ui = ui, id = "dpad", width = cui.FIT, height = cui.FIT, pad = 6.0, body = function ()
+      layout.row { ui = ui, gap = 6.0, body = function ()
+        self:dpad_button(ui, 1, icons.ARROW_LEFT, "Walk up-left (A / Left)", -1.0, 0.0, m_down, m_pressed)
+        self:dpad_button(ui, 2, icons.ARROW_UP, "Walk up-right (W / Up)", 0.0, -1.0, m_down, m_pressed)
+        self:dpad_button(ui, 3, icons.ARROW_DOWN, "Walk down-left (S / Down)", 0.0, 1.0, m_down, m_pressed)
+        self:dpad_button(ui, 4, icons.ARROW_RIGHT, "Walk down-right (D / Right)", 1.0, 0.0, m_down, m_pressed)
+      end }
+    end }
+  end }
+  if not m_down then
+    self.pad_dir = 0
+    self.pad_held = 0.0
+  end
 end
 
 local function Demo:render(target: gpu.Target, dt: float)
@@ -195,6 +259,12 @@ local function Demo:frame(ui: cui.Context, dt: float)
       if ui:key_pressed(cui.KEY_EQUAL) then self.zoom = clamp(self.zoom * 1.25, MIN_ZOOM, MAX_ZOOM) end
       if ui:key_pressed(cui.KEY_MINUS) then self.zoom = clamp(self.zoom / 1.25, MIN_ZOOM, MAX_ZOOM) end
     end
+    if self.pad_dir == 1 then kx = kx - 1.0
+    elseif self.pad_dir == 2 then ky = ky - 1.0
+    elseif self.pad_dir == 3 then ky = ky + 1.0
+    elseif self.pad_dir == 4 then kx = kx + 1.0
+    end
+    if self.pad_dir > 0 then self.pad_held = self.pad_held + dt end
     if kx ~= 0.0 or ky ~= 0.0 then self.follow = true end
     if self.input_log then
       if i.focused ~= self.was_focused then io.print("dungeon: input focused=" .. (i.focused and "true" or "false")) end
@@ -226,7 +296,7 @@ local function Demo:frame(ui: cui.Context, dt: float)
     -- Pointer: a drag pans (and frees the camera), a click walks there.
     if i.pressed and (i.drag_dx ~= 0.0 or i.drag_dy ~= 0.0) then
       self.drag_distance = self.drag_distance + math.abs(i.drag_dx) + math.abs(i.drag_dy)
-      if not self.dragged and self.drag_distance > 3.0 then
+      if not self.dragged and self.drag_distance > 8.0 then
         if self.input_log then io.print("dungeon: input drag (camera now free)") end
         self.dragged = true
         self.follow = false
@@ -258,6 +328,7 @@ local function Demo:frame(ui: cui.Context, dt: float)
       self.cam_y = self.cam_y + (ty - self.cam_y) * k
     end
     self:panel(ui)
+    self:dpad(ui)
   end }
 end
 
@@ -297,12 +368,13 @@ function main(args: {string}): integer
   defer view:close()
   const demo = Demo { host = host, view = view, cat = cat, pixels = pixels, world = world, who = who, scene = nil,
                       devices = 0, cam_x = 0.0, cam_y = 0.0, zoom = clamp(number_option(args, "--zoom=", 1.0), MIN_ZOOM, MAX_ZOOM),
-                      follow = not flag(args, "--free"), cutaway = not flag(args, "--nocut"), debug = flag(args, "--debug"),
+                      follow = not flag(args, "--free"), hud_open = not flag(args, "--no-hud"),
+                      cutaway = not flag(args, "--nocut"), debug = flag(args, "--debug"),
                       lighting = not flag(args, "--unlit"),
                       ambient = clamp(number_option(args, "--ambient=", 0.36), 0.0, 1.0), lantern = 5.5, time = 0.0,
                       frames = 0, input_log = flag(args, "--input-log"), was_focused = false, was_keys = false,
                       was_hovered = false, was_pressed = false,
-                      dragged = false, drag_distance = 0.0 }
+                      dragged = false, drag_distance = 0.0, pad_dir = 0, pad_held = 0.0 }
   if demo.follow then
     demo.cam_x, demo.cam_y = demo:camera_target()
   else

@@ -6,15 +6,17 @@ runs both as a native window (OpenGL 3.3 core / OpenGL ES 3) and in the browser 
 The art comes from Kenney's CC0 *Isometric Dungeon* and *Isometric Library* packs (see
 [assets/LICENSE-ASSETS.txt](assets/LICENSE-ASSETS.txt)).
 
-- **Explorer.** Move along the isometric tile axes with WASD or the arrow keys — W/Up
-  (up-right), S/Down (down-left), A/Left (up-left), D/Right (down-right), or combine two keys for
-  tile diagonals (click the scene once to give it the keyboard) — or click a floor tile to walk
-  there along a route. The *Patrol* switch walks a loop through every room. The sprite faces the
-  ten-frame run cycle that follows the distance walked; it shows the idle frame when standing
+- **Explorer.** Move along the isometric tile axes with WASD, the arrow keys, or the four arrow
+  buttons along the bottom of the screen (tap to step one tile, hold to walk continuously) —
+  W/Up (up-right), S/Down (down-left), A/Left (up-left), D/Right (down-right), or combine two keys
+  for tile diagonals (click the scene once to give it the keyboard) — or click/tap a floor tile to
+  walk there along a route. The *Patrol* switch walks a loop through every room. The sprite faces
+  the ten-frame run cycle that follows the distance walked; it shows the idle frame when standing
   still.
-- **Camera.** The mouse wheel, `+`/`-`, or the Zoom slider zoom from 0.4× to 6.0× (the wheel
-  zooms around the pointer). *Overview* shows the whole map. Dragging pans and frees the
-  camera; *Follow explorer* brings it back to the explorer.
+- **Camera & HUD.** The mouse wheel, two-finger pinch, `+`/`-`, or the Zoom slider zoom from 0.4×
+  to 6.0× (wheel and pinch zoom around the pointer/midpoint). *Overview* shows the whole map.
+  Dragging pans and frees the camera; *Follow explorer* brings it back to the explorer. *Hide*
+  collapses both overlay cards to a compact top-left *HUD* button for small or phone viewports.
 - **Lighting.** Every candle and the explorer's lantern cast real hard shadows past walls,
   pillars and bookcases. *Ambient* sets how dark unlit rooms are, *Lantern radius* sets the
   lantern's reach, and *Sightline overlay* draws the wall segments, the light polygons and the
@@ -58,7 +60,7 @@ Flags:
 | `--patrol` | Start walking the patrol loop. |
 | `--zoom=Z` | Start zoom. |
 | `--free` | Start with the free camera. |
-| `--debug` | Start with the sightline overlay. |
+| `--no-hud` | Start with both overlay cards collapsed to the top-left HUD button. |
 | `--nocut` | Start with the cutaway off. |
 | `--ambient=A` | Start ambient level. |
 | `--at=X,Y` | Start position. |
