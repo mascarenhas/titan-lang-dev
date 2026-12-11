@@ -6,9 +6,10 @@ runs both as a native window (OpenGL 3.3 core / OpenGL ES 3) and in the browser 
 The art comes from Kenney's CC0 *Isometric Dungeon* and *Isometric Library* packs (see
 [assets/LICENSE-ASSETS.txt](assets/LICENSE-ASSETS.txt)).
 
-- **Explorer.** Move in eight directions with WASD or the arrow keys (click the scene once to
-  give it the keyboard), or click a floor tile to walk there along a route. The *Patrol* switch
-  walks a loop through every room. The sprite faces the direction of travel and plays a
+- **Explorer.** Move along the isometric tile axes with WASD or the arrow keys — W/Up
+  (up-right), S/Down (down-left), A/Left (up-left), D/Right (down-right), or combine two keys for
+  tile diagonals (click the scene once to give it the keyboard) — or click a floor tile to walk
+  there along a route. The *Patrol* switch walks a loop through every room. The sprite faces the
   ten-frame run cycle that follows the distance walked; it shows the idle frame when standing
   still.
 - **Camera.** The mouse wheel, `+`/`-`, or the Zoom slider zoom from 0.4× to 2.5× (the wheel

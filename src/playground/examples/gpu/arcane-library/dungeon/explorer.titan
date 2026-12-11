@@ -103,15 +103,17 @@ local function Explorer:slide(world: map.World, dx: float, dy: float): float
   return math.sqrt(mx * mx + my * my)
 end
 
---- Advances by `dt` seconds. (`sx`, `sy`) is the keyboard's direction in screen terms (x right,
--- y down; zero when no key is held): keys take over from any route and from the patrol.
-function Explorer:update(world: map.World, dt: float, sx: float, sy: float)
+--- Advances by `dt` seconds. (`kx`, `ky`) is the keyboard's direction along the isometric tile
+-- grid (`kx = +1` is `+x` down-right, `ky = +1` is `+y` down-left; zero when no key is held):
+-- keys take over from any route and from the patrol.
+function Explorer:update(world: map.World, dt: float, kx: float, ky: float)
   local vx, vy = 0.0, 0.0
-  if sx ~= 0.0 or sy ~= 0.0 then
+  if kx ~= 0.0 or ky ~= 0.0 then
     self:stop()
     self.patrol = false
-    -- Screen right is world (1, -1), screen down is world (1, 1).
-    vx, vy = sx + sy, sy - sx
+    -- Walk along the tile axes: W/Up (-y, up-right), S/Down (+y, down-left),
+    -- A/Left (-x, up-left), D/Right (+x, down-right); two keys walk tile diagonals.
+    vx, vy = kx, ky
   else
     if not self:has_route() and self.patrol and #world.patrol >= 2 then
       const n = #world.patrol // 2
