@@ -1,8 +1,8 @@
 --- The explorer: continuous movement with wall sliding, eight facing directions, the ten-frame
 -- run cycle, click-to-walk routes and an optional patrol loop.
--- @module dungeon.explorer
+-- @module explorer
 local math = import "math"
-local map = import "dungeon.map"
+local map = import "map"
 
 --- Tiles per second.
 const SPEED: float = 2.7

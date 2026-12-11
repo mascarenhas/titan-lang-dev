@@ -69,7 +69,7 @@ Flags:
 
 ## How it is drawn
 
-Nothing is pre-rendered. Each frame, `dungeon.renderer`:
+Nothing is pre-rendered. Each frame, `renderer`:
 
 1. Walks the floor tiles, carpets, wall pieces, corners, columns, props and the explorer's
    current animation frame in depth order. It culls whatever is off screen and writes one quad
@@ -95,15 +95,15 @@ input.
 
 ### The atlas
 
-`tools/pack_atlas.py` reads the level in `src/dungeon/level.titan` and keeps only the sprites
+`tools/pack_atlas.py` reads the level in `src/level.titan` and keeps only the sprites
 the level uses, plus wall corners and joints and the explorer's 8 × 11 frames: 148 sprites in
 all. It trims each sprite to its visible pixels, scales it to 50 %, premultiplies it, and
 records its pivot (the ground point of its tile, or the explorer's soles). It packs the sprites
 on an 8-pixel grid with gutters, quantizes them to a 256-color palette, and writes the palette
-indices as raw DEFLATE in base64 into `src/dungeon/atlas_data.titan`. The result is 1024 × 872
+indices as raw DEFLATE in base64 into `src/atlas_data.titan`. The result is 1024 × 872
 pixels and 264 KB deflated.
 
-At start-up, the pure-Titan `dungeon.inflate` decodes the atlas in about 0.1 s, with no file
+At start-up, the pure-Titan `inflate` decodes the atlas in about 0.1 s, with no file
 system, image decoder or JavaScript. The GPU then expands it: an `FORMAT_R8` index texture and a
 256 × 1 palette texture become RGBA through `texelFetch` in one full-screen pass.
 
@@ -120,13 +120,13 @@ zoom. Because sprites sit on an 8-pixel grid with 8-pixel gutters, the quarter l
 | File | Contents |
 |---|---|
 | `src/main.titan` | Window, CUI overlay, input, camera, main loop. |
-| `src/dungeon/level.titan` | The floorplan, as text. |
-| `src/dungeon/map.titan` | Parses the level: walls per tile edge, depth keys, sight and walking segments, routes, collision. |
-| `src/dungeon/sight.titan` | Visibility polygons. |
-| `src/dungeon/explorer.titan` | Movement, facing, run cycle, routes, patrol. |
-| `src/dungeon/atlas.titan` | Sprite table, decode, GPU expansion and level chain. |
-| `src/dungeon/atlas_data.titan` | Generated: the packed atlas. |
-| `src/dungeon/inflate.titan` | base64 and DEFLATE decoders. |
-| `src/dungeon/renderer.titan` | The passes above. |
+| `src/level.titan` | The floorplan, as text. |
+| `src/map.titan` | Parses the level: walls per tile edge, depth keys, sight and walking segments, routes, collision. |
+| `src/sight.titan` | Visibility polygons. |
+| `src/explorer.titan` | Movement, facing, run cycle, routes, patrol. |
+| `src/atlas.titan` | Sprite table, decode, GPU expansion and level chain. |
+| `src/atlas_data.titan` | Generated: the packed atlas. |
+| `src/inflate.titan` | base64 and DEFLATE decoders. |
+| `src/renderer.titan` | The passes above. |
 | `web/index.html`, `web/host.mjs` | Browser host page. |
 | `tools/` | Atlas packer and level preview (Python), plus capture scripts: X11, Wayland, X11 input, Chromium. |

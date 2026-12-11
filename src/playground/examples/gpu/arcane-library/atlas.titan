@@ -1,14 +1,14 @@
 --- The sprite atlas: every sprite's rectangle and pivot, and its GPU textures.
 --
--- The atlas travels as palette indices (`dungeon.atlas_data`, made by tools/pack_atlas.py). The
+-- The atlas travels as palette indices (`atlas_data`, made by tools/pack_atlas.py). The
 -- GPU expands them: one pass draws the full-resolution premultiplied RGBA level from an 8-bit
 -- index texture and a 256 x 1 palette texture, two more passes box-filter it to 1/2 and 1/4
 -- (a hand-made mip chain: `gpu` v1 has no mipmaps), and the renderer samples the level that
 -- matches the zoom. Textures are premultiplied: blend them with `gpu.BLEND_PREMULTIPLIED`.
--- @module dungeon.atlas
+-- @module atlas
 local gpu = import "gpu"
-local data = import "dungeon.atlas_data"
-local inflate = import "dungeon.inflate"
+local data = import "atlas_data"
+local inflate = import "inflate"
 
 --- One sprite: its rectangle in the atlas (level-0 pixels), the offset of its top-left corner
 -- from its pivot, and its texture coordinates (v = 0 at the atlas's first row).
@@ -49,7 +49,7 @@ end
 --- The id of sprite `name`; raises when the atlas has no such sprite.
 function Catalog:id(name: string): integer
   const id? = self.ids[name]
-  if id == nil then raise "dungeon.atlas: no sprite named " .. name end
+  if id == nil then raise "atlas: no sprite named " .. name end
   return id
 end
 

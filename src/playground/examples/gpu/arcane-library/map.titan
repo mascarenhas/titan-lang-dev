@@ -1,16 +1,16 @@
 --- The dungeon as data: cells and regions, the wall piece of every tile edge, props, lights, the
--- segments that block sight and movement, and walking routes. Built once from `dungeon.level`.
+-- segments that block sight and movement, and walking routes. Built once from `level`.
 --
 -- Walls stand on tile edges. A cell draws its upper edges (`S`, `E`: back walls) whenever the
 -- neighbor there belongs to another region or is solid rock, and its lower edges (`N`, `W`:
 -- front walls) only when the neighbor is rock; so a wall between two rooms is drawn once, as the
 -- back wall of the lower one, and openings (`open`) are declared on that cell.
--- @module dungeon.map
+-- @module map
 local strings = import "string"
 local math = import "math"
 local iteration = import "iteration"
-local atlas = import "dungeon.atlas"
-local level = import "dungeon.level"
+local atlas = import "atlas"
+local level = import "level"
 
 --- Piece kinds: what a static upright sprite is, for depth order, lighting and cutaway.
 const SIDE_S: integer = 1
@@ -142,7 +142,7 @@ end
 
 local function int_of(s: string, line: string): integer
   const v? = math.tointeger(math.tonumber(s))
-  if v == nil then raise "dungeon.level: not an integer '" .. s .. "' in: " .. line end
+  if v == nil then raise "level: not an integer '" .. s .. "' in: " .. line end
   return v
 end
 
@@ -150,7 +150,7 @@ local function float_of(s: string, line: string): float
   const v? = math.tonumber(s)
   if v is integer then return (v as integer) * 1.0 end
   if v is float then return v as float end
-  raise "dungeon.level: not a number '" .. s .. "' in: " .. line
+  raise "level: not a number '" .. s .. "' in: " .. line
 end
 
 local function has(t: {string}, flag: string, from: integer): boolean
@@ -173,7 +173,7 @@ local function opening_family(kind: string, line: string): string
   if kind == "arch" then return "stoneWallArchway" end
   if kind == "door" then return "wallDoorway" end
   if kind == "gate" then return "stoneWallGateOpen" end
-  raise "dungeon.level: unknown opening '" .. kind .. "' in: " .. line
+  raise "level: unknown opening '" .. kind .. "' in: " .. line
 end
 
 local function is_stone(family: string): boolean
@@ -252,7 +252,7 @@ local function runs(segs: {float}, on: {boolean}, lines_count: integer, cells: i
   end
 end
 
---- Parses `dungeon.level` and builds the world, resolving sprite names in `cat`.
+--- Parses `level` and builds the world, resolving sprite names in `cat`.
 function build(cat: atlas.Catalog): World
   local width, height = 0, 0
   const regions: {Region} = {}
@@ -295,11 +295,11 @@ function build(cat: atlas.Catalog): World
       elseif k == "patrol" then
         for i = 2, #t do patrol[#patrol + 1] = float_of(t[i], line) end
       else
-        raise "dungeon.level: unknown line: " .. line
+        raise "level: unknown line: " .. line
       end
     end
   end
-  if width < 1 or height < 1 then raise "dungeon.level: missing size" end
+  if width < 1 or height < 1 then raise "level: missing size" end
 
   const cells = width * height
   const region: {integer} = {}
@@ -311,7 +311,7 @@ function build(cat: atlas.Catalog): World
   for _, t in iteration.ipairs(rooms) do
     const line = "room " .. t[2]
     const r? = region_index[t[2]]
-    if r == nil then raise "dungeon.level: unknown region " .. t[2] end
+    if r == nil then raise "level: unknown region " .. t[2] end
     for y = int_of(t[4], line), int_of(t[6], line) do
       for x = int_of(t[3], line), int_of(t[5], line) do region[y * width + x + 1] = r end
     end

@@ -2,7 +2,7 @@
 -- example's atlas needs no file system, image library or JavaScript on either target.
 -- The DEFLATE decoder follows zlib's `puff.c`: canonical Huffman codes decoded a bit at a time,
 -- a 32 KiB window, output gathered in chunks.
--- @module dungeon.inflate
+-- @module inflate
 local strings = import "string"
 
 local const ALPHABET: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -52,7 +52,7 @@ function base64(text: string): string
     const c: integer = strings.byte(text, i) or 0
     if c == 61 then break end -- '='
     const d = digits[c + 1] or -1
-    if d < 0 then raise "dungeon.inflate.base64: invalid character at " .. i end
+    if d < 0 then raise "inflate.base64: invalid character at " .. i end
     acc = (acc << 6) | d
     bits = bits + 6
     if bits >= 8 then
@@ -102,7 +102,7 @@ local const DIST_EXTRA: const {integer} = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 
 local const ORDER: const {integer} = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }
 
 local function fail(message: string)
-  raise "dungeon.inflate: " .. message
+  raise "inflate: " .. message
 end
 
 local function Inflater:bits(n: integer): integer
