@@ -2,7 +2,7 @@
 -- segments and by a square of the light's radius, as a fan of points in angle order (rays cast
 -- at every segment endpoint and just beside it, the classic "2D visibility" construction).
 -- Coordinates are world tile units.
--- @module dungeon.sight
+-- @module sight
 local math = import "math"
 
 local const EPSILON_ANGLE: float = 0.00012

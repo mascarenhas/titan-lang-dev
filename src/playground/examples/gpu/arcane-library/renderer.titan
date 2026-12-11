@@ -15,15 +15,15 @@
 --
 -- Walls, columns and tall props in front of the explorer fade per tile (cutaway) but still
 -- block light, because the visibility polygons ignore fading.
--- @module dungeon.renderer
+-- @module renderer
 local gpu = import "gpu"
 local gbatch = import "gpu.batch"
 local math = import "math"
 local iteration = import "iteration"
-local atlas = import "dungeon.atlas"
-local map = import "dungeon.map"
-local sight = import "dungeon.sight"
-local explorer = import "dungeon.explorer"
+local atlas = import "atlas"
+local map = import "map"
+local sight = import "sight"
+local explorer = import "explorer"
 
 -- Limits of the dynamic buffers.
 local const MAX_QUADS: integer = 2048

@@ -18,7 +18,7 @@
 --   light X Y HEIGHT R G B RADIUS     a flame at ground (X, Y), HEIGHT atlas pixels above it
 --   spawn X Y                         where the explorer starts
 --   patrol X Y X Y ...                the patrol loop (cell centers)
--- @module dungeon.level
+-- @module level
 
 --- The level description (see the module documentation for the format).
 const TEXT: string = [[
