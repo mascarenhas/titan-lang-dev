@@ -1,6 +1,6 @@
 {
   "playground": {
-    "version": "0.6.5-2"
+    "version": "0.6.5-3"
   },
   "titan": {
     "repo": "mascarenhas/titan",
@@ -16,16 +16,16 @@
   },
   "titanCui": {
     "repo": "mascarenhas/titan-cui",
-    "ref": "v0.3.0",
-    "sha": "34e3c4e785192b7bf6f2c90a0e3808185e2f46cf",
-    "examplesSha": "34e3c4e785192b7bf6f2c90a0e3808185e2f46cf",
-    "version": "0.3.0"
+    "ref": "v0.3.1",
+    "sha": "72b5dea0f2badde17576b4d9c882fa28183db36b",
+    "examplesSha": "72b5dea0f2badde17576b4d9c882fa28183db36b",
+    "version": "0.3.1"
   },
   "titanGpu": {
     "repo": "mascarenhas/titan-gpu",
     "ref": "v0.1.0",
     "sha": "275522f3e35f796d90430e7b7bcf37bf7894b124",
-    "examplesSha": "641410648b8b95469cc30bae59c9829af6cc652b",
+    "examplesSha": "392f5b43e865e88959c497334ca4a421091b91f9",
     "version": "0.1.0"
   },
   "vscodeTitan": {
