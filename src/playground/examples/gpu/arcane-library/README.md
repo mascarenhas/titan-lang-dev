@@ -12,7 +12,7 @@ The art comes from Kenney's CC0 *Isometric Dungeon* and *Isometric Library* pack
   there along a route. The *Patrol* switch walks a loop through every room. The sprite faces the
   ten-frame run cycle that follows the distance walked; it shows the idle frame when standing
   still.
-- **Camera.** The mouse wheel, `+`/`-`, or the Zoom slider zoom from 0.4× to 2.5× (the wheel
+- **Camera.** The mouse wheel, `+`/`-`, or the Zoom slider zoom from 0.4× to 6.0× (the wheel
   zooms around the pointer). *Overview* shows the whole map. Dragging pans and frees the
   camera; *Follow explorer* brings it back to the explorer.
 - **Lighting.** Every candle and the explorer's lantern cast real hard shadows past walls,

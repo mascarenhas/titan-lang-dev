@@ -392,13 +392,12 @@ function build(cat: atlas.Catalog): World
         if has_n then sight_h[(y + 1) * width + x + 1] = true end
         if has_w then sight_v[(x + 1) * height + y + 1] = true end
         -- Sprites.
-        const plain_s = has_s and open_s == nil and is_stone(reg.back)
-        const plain_e = has_e and open_e == nil and is_stone(reg.back)
+        const corner_s = has_s and open_s == nil and has_e and open_e == nil
         const plain_n = has_n and is_stone(reg.front)
         const plain_w = has_w and is_stone(reg.front)
         const fx, fy = x * 1.0, y * 1.0
         local done_s, done_e, done_n, done_w = false, false, false, false
-        if plain_s and plain_e then
+        if corner_s then
           pieces[#pieces + 1] = piece(cat, "stoneWallCorner_S", CORNER_S, x, y, fx + fy - 0.5, true)
           done_s, done_e = true, true
         end
@@ -417,7 +416,7 @@ function build(cat: atlas.Catalog): World
         if has_w and not done_w then wall("W", reg.front, false, SIDE_W, 0.5) end
         if has_e and has_n then pieces[#pieces + 1] = piece(cat, "stoneWallColumn_E", COLUMN_LEFT, x, y, fx + fy, true) end
         if has_s and has_w then pieces[#pieces + 1] = piece(cat, "stoneWallColumn_W", COLUMN_RIGHT, x, y, fx + fy, true) end
-        if has_s and has_e and not (plain_s and plain_e) then
+        if has_s and has_e and not corner_s then
           pieces[#pieces + 1] = piece(cat, "stoneWallColumn_S", COLUMN_TOP, x, y, fx + fy - 1.0, true)
         end
       end

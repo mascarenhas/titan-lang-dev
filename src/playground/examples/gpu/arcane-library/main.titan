@@ -6,7 +6,7 @@
 --
 --   --frames=N     quit after N frames (fixed 1/60 s steps; CUI_SCREENSHOT=file.png saves a PNG)
 --   --patrol       start walking the patrol loop
---   --zoom=Z       start zoom (0.4 .. 2.5)          --free     start with the free camera
+--   --zoom=Z       start zoom (0.4 .. 6.0)          --free     start with the free camera
 --   --debug        start with the sightline overlay  --at=X,Y   start at ground point X, Y
 --   --nocut        start with the wall cutaway off   --ambient=A  start ambient level
 --   --unlit        draw without the lightmap (sprite check)
@@ -29,7 +29,7 @@ local renderer = import "dungeon.renderer"
 local gcui = import "gpu.cui"
 
 local const MIN_ZOOM: float = 0.4
-local const MAX_ZOOM: float = 2.5
+local const MAX_ZOOM: float = 6.0
 local const VIEW_ID: string = "dungeon"
 
 local function option(args: {string}, prefix: string): string?
