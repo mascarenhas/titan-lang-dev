@@ -7,6 +7,16 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.6.6
+
+*Tag: [`v0.6.6`](https://github.com/mascarenhas/titan/releases/tag/v0.6.6) · Commit `532910a`*
+
+- **Static linter rules (`titan#475`, `titan#480`):** Added two opt-in `titanc --lint` hints — `tautological-boolean-test` (flagging `is boolean` / `is boolean?` tests lowered via Lua truthiness) and `falsy-ternary-branch` (flagging unparenthesized `a and b or c` ternaries where `b` can be falsy) — and fixed `const` wording in `boolean-option-silent-truthiness-local`.
+- **Browser `WebAssembly.Module` reuse (`titan#476`):** Exported named `compile(options)` alongside default `create(options)` in generated browser wrappers and accepted `{ wasmModule, traceBytes }` in `create(options)` so multi-instance hosts can compile once and instantiate many times without refetching.
+- **Readable uncaught `Error` values (`titan#477`):** Added `string.convertible<|T|>(v, fn)` for `__tostring` registration, registered formatters across all seven standard-library `Error` families (`async`, `json`, `sqlite3`, `ssl`, `thread`, `url`, `websocket`), and wrapped native standalone entrypoint error printing in protected `__tostring` formatting.
+- **Language, stdlib, and CLI ergonomics (`titan#478`, `titan#479`, `titan-skills#68`):** Added integer `math.imin` / `math.imax`, repeatable `_` discard parameters, `{}` empty-table context propagation across `or` fallbacks, accumulating repeated `-t` / `--tree` flags, actionable `--exe` entrypoint mismatch diagnostics, and targeted syntax diagnostics for nested `local function` declarations inside blocks.
+- **`titan-cui` `0.3.2` and `titan-gpu` `0.1.1` in `/play/` ([cui.titan-lang.dev](https://cui.titan-lang.dev), [gpu.titan-lang.dev](https://gpu.titan-lang.dev)):** Upgraded the Browser Playground to Titan `0.6.6`, `titan-cui` `0.3.2` (browser pointer/wheel `ui:key_mods()` synchronization, release-time modifier barriers, dual-mode UI + headless `compile()` guidance, and readable uncaught `cui.Error`), and `titan-gpu` `0.1.1` (`gpu.BLEND_PREMULTIPLIED_ADDITIVE` preset, straight-alpha `BLEND_ADDITIVE` documentation, and readable uncaught `gpu.Error`).
+
 ## v0.6.5
 
 *Tag: [`v0.6.5`](https://github.com/mascarenhas/titan/releases/tag/v0.6.5) · Commit `537af67`*
