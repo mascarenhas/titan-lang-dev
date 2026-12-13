@@ -7,6 +7,14 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.6.7
+
+*Tag: [`v0.6.7`](https://github.com/mascarenhas/titan/releases/tag/v0.6.7) · Commit `0164473`*
+
+- **Browser page-unload JSPI stack retirement (`titan#481`, `titan#483`):** Reloading or leaving a page no longer leaves a suspended Titan drive rooting the old `Window`, `Document`, DOM tree, and `WebAssembly.Memory` across Chromium, Firefox, and WebKit. The browser loader skips automatic shutdown on back/forward cache entry (`event.persisted === true`) and abandons synchronously on nonpersisted `pagehide` so JSPI stacks unwind cleanly (including detached iframes).
+- **Browser reflection hot-path optimization (`titan#482`, `titan#483`):** Eliminates ~98% of per-frame transient JavaScript allocations and repeated UTF-8 member-name decoding across the capability-attenuated reflection bridge (`titan-browser.mjs` + closure-free forwarding in `titan-wasm-factory.mjs`), roughly halving JS bridge CPU time on dense WebGL draw submissions with zero ABI or capability-manifest changes.
+- **`titan-cui` `0.3.3`, `titan-gpu` `0.2.0`, and `vscode-titan` `0.1.3` ([cui.titan-lang.dev](https://cui.titan-lang.dev), [gpu.titan-lang.dev](https://gpu.titan-lang.dev)):** Upgraded `/play/` to Titan `0.6.7`, `titan-cui` `0.3.3` (removing the two per-frame `GlPresenter` `gl.getError()` IPC stalls), and `titan-gpu` `0.2.0` (`titan-gpu#3`, default-unchecked buffer/texture uploads plus opt-in `Device:set_checked_uploads(enabled)`), alongside `vscode-titan` `0.1.3` bundled with Titan `0.6.7`.
+
 ## v0.6.6
 
 *Tag: [`v0.6.6`](https://github.com/mascarenhas/titan/releases/tag/v0.6.6) · Commit `532910a`*
