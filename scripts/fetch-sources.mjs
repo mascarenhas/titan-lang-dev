@@ -34,7 +34,7 @@ const HEX40 = /^[0-9a-f]{40}$/;
 function validatePinnedManifest(parsed, sources, { allowPreviewSuffix }) {
   const baseVersion = sources?.playground?.version;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "manifest is not a JSON object";
-  if (parsed.schema !== 2) return `schema is ${String(parsed.schema)}, expected 2`;
+  if (parsed.schema !== 3) return `schema is ${String(parsed.schema)}, expected 3`;
   if (parsed.profile !== "validation") return `profile is ${String(parsed.profile)}, expected 'validation'`;
   const verOk = parsed.version === baseVersion ||
     (allowPreviewSuffix && typeof parsed.version === "string" && parsed.version.startsWith(`${baseVersion}-`));
@@ -53,7 +53,7 @@ function validatePinnedManifest(parsed, sources, { allowPreviewSuffix }) {
     if (cui.revision !== sources.titanCui.sha) {
       return `providers.cui.revision is ${String(cui.revision)}, expected ${sources.titanCui.sha}`;
     }
-    for (const key of ["sdkArchiveSha256", "sdkSqliteSha256", "sdkStorageWorkerSha256"]) {
+    for (const key of ["sdkArchiveSha256", "sdkAbsentSha256", "sdkTargetAbiKey", "sdkSqliteSha256", "sdkStorageWorkerSha256"]) {
       if (typeof parsed[key] !== "string" || !HEX64.test(parsed[key])) return `missing or invalid ${key}`;
     }
     if (typeof cui.archiveSha256 !== "string" || !HEX64.test(cui.archiveSha256) ||

@@ -122,8 +122,10 @@ const zlib = require("node:zlib");
 const crypto = require("node:crypto");
 const [cuiDir, outArchive] = process.argv.slice(1);
 const wrapper = JSON.parse(fs.readFileSync(`${cuiDir}/cui.lock.json`, "utf8"));
-if (!wrapper?.lock || wrapper.lock.name !== "cui.a" || wrapper.lock.build_profile !== "validation") {
-  throw new Error("cui.lock.json does not describe a validation cui.a provider");
+if (!wrapper?.lock || wrapper.lock.format !== "2" || wrapper.lock.name !== "cui.a" ||
+    typeof wrapper.lock.abi_key !== "string" || !/^[0-9a-f]{64}$/.test(wrapper.lock.abi_key) ||
+    typeof wrapper.lock.sdk_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(wrapper.lock.sdk_sha256)) {
+  throw new Error("cui.lock.json does not describe an ABI 3 format-2 cui.a provider");
 }
 const raw = zlib.gunzipSync(fs.readFileSync(`${cuiDir}/cui.a.gz`));
 if (raw.length !== wrapper.archive?.bytes) {
@@ -141,7 +143,7 @@ fs.writeFileSync(outArchive, raw);
 roots="gpu gpu.math gpu.mesh gpu.batch gpu.cui"
 
 unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 LUA_INIT LUA_INIT_5_5 \
-  ROCKS_TREE TITAN_ROOT TITANC TITAN_PATH TITAN_PATH_0_6 TITAN_TARGET
+  ROCKS_TREE TITAN_ROOT TITANC TITAN_PATH TITAN_PATH_0_6 TITAN_PATH_0_7 TITAN_TARGET
 export PATH="$prefix/bin:$PATH"
 export TITAN_BUILD_PROFILE=validation
 

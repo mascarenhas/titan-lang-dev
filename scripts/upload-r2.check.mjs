@@ -15,13 +15,14 @@ import zlib from "node:zlib";
 const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "upload-r2.mjs");
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 const REV = "9649f852e9e21046fc574e5c11d81f68b6393e24";
-const VERSION = "0.6.3-1";
+const VERSION = "0.7.0-1";
 
 const CUI_REV = "ae135c3c01f864eef05028fee7c66e180b5f367d";
 const GPU_REV = "4046def39d2912b2dbd0df4c27d013950b26cf95";
 
+const ABI_KEY = "c".repeat(64);
 function stage(dir, {
-  pretty = true, schema = 2, version = VERSION, extraRow = null,
+  pretty = true, schema = 3, version = VERSION, extraRow = null,
   withCui = false, badCuiDigest = false, badCuiLock = false,
   withGpu = false, badGpuDigest = false, badGpuLock = false, includeGpuCapture = false,
 } = {}) {
@@ -46,17 +47,18 @@ function stage(dir, {
         archive: { path: "cui.a.gz", encoding: "gzip", bytes: cuiArchive.length },
         catalog: { path: "cui_catalog.bin", bytes: cuiCatalog.length },
         lock: {
-          abi: "2",
+          abi_key: ABI_KEY,
           archive_sha256: cuiArchiveSha,
-          build_profile: "validation",
           catalog_sha256: cuiCatalogSha,
+          format: "2",
+          members_sha256: "a".repeat(64),
           name: "cui.a",
-          release: "0.6.5",
-          series: "0.6",
-          target_fingerprint_sha256: "a".repeat(64),
+          sdk_sha256: sha(titanArchive),
         },
       })}\n`);
+    const absentModules = Buffer.from("foo\n");
     files["titan.a"] = [titanArchive, "application/octet-stream", 2, "gzip"];
+    files["absent-modules"] = [absentModules, "application/octet-stream", 1, "identity"];
     files["titan-sqlite3-service.wasm"] = [sqliteWasm, "application/wasm", 2, "gzip"];
     files["titan-storage-worker.mjs"] = [workerJs, "text/javascript", 2, "identity"];
     files["titan-storage-relay-worker.mjs"] = [relayWorkerJs, "text/javascript", 2, "identity"];
@@ -70,6 +72,8 @@ function stage(dir, {
     files["licenses/cui-NOTICES.txt"] = [Buffer.from("MIT\n"), "text/plain; charset=utf-8", 2, "identity"];
     extraMeta = {
       sdkArchiveSha256: sha(titanArchive),
+      sdkAbsentSha256: sha(absentModules),
+      sdkTargetAbiKey: ABI_KEY,
       sdkSqliteSha256: sha(sqliteWasm),
       sdkStorageWorkerSha256: sha(relayWorkerJs),
       providers: {
@@ -100,6 +104,7 @@ function stage(dir, {
     if (!files["titan.a"]) {
       files["titan.a"] = [titanArchive, "application/octet-stream", 2, "gzip"];
       extraMeta.sdkArchiveSha256 = sha(titanArchive);
+      extraMeta.sdkTargetAbiKey = ABI_KEY;
     }
     const gpuArchive = Buffer.from("!<arch>\ngpu");
     const gpuCatalog = Buffer.from("TITAN-GPU-CAT");
@@ -111,14 +116,13 @@ function stage(dir, {
         archive: { path: "gpu.a.gz", encoding: "gzip", bytes: gpuArchive.length },
         catalog: { path: "gpu_catalog.bin", bytes: gpuCatalog.length },
         lock: {
-          abi: "2",
+          abi_key: ABI_KEY,
           archive_sha256: gpuArchiveSha,
-          build_profile: "validation",
           catalog_sha256: gpuCatalogSha,
+          format: "2",
+          members_sha256: "b".repeat(64),
           name: "gpu.a",
-          release: "0.6.5",
-          series: "0.6",
-          target_fingerprint_sha256: "b".repeat(64),
+          sdk_sha256: sha(titanArchive),
         },
       })}\n`);
     files["providers/gpu/gpu.lock.json"] = [gpuLockBody, "application/json", 1, "identity"];
@@ -376,7 +380,7 @@ await check("verify-live checks CORP cross-origin and rejects Content-Encoding o
   assert.match(badCe.out, /Content-Encoding.*must be absent/);
 });
 
-await check("verify-live --download reproduces schema 2 physical layout", async () => {
+await check("verify-live --download reproduces schema 3 physical layout", async () => {
   const { version } = stage(dir);
   assert.equal((await cli("--dir", dir)).status, 0);
   const dl = path.join(tmp, "downloaded");
@@ -393,7 +397,7 @@ await check("rejects schema 1, .gz logical paths, >= 25 MiB wireBytes, and gzip 
   stage(dir, { schema: 1 });
   const s1 = await cli("--dir", dir);
   assert.equal(s1.status, 1, s1.out);
-  assert.match(s1.out, /schema must be 2/);
+  assert.match(s1.out, /schema must be 3/);
 
   stage(dir, {
     extraRow: { path: "z.wasm.gz", tier: 2, bytes: 1, mime: "application/gzip", encoding: "identity", wireBytes: 1 },
@@ -508,7 +512,7 @@ await check("verify-live cancels oversized chunked CDN stream early without buff
 });
 
 await check("verify-live enforces pinned cuiRevision, cuiRepo, and top-level SDK/CUI digests", async () => {
-  const { version } = stage(dir, { version: "0.6.5-1", withCui: true });
+  const { version } = stage(dir, { version: "0.7.0-cui", withCui: true });
   assert.equal((await cli("--dir", dir)).status, 0);
   const ok = await cli("--verify-live", "--version", version, "--titan-revision", REV,
     "--cui-revision", CUI_REV, "--cui-repo", "mascarenhas/titan-cui", "--base", cdnBase);
@@ -522,12 +526,12 @@ await check("verify-live enforces pinned cuiRevision, cuiRepo, and top-level SDK
   assert.equal(badRepo.status, 1, badRepo.out);
   assert.match(badRepo.out, /--cui-repo must be mascarenhas\/titan-cui/);
   // Tampered cui.a digest fails publish before upload.
-  stage(dir, { version: "0.6.5-bad", withCui: true, badCuiDigest: true });
+  stage(dir, { version: "0.7.0-bad", withCui: true, badCuiDigest: true });
   const badPub = await cli("--dir", dir);
   assert.equal(badPub.status, 1, badPub.out);
   assert.match(badPub.out, /decoded SHA-256.*does not match manifest/);
   // Empty/invalid lock: {} fails both publish and verify-live (`P4C-6`).
-  stage(dir, { version: "0.6.5-badlock", withCui: true, badCuiLock: true });
+  stage(dir, { version: "0.7.0-badlock", withCui: true, badCuiLock: true });
   const badLockPub = await cli("--dir", dir);
   assert.equal(badLockPub.status, 1, badLockPub.out);
   assert.match(badLockPub.out, /cui\.lock\.json lock identity fields are missing or invalid/);
@@ -545,7 +549,7 @@ await check("verify-live enforces pinned cuiRevision, cuiRepo, and top-level SDK
   assert.match(badLiveRes.out, /cui\.lock\.json lock identity fields are missing or invalid/);
 });
 await check("verify-live enforces pinned gpuRevision, gpuRepo, GPU lock/digests, and forbids gpu-capture", async () => {
-  const { version } = stage(dir, { version: "0.6.5-2", withCui: true, withGpu: true });
+  const { version } = stage(dir, { version: "0.7.0-gpu", withCui: true, withGpu: true });
   assert.equal((await cli("--dir", dir)).status, 0);
   const ok = await cli("--verify-live", "--version", version, "--titan-revision", REV,
     "--cui-revision", CUI_REV, "--cui-repo", "mascarenhas/titan-cui",
@@ -560,17 +564,17 @@ await check("verify-live enforces pinned gpuRevision, gpuRepo, GPU lock/digests,
   assert.equal(badRepo.status, 1, badRepo.out);
   assert.match(badRepo.out, /--gpu-repo must be mascarenhas\/titan-gpu/);
   // Tampered gpu.a digest fails publish before upload.
-  stage(dir, { version: "0.6.5-gpu-bad", withCui: true, withGpu: true, badGpuDigest: true });
+  stage(dir, { version: "0.7.0-gpu-bad", withCui: true, withGpu: true, badGpuDigest: true });
   const badPub = await cli("--dir", dir);
   assert.equal(badPub.status, 1, badPub.out);
   assert.match(badPub.out, /decoded SHA-256.*does not match manifest/);
   // Empty/invalid gpu.lock.json fails both publish and verify-live.
-  stage(dir, { version: "0.6.5-gpu-badlock", withCui: true, withGpu: true, badGpuLock: true });
+  stage(dir, { version: "0.7.0-gpu-badlock", withCui: true, withGpu: true, badGpuLock: true });
   const badLockPub = await cli("--dir", dir);
   assert.equal(badLockPub.status, 1, badLockPub.out);
   assert.match(badLockPub.out, /gpu\.lock\.json lock identity fields are missing or invalid/);
   // Forbidden gpu-capture.bindings.mjs is rejected before upload.
-  stage(dir, { version: "0.6.5-gpu-cap", withCui: true, withGpu: true, includeGpuCapture: true });
+  stage(dir, { version: "0.7.0-gpu-cap", withCui: true, withGpu: true, includeGpuCapture: true });
   const capPub = await cli("--dir", dir);
   assert.equal(capPub.status, 1, capPub.out);
   assert.match(capPub.out, /gpu-capture\.bindings\.mjs/);

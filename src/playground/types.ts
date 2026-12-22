@@ -96,17 +96,22 @@ export interface Completion {
   items: Candidate[];
 }
 
-/** Archive entry emitted by `titanc.wasm` `emit_c` in dependency link order. */
+/** Archive entry emitted by `titanc.wasm` `emit` in dependency link order. */
 export interface EmittedProvider {
   name: string;
   archiveSha256: string;
 }
 
-/** Generated C and headers keyed by logical path; `units` excludes `entry`. */
+/** One compact binary `TLB\1` IR command stream emitted by ABI 3 `titanc.wasm`. */
+export interface EmittedUnit {
+  name: string;
+  payload: Uint8Array;
+}
+
+/** Emitted launcher and module `TLB\1` units plus linked providers in dependency order. */
 export interface Emit {
-  files: Files;
-  units: string[];
-  entry: string;
+  launcher: EmittedUnit;
+  units: EmittedUnit[];
   providers: EmittedProvider[];
   diagnostics: Diagnostic[];
 }
@@ -134,7 +139,7 @@ export interface ImageCapabilities {
   threads: boolean;
 }
 
-/** A deployable image: `app.mjs`, `app.wasm`, `app.wasm.trace`, `app.wasm.map`, companions, and capabilities. */
+/** A deployable image: `app.mjs`, `app.wasm`, `app.wasm.trace.gz`, `app.wasm.map`, companions, and capabilities. */
 export interface Image {
   mjs: string;
   wasm: Uint8Array;
@@ -158,7 +163,7 @@ export interface Build {
   ms: { check: number; compile: number; link: number };
   /** Generated `.bindings.mjs` bundle when the project includes `.d.ts` files. */
   generatedBindings?: GeneratedBindings | null;
-  /** Linked extra provider IDs reached by `emit_c` in dependency link order (e.g. `['gpu', 'cui']`). */
+  /** Linked extra provider IDs reached by `emit` in dependency link order (e.g. `['gpu', 'cui']`). */
   providers?: ProviderId[];
   /** Whether any reached emitted module imports `cui.web` (activates optional HUD bindings). */
   cuiHud?: boolean;
@@ -232,12 +237,14 @@ export interface PlaygroundProviders {
 }
 
 export interface PlaygroundManifest {
-  schema: 2;
+  schema: 3;
   version: string;
   titanRevision: string;
   profile: 'validation';
-  /** Top-level SDK digests for link/relay authentication (asset rows stay digest-free). */
+  /** Top-level SDK digests and target ABI key for link/relay authentication (asset rows stay digest-free). */
   sdkArchiveSha256?: string;
+  sdkAbsentSha256?: string;
+  sdkTargetAbiKey?: string;
   sdkSqliteSha256?: string;
   sdkStorageWorkerSha256?: string;
   providers?: PlaygroundProviders;
@@ -252,7 +259,7 @@ export interface Operations {
   check: [null, Diagnostic[]];
   hover: [Cursor, Hover | null];
   complete: [Cursor, Completion | null];
-  emit_c: [null, Emit];
+  emit: [null, Emit];
   generate_dts: [null, GeneratedDts];
   cachedBuild: [null, Build | null];
   build: [null, Build];

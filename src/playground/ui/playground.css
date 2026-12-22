@@ -1733,12 +1733,6 @@ body:has(.pg-app) > .site-header {
   padding: 0.7rem 1.25rem 0.55rem;
 }
 
-.pg-chips {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-}
-
 .pg-chip {
   height: 1.6rem;
   padding: 0 0.65rem;
@@ -1778,30 +1772,6 @@ body:has(.pg-app) > .site-header {
 
 .pg-inspect-empty[hidden] {
   display: none;
-}
-
-.pg-ccode {
-  --pg-editor-font: 0.75rem;
-  --pg-editor-leading: 1.25rem;
-  flex: 1;
-  min-height: 8rem;
-  margin: 0 1.25rem;
-  overflow: hidden;
-  border: 1px solid var(--rule-subtle);
-  border-radius: var(--radius-md);
-}
-
-.pg-inspect[data-empty] .pg-ccode {
-  display: none;
-}
-
-.pg-ccode .cm-content {
-  padding: 0.7rem 0;
-}
-
-.pg-ccode .cm-line {
-  padding-left: 1.6em;
-  text-indent: -1.6em;
 }
 
 .pg-wasm {

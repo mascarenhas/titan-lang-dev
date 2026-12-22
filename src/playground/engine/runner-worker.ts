@@ -66,7 +66,7 @@ self.onmessage = async (event: MessageEvent<RunnerStart>) => {
   const files: Record<string, string> = {
     ...start.companionUrls,
     'app.wasm': start.wasmUrl,
-    'app.wasm.trace': start.traceUrl,
+    'app.wasm.trace.gz': start.traceUrl,
   };
   let stdin = start.stdin ?? null;
   try {

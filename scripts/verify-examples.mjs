@@ -5,8 +5,8 @@
 //   node scripts/verify-examples.mjs --assets <staged-dir> [--chrome <path>]
 //     [--shots <dir>] [--only <slug>]...
 //
-// Node 26+: titanc.mjs/titanc.wasm, YoWASP Clang/LLD, Binaryen wasm-opt and
-// the trace/embed step build each project exactly as the compiler Worker does
+// Node 26+: titanc.mjs/titanc.wasm, offline LLVM+LLD reactor, Binaryen wasm-opt
+// and the trace/embed step build each project exactly as the compiler Worker does
 // (engine/toolchain.ts); console images run with requireTrace. Headless JSPI
 // Chromium then drives the real engine (compiler Worker, runner Worker and
 // opaque preview frame) on a local site origin: every example builds and
@@ -778,8 +778,7 @@ const nodeAssets = {
 // redistributes, each checked against its manifest size.
 const requiredNotices = ['link-plan.json', 'licenses/image-NOTICES.txt', 'licenses/binaryen-LICENSE.txt',
   'licenses/emscripten/emscripten-LICENSE.txt', 'licenses/toolchain/llvm-LICENSE.txt', 'licenses/toolchain/wasi-libc-LICENSE.txt',
-  'licenses/toolchain/yowasp-clang-LICENSE.txt', 'licenses/toolchain/yowasp-runtime-LICENSE.txt', 'licenses/titan-LICENSE.txt',
-  'vendor/three.LICENSE.txt'];
+  'licenses/titan-LICENSE.txt', 'vendor/three.LICENSE.txt'];
 if (manifest.providers?.cui) requiredNotices.push(manifest.providers.cui.noticesPath);
 if (manifest.providers?.gpu) requiredNotices.push(manifest.providers.gpu.noticesPath);
 for (const name of requiredNotices) {
@@ -789,15 +788,11 @@ for (const name of requiredNotices) {
     check(false, `the release carries ${name} (${error.message})`);
   }
 }
-// Verify P0 geometric growth patch & -O1 recipe invariant on staged assets.
+// Verify ABI 3 link-plan.json invariants on staged assets.
 {
-  const llvmText = text.decode(assetBytes('llvm.mjs'));
-  check(/this\.file\._owned/.test(llvmText) && /cap\s*\*=\s*2/.test(llvmText) &&
-    !/new Uint8Array\(Math\.max\(this\.file\.data\.length/.test(llvmText),
-  'staged llvm.mjs preserves P0 geometric WriteStream.write growth');
-  const recipeJson = JSON.parse(text.decode(assetBytes('llvm-recipe.json')));
-  check(Array.isArray(recipeJson.cc1) && recipeJson.cc1.includes('-O1'),
-    'staged llvm-recipe.json compiles user C at -O1');
+  const plan = JSON.parse(text.decode(assetBytes('link-plan.json')));
+  check(plan.abi === 3 && plan.target?.profile === 'validation' && Array.isArray(plan.optimizer_flags),
+    'staged link-plan.json describes an ABI 3 validation bundle');
 }
 nodeAssetLookups.length = 0;
 
@@ -979,7 +974,7 @@ function writeImage(directory, image) {
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, 'app.mjs'), image.mjs);
   fs.writeFileSync(path.join(directory, 'app.wasm'), image.wasm);
-  fs.writeFileSync(path.join(directory, 'app.wasm.trace'), image.trace);
+  fs.writeFileSync(path.join(directory, 'app.wasm.trace.gz'), image.trace);
   fs.writeFileSync(path.join(directory, 'app.wasm.map'), image.map);
   for (const [name, bytes] of Object.entries(image.companions ?? {})) {
     fs.writeFileSync(path.join(directory, name), bytes);
@@ -1265,18 +1260,18 @@ for (const example of orderedSelected) {
   console.log(`  ${slug}`);
   const sources = compilerSources(example.files);
   started = performance.now();
-  const diagnostics = activeCompiler.check(sources);
+  const diagnostics = await activeCompiler.check(sources);
   const checkMs = performance.now() - started;
   check(!diagnostics.some(d => d.severity === 'error'),
     `${slug}: check reports no errors (${diagnostics.map(d => d.message).join('; ')})`);
   let dtsResult = null;
   if (hasDtsFiles(example.files)) {
-    dtsResult = activeCompiler.generate_dts(sources);
+    dtsResult = await activeCompiler.generate_dts(sources);
     check(dtsResult.diagnostics.length === 0 && typeof dtsResult.combined_bindings === 'string' && dtsResult.combined_bindings.length > 0,
       `${slug}: generate_dts produces combined_bindings with 0 diagnostics (${dtsResult.diagnostics.map(d => d.message).join('; ')})`);
     const firstDts = Object.keys(sources).filter(file => file.endsWith('.d.ts')).sort()[0];
     const brokenDts = { ...sources, [firstDts]: `${sources[firstDts]}\ntype __BrokenConditional<T> = T extends string ? number : boolean;\n` };
-    const brokenDiags = activeCompiler.check(brokenDts);
+    const brokenDiags = await activeCompiler.check(brokenDts);
     check(brokenDiags.some(d => d.severity === 'error' && d.at?.path === firstDts),
       `${slug}: invalid edit in ${firstDts} surfaces a diagnostic anchored to ${firstDts}`);
   }
@@ -1303,7 +1298,7 @@ for (const example of orderedSelected) {
   }
   const row = { slug, checkMs, ...build.ms, wasm: build.image.wasm.length, trace: build.image.trace.length,
     map: build.image.map.length, sections: build.sections.length };
-  // Adding a function to main.titan recompiles main.c and reuses every other
+  // Adding a function to main.titan recompiles main and reuses every other
   // module's object (including modules generated from .d.ts files).
   if (Object.keys(sources).filter(isCompilerSourcePath).length > 1) {
     const edited = { ...example.files,
@@ -1313,9 +1308,9 @@ for (const example of orderedSelected) {
     row.reusedAfterEdit = rebuilt.reused.length;
     const others = Object.keys(sources)
       .filter(file => isCompilerSourcePath(file) && file !== 'main.titan')
-      .map(file => file.replace(/(?:\.d\.ts|\.titan)$/, '.c'));
-    check(!rebuilt.reused.includes('main.c') && others.every(unit => rebuilt.reused.includes(unit)),
-      `${slug}: editing main.titan recompiles main.c and reuses ${others.join(', ')} (reused ${rebuilt.reused.join(', ')})`);
+      .map(file => file.replace(/(?:\.browser)?(?:\.d\.ts|\.titan)$/, '').replace(/\//g, '.'));
+    check(!rebuilt.reused.includes('main') && others.every(unit => rebuilt.reused.includes(unit)),
+      `${slug}: editing main.titan recompiles main and reuses ${others.join(', ')} (reused ${rebuilt.reused.join(', ')})`);
   }
   if (!isPreview(example)) {
     const directory = path.join(scratch, 'node', slug);
@@ -1429,23 +1424,23 @@ if (!options.only) {
         'ui.titan': 'function val(): integer return 1 end\n',
         'ui/tools.titan': 'local web = import "cui.web"\nfunction h(): integer return 2 end\n',
       };
-      check(detectReachedCuiHud(flatWithUnusedNested, ['main.c', 'ui.c']) === false,
+      check(detectReachedCuiHud(flatWithUnusedNested, ['main', 'ui']) === false,
         'P4C-7: flat ui.titan never pulls in unrelated nested ui/tools.titan importing cui.web');
       const folderWithContributor = {
         'main.titan': 'local cui = import "cui"\nlocal ui = import "ui"\nfunction main(_a: {string}): integer return ui.val() end\n',
         'ui/ui.titan': 'function val(): integer return 1 end\n',
         'ui/tools.titan': 'local web = import "cui.web"\nfunction h(): integer return 2 end\n',
       };
-      check(detectReachedCuiHud(folderWithContributor, ['main.c', 'ui.c']) === true,
+      check(detectReachedCuiHud(folderWithContributor, ['main', 'ui']) === true,
         'P4C-7: real folder module ui/ui.titan + contributor ui/tools.titan enables HUD');
       const browserFolderMain = {
         'main.titan': 'local cui = import "cui"\nlocal ui = import "ui"\nfunction main(_a: {string}): integer return ui.val() end\n',
         'ui/ui.browser.titan': 'function val(): integer return 1 end\n',
         'ui/tools.titan': 'local web = import "cui.web"\nfunction h(): integer return 2 end\n',
       };
-      check(detectReachedCuiHud(browserFolderMain, ['main.c', 'ui.c']) === true,
+      check(detectReachedCuiHud(browserFolderMain, ['main', 'ui']) === true,
         'P4C-7: browser-selected folder main ui/ui.browser.titan + contributor enables HUD');
-      check(detectReachedCuiHud(folderWithContributor, ['main.c']) === false,
+      check(detectReachedCuiHud(folderWithContributor, ['main']) === false,
         'P4C-7: unreached folder module does not enable HUD');
     }
     // Pre-lld wrong-digest rejection (`P4D-1`)
@@ -1604,7 +1599,7 @@ if (!checkedNodeZeroGpu) {
   check(leaked.length === 0,
     `Node N0 (cui-only): ${nonCuiSelected.length + cuiOnlySelected.length} non-GPU examples triggered 0 GPU asset lookups (${leaked.join(', ')})`);
 }
-for (const c of profileCompilers.values()) c.dispose();
+for (const c of profileCompilers.values()) await c.dispose();
 // Browser phase: the real engine in a Vite-built harness page.
 
 fs.mkdirSync(harnessDir, { recursive: true });
@@ -1995,7 +1990,7 @@ window.harness = {
     const revision = ++state.revision;
     await state.engine.request('sync', { revision, files: titan(files) }, revision);
     const diagnostics = await state.engine.request('check', null, revision);
-    const emit = await state.engine.request('emit_c', null, revision);
+    const emit = await state.engine.request('emit', null, revision);
     return { diagnostics: diagnostics.length, units: emit.units.length, providers: emit.providers ?? [] };
   },
   async checkHoverComplete(files, hoverAt, completeAt) {
@@ -2028,10 +2023,10 @@ window.harness = {
   async queuePreemption(files, hoverAt) {
     const revision = ++state.revision;
     await state.engine.request('sync', { revision, files: titan(files) }, revision);
-    // Occupy the synchronous Wasm lane with emit_c so the entire burst of
+    // Occupy the synchronous Wasm lane with emit so the entire burst of
     // hovers, checks, and ready build sits queued in the worker simultaneously (PG-6).
     const order = [];
-    const blockerPromise = state.engine.request('emit_c', null, revision).then(
+    const blockerPromise = state.engine.request('emit', null, revision).then(
       () => { order.push('blocker'); return { ok: true }; },
       e => ({ ok: false, code: e.code }),
     );
@@ -2342,7 +2337,7 @@ async function runBundle(context, name, zipBase64, run, { mutate = null, expect 
   if (mutate) {
     mutate(zipDir);
   } else {
-    for (const entry of ['index.html', 'app.mjs', 'app.wasm', 'app.wasm.trace', 'app.wasm.map', 'NOTICES.txt', 'project/main.titan']) {
+    for (const entry of ['index.html', 'app.mjs', 'app.wasm', 'app.wasm.trace.gz', 'app.wasm.map', 'NOTICES.txt', 'project/main.titan']) {
       check(entry in zip, `${name}: the bundle contains ${entry}`);
     }
     const isCuiZip = Object.keys(zip).some(entry => entry.startsWith('cui/') && entry.endsWith('.bindings.mjs'));
@@ -2485,14 +2480,14 @@ check(await page.evaluate(() => window.crossOriginIsolated === true), '/play/ ha
 // Tier 1 intelligence keeps working while Tier 2 is still downloading.
 {
   const { promise: held, resolve: release } = Promise.withResolvers();
-  const core = `${assetBase}${manifest.version}/${physicalPath(rows.get('llvm.core.wasm'))}`;
+  const core = `${assetBase}${manifest.version}/${physicalPath(rows.get('llvm-worker.wasm'))}`;
   await page.route(core, async route => { await held; await route.continue(); });
   const tier1 = await page.evaluate(() => window.harness.createEngine());
   await page.evaluate(() => window.harness.startWarm());
   try {
     const intel = await within(page.evaluate(files => window.harness.intelligence(files), examples[0].files), 30_000,
-      'sync/check/emit_c while Tier 2 downloads');
-    check(intel.units > 0, `check and emit_c answer a new revision while Tier 2 downloads (${intel.units} units)`);
+      'sync/check/emit while Tier 2 downloads');
+    check(intel.units > 0, `check and emit answer a new revision while Tier 2 downloads (${intel.units} units)`);
   } catch (error) {
     check(false, error.message);
   }
@@ -3996,7 +3991,8 @@ end
       check(c2TZip.length > 1000, 'Gate C2/A4: todo-cui ZIP exports from IDB with compile/link/cui.a blocked');
 
       const allowedLogicalC2 = [
-        'titanc.mjs', 'titanc.wasm', 'stdlib_catalog.bin', 'analysis-target', 'absent-modules',
+        'titanc.mjs', 'titanc.runner.mjs', 'titanc.wasm', 'target.tpk', 'stdlib_catalog.bin', 'absent-modules',
+        'dts-bundle.lua', 'link-plan.json',
         'providers/cui/cui.bindings.mjs', 'providers/cui/cui-panel.bindings.mjs', 'providers/cui/cui-webgl.bindings.mjs',
         'licenses/image-NOTICES.txt', 'licenses/cui-NOTICES.txt',
         STORAGE_WORKER_ASSET, 'titan-storage-worker.mjs', STORAGE_SQLITE_ASSET,
@@ -4128,7 +4124,7 @@ end
       const expectedCuiBytes = rows.get(manifest.providers.cui.archivePath).bytes;
       await evPage.evaluate(async ([url, len]) => {
         const keys = await caches.keys();
-        const bucket = keys.find(k => k.startsWith('titan-playground-v2-'));
+        const bucket = keys.find(k => k.startsWith('titan-playground-v3-'));
         if (!bucket) return;
         const cache = await caches.open(bucket);
         const zeros = new Uint8Array(len);
@@ -4296,7 +4292,7 @@ await context.close();
   const tier2Hit = new Promise(r => { tier2HitResolve = r; });
   let releaseTier2;
   const tier2Hold = new Promise(r => { releaseTier2 = r; });
-  await staleCtx.route(`${assetBase}**/headers.tar.gz`, async route => {
+  await staleCtx.route(`${assetBase}**/llvm-worker.wasm.gz`, async route => {
     tier2HitResolve();
     await tier2Hold;
     await route.abort().catch(() => {});

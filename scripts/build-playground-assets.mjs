@@ -2,7 +2,7 @@
 // Packs one versioned playground asset set:
 //
 //   node scripts/build-playground-assets.mjs --titan-bundle <PLAYGROUND_OUT>
-//     --titan-revision <sha> --wasm-opt <dir> --wasi-sdk <WASI_SDK_PATH>
+//     --titan-revision <sha> --wasm-opt <dir>
 //     --out <staged-dir> [--version <id>] [--preview]
 //     [--site-manifest public/play/playground-assets.json] [--measure]
 //
@@ -24,150 +24,16 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import zlib from 'node:zlib';
-import { gzipSync } from 'fflate';
-import { readTar, writeTar } from '../src/playground/engine/tar.ts';
 import {
-  Builder, loadProviderCatalog, openCompiler, Toolchain, ToolchainError, verifyEmittedProviders,
+  Builder, loadProviderCatalog, openCompiler, RUNTIME_INPUTS, Toolchain, ToolchainError, verifyEmittedProviders,
 } from '../src/playground/engine/toolchain.ts';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
-// The pinned YoWASP release and the exact passages its bundle carries
-// (resource table, virtual-FS path walk, output stream growth, and output tree
-// export); the packer replaces only those passages and refuses any other input.
-const YOWASP_VERSION = '22.0.0-git20695-13';
-const YOWASP_BUNDLE_SHA256 = 'd0af4569bff0c5b50fa51916ebec3d8ec1f7e8721adadbcbb43207434e4305eb';
-const YOWASP_RESOURCE_TABLE = `var modules = async (fetch3) => ({
-  "llvm.core.wasm": await fetch3(new URL("./llvm.core.wasm", import.meta.url)).then(compileWasmModule),
-  "llvm.core2.wasm": await fetch3(new URL("./llvm.core2.wasm", import.meta.url)).then(compileWasmModule),
-  "llvm.core3.wasm": await fetch3(new URL("./llvm.core3.wasm", import.meta.url)).then(compileWasmModule),
-  "llvm.core4.wasm": await fetch3(new URL("./llvm.core4.wasm", import.meta.url)).then(compileWasmModule)
-});
-var filesystem = async (fetch3) => ({
-  "usr": await fetch3(new URL("./llvm-resources.tar", import.meta.url)).then((resp) => resp.arrayBuffer()).then(unpackTarFilesystem)
-});
-var totalSize = 104146055;
-`;
-const YOWASP_EXPORTS = `export {
-  Exit,
-  commands,
-  runClang,
-  runLLVM,
-  version
-};
-`;
-
-// `Directory.traverse` ignores `..`, so `nested/../other/deep.ffi.h` resolves
-// to `nested/other/deep.ffi.h`; Titan's generated headers include their
-// dependencies by such relative paths.
-const YOWASP_TRAVERSE = `    let entry = this;
-    let separatorAt = -1;
-    do {
-      if (entry instanceof File)
-        throw "not-directory";
-      const files = entry.files;
-      separatorAt = path.indexOf("/");
-      const segment = separatorAt === -1 ? path : path.substring(0, separatorAt);
-      if (separatorAt === -1 && remove)
-        delete files[segment];
-      else if (segment === "" || segment === ".")
-        ;
-      else if (segment === "..")
-        ;
-      else if (Object.hasOwn(files, segment))
-        entry = files[segment];
-      else if (create === "directory" || create !== null && separatorAt !== -1)
-        entry = files[segment] = new _Directory({});
-      else if (create === "file")
-        entry = files[segment] = new File(new Uint8Array());
-      else if (create instanceof File || create instanceof _Directory)
-        entry = files[segment] = create;
-      else
-        throw "no-entry";
-      path = path.substring(separatorAt + 1);
-`;
-const PLAYGROUND_TRAVERSE = `    let entry = this;
-    // Titan playground: \`..\` returns to the directory this lookup descended
-    // from, and never climbs above the directory the lookup started in.
-    const parents = [];
-    let separatorAt = -1;
-    do {
-      if (entry instanceof File)
-        throw "not-directory";
-      const files = entry.files;
-      separatorAt = path.indexOf("/");
-      const segment = separatorAt === -1 ? path : path.substring(0, separatorAt);
-      if (separatorAt === -1 && remove)
-        delete files[segment];
-      else if (segment === "" || segment === ".")
-        ;
-      else if (segment === "..")
-        entry = parents.pop() ?? entry;
-      else {
-        parents.push(entry);
-        if (Object.hasOwn(files, segment))
-          entry = files[segment];
-        else if (create === "directory" || create !== null && separatorAt !== -1)
-          entry = files[segment] = new _Directory({});
-        else if (create === "file")
-          entry = files[segment] = new File(new Uint8Array());
-        else if (create instanceof File || create instanceof _Directory)
-          entry = files[segment] = create;
-        else
-          throw "no-entry";
-      }
-      path = path.substring(separatorAt + 1);
-`;
-// `@yowasp/runtime`'s `WriteStream.write` reallocates and copies the entire
-// file on every write (O(N^2)), copying ~194 GB during a multi-TU build and
-// hitting Chrome's PartitionAlloc/GC ~2.5x harder than Node. Grow capacity
-// geometrically (O(N)) with buffer-ownership tracking and hole zero-fill, then
-// trim over-allocated output buffers once when exporting the tree.
-const YOWASP_WRITE_STREAM = `  write(contents) {
-    const offset = Number(this.offset);
-    const newData = new Uint8Array(Math.max(this.file.data.length, offset + contents.length));
-    newData.set(this.file.data);
-    newData.subarray(offset).set(contents);
-    this.file.data = newData;
-    this.offset += BigInt(contents.length);
-  }
-`;
-const PLAYGROUND_WRITE_STREAM = `  write(contents) {
-    // Titan playground: grow file backing storage geometrically (O(N)) rather
-    // than reallocating and copying the whole file on every write (O(N^2)).
-    const offset = Number(this.offset);
-    const cur = this.file.data;
-    if (contents.length === 0 && offset <= cur.length)
-      return;
-    const needed = Math.max(cur.length, offset + contents.length);
-    let buf = cur.buffer;
-    if (this.file._owned !== buf || cur.byteOffset !== 0 || needed > buf.byteLength) {
-      let cap = Math.max(4096, this.file._owned === buf ? buf.byteLength : cur.length);
-      while (cap < needed)
-        cap *= 2;
-      const grown = new Uint8Array(cap);
-      grown.set(cur);
-      buf = grown.buffer;
-      this.file._owned = buf;
-    }
-    const view = new Uint8Array(buf, 0, needed);
-    if (offset > cur.length)
-      view.fill(0, cur.length, offset);
-    view.set(contents, offset);
-    this.file.data = view;
-    this.offset += BigInt(contents.length);
-  }
-`;
-const YOWASP_DIR_INTO_TREE = `    if (entry instanceof File)
-      tree[filename] = decodeASCII && isASCII(entry.data) ? new TextDecoder().decode(entry.data) : entry.data;
-`;
-const PLAYGROUND_DIR_INTO_TREE = `    if (entry instanceof File) {
-      // Trim geometrically over-allocated output buffers so callers/caches keep exact bytes.
-      const data = entry._owned === entry.data.buffer && entry.data.byteLength !== entry.data.buffer.byteLength
-        ? entry.data.slice()
-        : entry.data;
-      tree[filename] = decodeASCII && isASCII(data) ? new TextDecoder().decode(data) : data;
-    }
-`;
+function canonicalGzip(bytes) {
+  const gz = new Uint8Array(zlib.gzipSync(bytes, { level: 9 }));
+  gz[4] = 0; gz[5] = 0; gz[6] = 0; gz[7] = 0; gz[9] = 0xff;
+  return gz;
+}
 // Fail-closed anchors for adapting the released `titan-storage-worker.mjs` into
 // the host-owned playground relay worker `titan-storage-relay-worker.mjs`
 // (`P4C-1`, `P4C-2`): keeps `titan-storage-worker.mjs` untouched for standalone
@@ -758,51 +624,21 @@ function applyOp(storage, entry) {
   }
 }`;
 const OWNER_MARKER = '.titan-playground-assets-owner';
-const LLVM_CORE_MODULES = ['llvm.core.wasm', 'llvm.core2.wasm', 'llvm.core3.wasm', 'llvm.core4.wasm'];
 const THREE_VERSION = '0.187.0';
-
-// Clang's own freestanding C headers (resource directory) that wasm32 C99 can
-// include; target intrinsics and C++/GPU/offload trees stay out. The packer
-// proves the kept set is closed under the resource headers' own #includes.
-const CLANG_C_HEADER =
-  /^(__(stddef|stdarg|float)_[a-z0-9_]+|float|inttypes|iso646|limits|stdalign|stdarg|stdatomic|stdbool|stdckdint|stdcountof|stddef|stddefer|stdint|stdnoreturn|tgmath|unwind|varargs|wasm_simd128)\.h$/;
-const COMPILER_RT = 'lib/wasm32-unknown-wasip1/libclang_rt.builtins.a';
-// Exactly the CRT and C libraries the reactor link names (`-lc`, `-lsetjmp`,
-// `-lwasi-emulated-process-clocks`, `-lc-printscan-long-double`).
-const WASI_LIBRARIES = ['crt1-reactor.o', 'libc.a', 'libsetjmp.a', 'libwasi-emulated-process-clocks.a',
-  'libc-printscan-long-double.a'];
-const WASI_CXX_DIRECTORIES = new Set(['c++', 'eh', 'noeh']);
-
-const FFLATE_VERSION = '0.8.3';
 const MAX_WIRE_BYTES = 25 * 1024 * 1024;
 const MAX_DECODED_BYTES = 128 * 1024 * 1024;
-const TITAN_TIER1 = ['titanc.mjs', 'titanc.wasm', 'stdlib_catalog.bin', 'analysis-target', 'absent-modules',
-  'stdlib-sources.json'];
-const TITAN_TIER2 = ['liblua.a', 'libtitan.a', 'libtitan-lpeglabel.a', 'headers.tar', 'link-plan.json',
+const TITAN_TIER1 = ['titanc.mjs', 'titanc.runner.mjs', 'target.tpk', 'stdlib_catalog.bin', 'absent-modules',
+  'dts-bundle.lua', 'link-plan.json', 'stdlib-sources.json'];
+const TITAN_TIER2 = ['llvm_worker.mjs', 'titanc.runner.worker.mjs', ...RUNTIME_INPUTS,
   'titan-browser.mjs', 'titan-wasm-factory.mjs', 'titan-browser-vfs.mjs', 'titan-browser-sql.mjs',
   'titan-storage-worker.mjs', 'titan-sqlite3-service.wasm', 'titan-browser-process.mjs', 'titan-browser-thread.mjs'];
-const SDK_ARCHIVES = ['titan.a', 'libtitan-lpeglabel.a', 'libtitan.a', 'liblua.a'];
-const PLAYGROUND_MAX_MEMORY = 268435456;
 // Upstream notice texts, verbatim: wasi-libc (WebAssembly/wasi-libc
-// 2e6fb9d8ee0c, the revision in wasi-sdk 34's VERSION), LLVM release/22.x
-// LICENSE.TXT, YoWASP/clang and YoWASP/runtime-js LICENSE.txt, and the
-// licenses of nanotar and jco, whose code is bundled in YoWASP's bundle.js.
+// 2e6fb9d8ee0c, the revision in wasi-sdk 34's VERSION) and LLVM 23 LICENSE.TXT.
 const NOTICES_DIR = path.join(ROOT, 'src', 'playground', 'engine', 'notices');
 // The toolchain notices that cover code linked into every image.
 const IMAGE_TOOLCHAIN_NOTICES = ['llvm-LICENSE.txt', 'wasi-libc-LICENSE.txt', 'wasi-libc-LICENSE-APACHE-LLVM.txt',
   'wasi-libc-LICENSE-APACHE.txt', 'wasi-libc-LICENSE-MIT.txt', 'wasi-libc-libc-top-half-musl-COPYRIGHT.txt',
   'wasi-libc-libc-bottom-half-cloudlibc-LICENSE.txt', 'wasi-libc-fts-musl-fts-COPYING.txt'];
-
-// Pack-time placeholders for the driver's `-###` expansion; the engine
-// substitutes each exact argument (engine/toolchain.ts).
-const UNIT_SOURCE = '/work/PLAYGROUND_UNIT.c';
-const UNIT_DIRECTORY = '/work/PLAYGROUND_UNIT_DIR';
-const UNIT_OBJECT = '/PLAYGROUND_OBJECT.o';
-const LINK_OUTPUT = '/PLAYGROUND_IMAGE.wasm';
-const LINK_ENTRY = '/PLAYGROUND_ENTRY.o';
-const LINK_UNITS = '/PLAYGROUND_UNITS.o';
-const HEADERS_MOUNT = '/titan/headers';
-const ARCHIVES_MOUNT = '/titan/lib';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const text = new TextEncoder();
@@ -828,95 +664,14 @@ export function mimeOf(name) {
 }
 
 function encodingOf(name) {
-  if (name.endsWith('.wasm') || name.endsWith('.a') || name.endsWith('.tar') || name.endsWith('_catalog.bin')) {
+  if (name.endsWith('.wasm') || name.endsWith('.a') || name.endsWith('_catalog.bin')) {
     return 'gzip';
   }
   return 'identity';
 }
 
-const GRAPH_MAGIC = Buffer.from('TITAN-GRAPH\0\x01', 'latin1');
-const ANALYSIS_LIMIT = 64 * 1024;
 const HEX64 = /^[0-9a-f]{64}$/;
 
-/** Decodes and validates a Titan `graphcodec` browser `analysis-target` descriptor. */
-export function decodeAnalysisTarget(bytes) {
-  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (buf.length < GRAPH_MAGIC.length + 32 + 5) throw new Error('truncated analysis-target descriptor');
-  if (buf.length > GRAPH_MAGIC.length + 32 + ANALYSIS_LIMIT) {
-    throw new Error(`analysis-target exceeds ${ANALYSIS_LIMIT} byte graph limit`);
-  }
-  if (!buf.subarray(0, GRAPH_MAGIC.length).equals(GRAPH_MAGIC)) throw new Error('incompatible analysis-target graph magic');
-  const digest = buf.subarray(GRAPH_MAGIC.length, GRAPH_MAGIC.length + 32);
-  const body = buf.subarray(GRAPH_MAGIC.length + 32);
-  if (!createHash('sha256').update(body).digest().equals(digest)) throw new Error('analysis-target graph checksum mismatch');
-  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
-  let pos = 0;
-  const take = n => {
-    if (n < 0 || pos + n > body.length) throw new Error('truncated analysis-target graph payload');
-    const start = pos;
-    pos += n;
-    return start;
-  };
-  const u32 = () => view.getUint32(take(4), false);
-  const nodeCount = u32();
-  if (nodeCount > 128 || nodeCount > Math.floor((body.length - pos) / 6)) {
-    throw new Error(`invalid analysis-target node count ${nodeCount}`);
-  }
-  const nodes = Array.from({ length: nodeCount }, () => Object.create(null));
-  const value = () => {
-    const tag = body[take(1)];
-    if (tag === 0x6e) return null; // 'n'
-    if (tag === 0x74) return true; // 't'
-    if (tag === 0x66) return false; // 'f'
-    if (tag === 0x73) { // 's'
-      const len = u32();
-      const start = take(len);
-      return body.subarray(start, start + len).toString('utf8');
-    }
-    if (tag === 0x69) return view.getBigInt64(take(8), false); // 'i'
-    if (tag === 0x64) return view.getFloat64(take(8), false); // 'd'
-    if (tag === 0x72) { // 'r'
-      const id = u32();
-      if (id < 1 || id > nodeCount) throw new Error(`invalid analysis-target graph ref ${id}`);
-      return nodes[id - 1];
-    }
-    throw new Error(`invalid analysis-target graph tag 0x${tag.toString(16)}`);
-  };
-  const root = value();
-  let entryCount = 0;
-  for (let i = 0; i < nodeCount; i++) {
-    const count = u32();
-    entryCount += count;
-    if (entryCount > 1024 || count > Math.floor((body.length - pos) / 2)) {
-      throw new Error('invalid analysis-target graph entry count');
-    }
-    if (value() !== null || value() !== null) throw new Error('unexpected metatable or annotations in analysis-target');
-    let prevKey = null;
-    for (let j = 0; j < count; j++) {
-      const key = value();
-      const item = value();
-      if (typeof key !== 'string' || item === null) throw new Error('invalid analysis-target table entry');
-      if (prevKey !== null && Buffer.compare(Buffer.from(prevKey, 'utf8'), Buffer.from(key, 'utf8')) >= 0) {
-        throw new Error(`unsorted or duplicate analysis-target key ${key}`);
-      }
-      nodes[i][key] = item;
-      prevKey = key;
-    }
-  }
-  if (pos !== body.length) throw new Error('trailing bytes in analysis-target descriptor');
-  if (!root || typeof root !== 'object' || Object.getPrototypeOf(root) !== null) {
-    throw new Error('analysis-target root must be a table');
-  }
-  if (root.target !== 'browser' || root.build_profile !== 'validation') {
-    throw new Error(`unexpected analysis-target (${String(root.target)}/${String(root.build_profile)})`);
-  }
-  if (typeof root.provider_sha256 !== 'string' || !HEX64.test(root.provider_sha256) ||
-      typeof root.absent_sha256 !== 'string' || !HEX64.test(root.absent_sha256) ||
-      !root.lua || typeof root.lua !== 'object' || typeof root.lua.headers_sha256 !== 'string' || !HEX64.test(root.lua.headers_sha256)) {
-    throw new Error('analysis-target missing semantic digests');
-  }
-  return root;
-}
 function read(file) {
   try {
     return new Uint8Array(fs.readFileSync(file));
@@ -933,37 +688,20 @@ function readJson(file) {
   }
 }
 
-function adaptYowaspBundle(bundle, totalSize) {
-  if (sha256(bundle) !== YOWASP_BUNDLE_SHA256) fail('unexpected @yowasp/clang gen/bundle.js contents');
-  const source = new TextDecoder().decode(bundle);
-  const split = (haystack, needle, what) => {
-    const parts = haystack.split(needle);
-    if (parts.length !== 2) fail(`@yowasp/clang bundle no longer has its expected ${what}`);
-    return parts;
-  };
-  const replace = (haystack, needle, replacement, what) => {
-    const [before, after] = split(haystack, needle, what);
-    return before + replacement + after;
-  };
-  let patched = replace(source, YOWASP_TRAVERSE, PLAYGROUND_TRAVERSE, 'directory traversal');
-  patched = replace(patched, YOWASP_WRITE_STREAM, PLAYGROUND_WRITE_STREAM, 'WriteStream.write');
-  patched = replace(patched, YOWASP_DIR_INTO_TREE, PLAYGROUND_DIR_INTO_TREE, 'directoryIntoTree');
-  const [head, tail] = split(patched, YOWASP_RESOURCE_TABLE, 'resource table');
-  const [body, end] = split(tail, YOWASP_EXPORTS, 'export list');
-  // The asset manager owns fetching, verification, caching and progress; the
-  // bundle only receives the compiled core modules and the resource archive.
-  const table = `// Titan playground: verified, cached resources come from provideResources().
-var playgroundResources = null;
-function provideResources(resources) {
-  playgroundResources = resources;
-}
-var modules = async () => playgroundResources.modules();
-var filesystem = async () => ({
-  "usr": unpackTarFilesystem(await playgroundResources.archive())
-});
-var totalSize = ${totalSize};
-`;
-  return text.encode(head + table + body + YOWASP_EXPORTS.replace('  version\n', '  version,\n  provideResources\n') + end);
+function gunzipChecked(file, expectedBytes, expectedSha, label) {
+  const gz = read(file);
+  if (gz.length >= MAX_WIRE_BYTES) fail(`${label}: wire size ${gz.length} reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
+  let raw;
+  try {
+    raw = new Uint8Array(zlib.gunzipSync(gz, { maxOutputLength: MAX_DECODED_BYTES }));
+  } catch (error) {
+    fail(`cannot gunzip ${label}: ${error.message}`);
+  }
+  const actualSha = sha256(raw);
+  if (raw.length !== expectedBytes || actualSha !== expectedSha) {
+    fail(`${label} decoded payload (${raw.length} B, ${actualSha}) does not match expected (${expectedBytes} B, ${expectedSha})`);
+  }
+  return raw;
 }
 
 /**
@@ -1079,145 +817,6 @@ function pathsOverlap(a, b) {
   const nb = path.resolve(b).replace(/\/+$/, '') || '/';
   return na === nb || na === '/' || nb === '/' || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
 }
-function buildC99Archive(stockTar, wasiSdk) {
-  const stock = new Map(readTar(stockTar).filter(entry => entry.type === 'file').map(entry => [entry.name, entry.data]));
-  const files = new Map();
-  const resourceHeaders = [...stock.keys()].filter(name => /^include\/[^/]+$/.test(name));
-  for (const name of resourceHeaders) {
-    if (CLANG_C_HEADER.test(name.slice('include/'.length))) files.set(name, stock.get(name));
-  }
-  // Closure: a kept header may include only kept resource headers or libc.
-  const decoder = new TextDecoder();
-  for (const [name, data] of files) {
-    for (const match of decoder.decode(data).matchAll(/^\s*#\s*include(?:_next)?\s*[<"]([^>"]+)[>"]/gm)) {
-      const target = `include/${match[1]}`;
-      if (stock.has(target) && !files.has(target)) fail(`${name} includes dropped resource header ${match[1]}`);
-    }
-  }
-  const builtins = stock.get(COMPILER_RT);
-  if (!builtins) fail(`@yowasp/clang resources lack ${COMPILER_RT}`);
-  files.set(COMPILER_RT, builtins);
-
-  const sysroot = path.join(wasiSdk, 'share', 'wasi-sysroot');
-  const version = fs.readFileSync(path.join(wasiSdk, 'VERSION'), 'utf8').split('\n')[0].trim();
-  if (!/^34(\.|$)/.test(version)) fail(`wasi-sdk major 34 required, found ${version}`);
-  const includeRoot = path.join(sysroot, 'include', 'wasm32-wasip1');
-  const walk = (directory, relative) => {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : 1)) {
-      const name = relative ? `${relative}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        if (!relative && WASI_CXX_DIRECTORIES.has(entry.name)) continue;
-        walk(path.join(directory, entry.name), name);
-      } else if (entry.isFile()) {
-        files.set(`include/wasm32-wasip1/${name}`, read(path.join(directory, entry.name)));
-      } else {
-        fail(`unexpected sysroot entry ${path.join(directory, entry.name)}`);
-      }
-    }
-  };
-  walk(includeRoot, '');
-  for (const library of WASI_LIBRARIES) {
-    files.set(`lib/wasm32-wasip1/${library}`, read(path.join(sysroot, 'lib', 'wasm32-wasip1', library)));
-  }
-  return writeTar(files);
-}
-
-// Quoted argv of the in-process command line `clang -###` prints.
-function driverCommand(output, tool) {
-  for (const line of output.split('\n')) {
-    const argv = [...line.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(match => match[1].replace(/\\(.)/g, '$1'));
-    if (argv[0] === '' && argv[1] === tool) return argv.slice(1);
-    if (argv[0] === tool) return argv;
-  }
-  fail(`clang -### printed no ${tool} command:\n${output}`);
-}
-
-function exactlyOnce(argv, value, what) {
-  const count = argv.filter(arg => arg === value).length;
-  if (count !== 1) fail(`${what}: expected ${value} once in the expanded command, found ${count}`);
-}
-
-async function expandRecipe(llvm, plan) {
-  for (const key of ['compile_flags', 'include_roots', 'link_flags', 'optimizer_flags']) {
-    if (!Array.isArray(plan[key]) || plan[key].some(item => typeof item !== 'string')) {
-      fail(`link-plan.json: ${key} must be an array of strings`);
-    }
-  }
-  const run = async (args, files) => {
-    const chunks = [];
-    const sink = bytes => { if (bytes) chunks.push(Buffer.from(bytes)); };
-    try {
-      await llvm.runLLVM(['clang', '-###', ...args], files, { stdout: sink, stderr: sink, fetchProgress: () => {} });
-    } catch (error) {
-      fail(`clang -### failed (${error.message}):\n${Buffer.concat(chunks).toString()}`);
-    }
-    return Buffer.concat(chunks).toString();
-  };
-  const includes = plan.include_roots.flatMap(root => ['-I', `${HEADERS_MOUNT}/${root}`]);
-  const cc1 = driverCommand(await run(['--target=wasm32-wasip1', ...plan.compile_flags, ...includes,
-    '-I', UNIT_DIRECTORY, '-c', UNIT_SOURCE, '-o', UNIT_OBJECT], { work: { 'PLAYGROUND_UNIT.c': '' } }), 'clang');
-  if (cc1[1] !== '-cc1') fail('clang -### did not expand to an in-process -cc1 command');
-  for (const value of [UNIT_SOURCE, UNIT_DIRECTORY, UNIT_OBJECT, 'PLAYGROUND_UNIT.c']) exactlyOnce(cc1, value, 'cc1');
-  if (!cc1.includes('-O1')) fail('cc1: expected -O1 optimization flag for playground user C compilation');
-  const placeholders = { 'PLAYGROUND_ENTRY.o': '', 'PLAYGROUND_UNITS.o': '' };
-  const archives = Object.fromEntries(SDK_ARCHIVES.map(name => [name, '']));
-  const ld = driverCommand(await run(['--target=wasm32-wasip1', ...plan.link_flags, '-o', LINK_OUTPUT, LINK_ENTRY,
-    LINK_UNITS, ...SDK_ARCHIVES.map(name => `${ARCHIVES_MOUNT}/${name}`)],
-  { ...placeholders, titan: { lib: archives } }), 'wasm-ld');
-  for (const value of [LINK_OUTPUT, LINK_ENTRY, LINK_UNITS, `${ARCHIVES_MOUNT}/titan.a`]) exactlyOnce(ld, value, 'wasm-ld');
-  const memory = ld.findIndex(arg => arg.startsWith('--max-memory='));
-  if (memory === -1 || ld.findLastIndex(arg => arg.startsWith('--max-memory=')) !== memory) {
-    fail('wasm-ld: expected exactly one --max-memory');
-  }
-  ld[memory] = `--max-memory=${PLAYGROUND_MAX_MEMORY}`;
-  if (ld.some(arg => arg === '--allow-undefined' || arg.includes('-group'))) {
-    fail('wasm-ld: the link must not allow undefined symbols or use archive groups');
-  }
-  // Playground override (CONTRACTS.md §1, option B): no post-link Binaryen
-  // optimization level. On a 9 MB validation image `-O1` costs ~10 s per Run;
-  // `--debuginfo --stack-check` and every feature flag stay as planned.
-  const levels = plan.optimizer_flags.filter(arg => /^-O/.test(arg));
-  if (levels.length !== 1 || levels[0] !== '-O1') fail(`link-plan.json: expected one -O1 optimizer level, found ${levels}`);
-  const wasmOpt = plan.optimizer_flags.filter(arg => arg !== '-O1');
-  for (const flag of ['--debuginfo', '--stack-check']) {
-    if (!wasmOpt.includes(flag)) fail(`link-plan.json: optimizer flags lack ${flag}`);
-  }
-  return {
-    yowasp: YOWASP_VERSION,
-    cc1,
-    wasmLd: ld,
-    wasmOpt,
-    headers: { mount: HEADERS_MOUNT, roots: plan.include_roots },
-    archives: { mount: ARCHIVES_MOUNT, names: SDK_ARCHIVES, sdkAnchor: `${ARCHIVES_MOUNT}/titan.a` },
-    placeholders: {
-      unitSource: UNIT_SOURCE, unitDirectory: UNIT_DIRECTORY, unitObject: UNIT_OBJECT,
-      unitMainFile: 'PLAYGROUND_UNIT.c', linkOutput: LINK_OUTPUT, linkEntry: LINK_ENTRY, linkUnits: LINK_UNITS,
-    },
-  };
-}
-
-// Translation units compiled through the engine's own Toolchain (packed
-// recipe, sysroot, SDK headers and the adapted YoWASP filesystem), so a broken
-// archive, flag set or path walk fails the pack. The `..` probes carry a
-// decoy header where an ignored `..` would land.
-const PROBES = [
-  ['probe.c', {
-    'probe.c': '#include <stdio.h>\n#include <setjmp.h>\n#include "lua.h"\n#include "lauxlib.h"\n#include "titan.h"\n' +
-      'int playground_probe(lua_State *L) { jmp_buf j; if (setjmp(j)) return 1; lua_pushinteger(L, 1);' +
-      ' return snprintf(0, 0, "%d", 1); }\n',
-  }],
-  ['nested/util.c', {
-    'nested/util.c': '#include "util.ffi.h"\nint util_probe(void) { return UTIL_VALUE; }\n',
-    'nested/util.ffi.h': '#include "../other/deep.ffi.h"\n#define UTIL_VALUE (DEEP_VALUE + 1)\n',
-    'nested/other/deep.ffi.h': '#error "`..` was ignored"\n',
-    'other/deep.ffi.h': '#define DEEP_VALUE 41\n',
-  }],
-  ['.titan-links/main/synthetic/main__entrypoint.c', {
-    '.titan-links/main/synthetic/main__entrypoint.c': '#include "../../../other/deep.ffi.h"\nint entry_probe(void) { return DEEP_VALUE; }\n',
-    '.titan-links/main/synthetic/other/deep.ffi.h': '#error "`..` was ignored"\n',
-    'other/deep.ffi.h': '#define DEEP_VALUE 41\n',
-  }],
-];
 
 const CUI_BINDING_FILES = [
   ['cui.bindings.mjs', 'providers/cui/cui.bindings.mjs'],
@@ -1287,173 +886,185 @@ async function probeToolchain(staging, assets, probeManifest) {
     wasmModule: async name => WebAssembly.compile(assets.get(name).bytes),
     importModule: async name => {
       const mod = await import(pathToFileURL(path.join(staging, name)).href);
-      if (name !== 'llvm.mjs') return mod;
+      if (name !== 'llvm_worker.mjs') return mod;
       return {
         ...mod,
-        runLLVM: (args, files, opts) => {
-          if (Array.isArray(args) && args[0] === 'wasm-ld') lldCalls++;
-          return mod.runLLVM(args, files, opts);
+        openLlvmWorker: async opts => {
+          const worker = await mod.openLlvmWorker(opts);
+          return {
+            ...worker,
+            link: linkOpts => {
+              lldCalls++;
+              return worker.link(linkOpts);
+            },
+          };
         },
       };
     },
   };
   const toolchain = await Toolchain.open(assetSource);
-  for (const [key, files] of PROBES) {
+  try {
+    const baseCompiler = await openCompiler(assetSource);
     try {
-      const object = await toolchain.compile(files, key);
-      if (object.length === 0) fail(`probe ${key} produced an empty object`);
-      if (object.byteOffset !== 0 || object.byteLength !== object.buffer.byteLength) {
-        fail(`probe ${key} returned an untrimmed object buffer (${object.byteLength}/${object.buffer.byteLength})`);
-      }
-    } catch (error) {
-      fail(`probe ${key}: ${error.message}`);
-    }
-  }
-  if (probeManifest.providers?.cui) {
-    const cuiDesc = probeManifest.providers.cui;
-    // Negative pre-lld probes (P4D-1): wrong CUI digest, wrong SDK digest, and missing/duplicate SDK anchor must fail closed.
-    const badHex = '0'.repeat(64);
-    const badCases = [
-      ['wrong cui.a digest', [{ name: 'cui.a', archiveSha256: badHex }, { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 }]],
-      ['wrong titan.a digest', [{ name: 'cui.a', archiveSha256: cuiDesc.archiveSha256 }, { name: 'titan.a', archiveSha256: badHex }]],
-      ['missing titan.a anchor', [{ name: 'cui.a', archiveSha256: cuiDesc.archiveSha256 }]],
-      ['duplicate titan.a anchor', [
-        { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 },
-        { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 },
-      ]],
-    ];
-    for (const [label, emitted] of badCases) {
-      let threw = false;
-      try {
-        verifyEmittedProviders(emitted, toolchain.sdkArchiveSha256, probeManifest);
-      } catch (error) {
-        threw = error instanceof ToolchainError;
-      }
-      if (!threw) fail(`negative link-digest probe (${label}) did not fail closed with ToolchainError`);
-    }
-    // Positive pack-time CUI compile + link probe through real titanc.wasm + YoWASP clang/lld + wasm-opt.
-    const cuiCat = await loadProviderCatalog(assetSource, 'cui');
-    const compiler = await openCompiler(assetSource, { providers: [cuiCat] });
-    try {
-      const builder = new Builder(compiler, 'pack-probe-cui', null, probeManifest);
-      const probeFiles = {
-        'main.titan': 'local cui = import "cui"\nfunction main(_args: {string}): integer\n  const c = cui.rgb(0x112233)\n  if c ~= 0 and #cui.VERSION > 0 then return 0 end\n  return 1\nend\n',
-      };
+      const builder = new Builder(baseCompiler, 'pack-probe-base', null, probeManifest);
       lldCalls = 0;
-      const built = await builder.build(probeFiles, toolchain);
-      if (!built.providers?.includes('cui') || built.image.wasm.length === 0) {
-        fail('pack-time CUI positive probe did not link cui.a cleanly');
+      const built = await builder.build({
+        'main.titan': 'function main(_args: {string}): integer\n  return 0\nend\n',
+      }, toolchain);
+      if (built.image.wasm.length === 0 || built.image.trace.length === 0) {
+        fail('pack-time base probe produced an empty wasm or trace image');
       }
-      if (lldCalls !== 1) fail(`expected positive CUI probe to invoke wasm-ld once, observed ${lldCalls}`);
-      // P4C-5: verify loadProviderArchive returns an opaque handle with no exposed writable bytes,
-      // and link() rejects forged handles carrying an UNCHANGED valid digest label BEFORE wasm-ld runs.
-      const authHandle = await toolchain.loadProviderArchive('cui');
-      if ('bytes' in authHandle) fail('loadProviderArchive leaked writable archive bytes on its public handle');
-      const emitted = compiler.emit_c(probeFiles, '0'.repeat(64));
-      lldCalls = 0;
-      let linkThrew = false;
-      try {
-        await toolchain.link(new Uint8Array(0), [], emitted.providers, [
-          { id: 'cui', name: 'cui.a', sha256: cuiDesc.archiveSha256 },
-        ]);
-      } catch (error) {
-        linkThrew = error instanceof ToolchainError && /not authenticated by this Toolchain/.test(error.message);
-      }
-      if (!linkThrew) fail('negative forged-handle/unchanged-label link probe did not fail closed');
-      if (lldCalls !== 0) fail(`negative link probe invoked wasm-ld ${lldCalls} time(s) instead of 0`);
+      if (lldCalls !== 1) fail(`expected positive base probe to invoke wasm-ld once, observed ${lldCalls}`);
     } finally {
-      compiler.dispose();
+      await baseCompiler.dispose();
     }
-  }
-  if (probeManifest.providers?.gpu) {
-    const gpuDesc = probeManifest.providers.gpu;
-    const badHex = '0'.repeat(64);
-    let gpuDigestThrew = false;
-    try {
-      verifyEmittedProviders(
-        [{ name: 'gpu.a', archiveSha256: badHex }, { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 }],
-        toolchain.sdkArchiveSha256,
-        probeManifest,
-      );
-    } catch (error) {
-      gpuDigestThrew = error instanceof ToolchainError;
-    }
-    if (!gpuDigestThrew) fail('negative link-digest probe (wrong gpu.a digest) did not fail closed with ToolchainError');
-
-    // Positive pack-time gpu-only (gpu.math) probe: must link gpu.a alone (no cui.a) and NOT grant WebGL2.
-    const gpuCat = await loadProviderCatalog(assetSource, 'gpu');
-    const gpuOnlyCompiler = await openCompiler(assetSource, { providers: [gpuCat] });
-    try {
-      const builder = new Builder(gpuOnlyCompiler, 'pack-probe-gpu-only', null, probeManifest);
-      const mathProbeFiles = {
-        'main.titan': 'local gmath = import "gpu.math"\nfunction main(_args: {string}): integer\n  const v = gmath.vec3(1.0, 2.0, 3.0)\n  if v.x > 0.5 then return 0 end\n  return 1\nend\n',
-      };
-      lldCalls = 0;
-      const builtMath = await builder.build(mathProbeFiles, toolchain);
-      if (!builtMath.providers?.includes('gpu') || builtMath.providers.includes('cui') || builtMath.gpuWebgl === true) {
-        fail(`pack-time gpu.math probe produced unexpected providers=${JSON.stringify(builtMath.providers)} gpuWebgl=${String(builtMath.gpuWebgl)}`);
-      }
-      if (lldCalls !== 1) fail(`expected positive gpu.math probe to invoke wasm-ld once, observed ${lldCalls}`);
-      // Verify forged gpu archive handle is rejected before wasm-ld runs.
-      const authGpuHandle = await toolchain.loadProviderArchive('gpu');
-      if ('bytes' in authGpuHandle) fail('loadProviderArchive("gpu") leaked writable archive bytes');
-      const emittedMath = gpuOnlyCompiler.emit_c(mathProbeFiles, '0'.repeat(64));
-      lldCalls = 0;
-      let forgedThrew = false;
-      try {
-        await toolchain.link(new Uint8Array(0), [], emittedMath.providers, [
-          { id: 'gpu', name: 'gpu.a', sha256: gpuDesc.archiveSha256 },
-        ]);
-      } catch (error) {
-        forgedThrew = error instanceof ToolchainError && /not authenticated by this Toolchain/.test(error.message);
-      }
-      if (!forgedThrew || lldCalls !== 0) fail('negative forged gpu archive handle probe did not fail closed before lld');
-    } finally {
-      gpuOnlyCompiler.dispose();
-    }
-
-    // Positive pack-time cui+gpu probe when both providers are present: verifies [gpu.a, cui.a, titan.a] order + gpuWebgl=true.
     if (probeManifest.providers?.cui) {
+      const cuiDesc = probeManifest.providers.cui;
+      const badHex = '0'.repeat(64);
+      const badCases = [
+        ['wrong cui.a digest', [{ name: 'cui.a', archiveSha256: badHex }, { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 }]],
+        ['wrong titan.a digest', [{ name: 'cui.a', archiveSha256: cuiDesc.archiveSha256 }, { name: 'titan.a', archiveSha256: badHex }]],
+        ['missing titan.a anchor', [{ name: 'cui.a', archiveSha256: cuiDesc.archiveSha256 }]],
+        ['duplicate titan.a anchor', [
+          { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 },
+          { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 },
+        ]],
+      ];
+      for (const [label, emitted] of badCases) {
+        let threw = false;
+        try {
+          verifyEmittedProviders(emitted, toolchain.sdkArchiveSha256, probeManifest);
+        } catch (error) {
+          threw = error instanceof ToolchainError;
+        }
+        if (!threw) fail(`negative link-digest probe (${label}) did not fail closed with ToolchainError`);
+      }
       const cuiCat = await loadProviderCatalog(assetSource, 'cui');
-      const comboCompiler = await openCompiler(assetSource, { providers: [cuiCat, gpuCat] });
+      const compiler = await openCompiler(assetSource, { providers: [cuiCat] });
       try {
-        const builder = new Builder(comboCompiler, 'pack-probe-cui-gpu', null, probeManifest);
-        const comboFiles = {
-          'main.titan': 'local cui = import "cui"\nlocal gcui = import "gpu.cui"\nfunction main(_args: {string}): integer\n  const _c = cui.rgb(0x112233)\n  local h: gcui.Host? = nil\n  if h == nil then return 0 end\n  return 1\nend\n',
+        const builder = new Builder(compiler, 'pack-probe-cui', null, probeManifest);
+        const probeFiles = {
+          'main.titan': 'local cui = import "cui"\nfunction main(_args: {string}): integer\n  const c = cui.rgb(0x112233)\n  if c ~= 0 and #cui.VERSION > 0 then return 0 end\n  return 1\nend\n',
         };
         lldCalls = 0;
-        const builtCombo = await builder.build(comboFiles, toolchain);
-        if (!builtCombo.providers || builtCombo.providers.join(',') !== 'gpu,cui' || builtCombo.gpuWebgl !== true) {
-          fail(`pack-time cui+gpu probe produced unexpected providers=${JSON.stringify(builtCombo.providers)} gpuWebgl=${String(builtCombo.gpuWebgl)}`);
+        const built = await builder.build(probeFiles, toolchain);
+        if (!built.providers?.includes('cui') || built.image.wasm.length === 0) {
+          fail('pack-time CUI positive probe did not link cui.a cleanly');
         }
-        if (lldCalls !== 1) fail(`expected positive cui+gpu probe to invoke wasm-ld once, observed ${lldCalls}`);
+        if (lldCalls !== 1) fail(`expected positive CUI probe to invoke wasm-ld once, observed ${lldCalls}`);
+        const authHandle = await toolchain.loadProviderArchive('cui');
+        if ('bytes' in authHandle) fail('loadProviderArchive leaked writable archive bytes on its public handle');
+        const emitted = await compiler.emit(probeFiles, '0'.repeat(64));
+        lldCalls = 0;
+        let linkThrew = false;
+        try {
+          toolchain.link(new Uint8Array(0), [], emitted.providers, [
+            { id: 'cui', name: 'cui.a', sha256: cuiDesc.archiveSha256 },
+          ]);
+        } catch (error) {
+          linkThrew = error instanceof ToolchainError && /not authenticated by this Toolchain/.test(error.message);
+        }
+        if (!linkThrew || lldCalls !== 0) fail('negative forged-handle/unchanged-label link probe did not fail closed before lld');
       } finally {
-        comboCompiler.dispose();
+        await compiler.dispose();
       }
     }
+    if (probeManifest.providers?.gpu) {
+      const gpuDesc = probeManifest.providers.gpu;
+      const badHex = '0'.repeat(64);
+      let gpuDigestThrew = false;
+      try {
+        verifyEmittedProviders(
+          [{ name: 'gpu.a', archiveSha256: badHex }, { name: 'titan.a', archiveSha256: toolchain.sdkArchiveSha256 }],
+          toolchain.sdkArchiveSha256,
+          probeManifest,
+        );
+      } catch (error) {
+        gpuDigestThrew = error instanceof ToolchainError;
+      }
+      if (!gpuDigestThrew) fail('negative link-digest probe (wrong gpu.a digest) did not fail closed with ToolchainError');
+      const gpuCat = await loadProviderCatalog(assetSource, 'gpu');
+      const gpuOnlyCompiler = await openCompiler(assetSource, { providers: [gpuCat] });
+      try {
+        const builder = new Builder(gpuOnlyCompiler, 'pack-probe-gpu-only', null, probeManifest);
+        const mathProbeFiles = {
+          'main.titan': 'local gmath = import "gpu.math"\nfunction main(_args: {string}): integer\n  const v = gmath.vec3(1.0, 2.0, 3.0)\n  if v.x > 0.5 then return 0 end\n  return 1\nend\n',
+        };
+        lldCalls = 0;
+        const builtMath = await builder.build(mathProbeFiles, toolchain);
+        if (!builtMath.providers?.includes('gpu') || builtMath.providers.includes('cui') || builtMath.gpuWebgl === true) {
+          fail(`pack-time gpu.math probe produced unexpected providers=${JSON.stringify(builtMath.providers)} gpuWebgl=${String(builtMath.gpuWebgl)}`);
+        }
+        if (lldCalls !== 1) fail(`expected positive gpu.math probe to invoke wasm-ld once, observed ${lldCalls}`);
+        const authGpuHandle = await toolchain.loadProviderArchive('gpu');
+        if ('bytes' in authGpuHandle) fail('loadProviderArchive("gpu") leaked writable archive bytes');
+        const emittedMath = await gpuOnlyCompiler.emit(mathProbeFiles, '0'.repeat(64));
+        lldCalls = 0;
+        let forgedThrew = false;
+        try {
+          toolchain.link(new Uint8Array(0), [], emittedMath.providers, [
+            { id: 'gpu', name: 'gpu.a', sha256: gpuDesc.archiveSha256 },
+          ]);
+        } catch (error) {
+          forgedThrew = error instanceof ToolchainError && /not authenticated by this Toolchain/.test(error.message);
+        }
+        if (!forgedThrew || lldCalls !== 0) fail('negative forged gpu archive handle probe did not fail closed before lld');
+      } finally {
+        await gpuOnlyCompiler.dispose();
+      }
+      if (probeManifest.providers?.cui) {
+        const cuiCat = await loadProviderCatalog(assetSource, 'cui');
+        const comboCompiler = await openCompiler(assetSource, { providers: [cuiCat, gpuCat] });
+        try {
+          const builder = new Builder(comboCompiler, 'pack-probe-cui-gpu', null, probeManifest);
+          const comboFiles = {
+            'main.titan': 'local cui = import "cui"\nlocal gcui = import "gpu.cui"\nfunction main(_args: {string}): integer\n  const _c = cui.rgb(0x112233)\n  local h: gcui.Host? = nil\n  if h == nil then return 0 end\n  return 1\nend\n',
+          };
+          lldCalls = 0;
+          const builtCombo = await builder.build(comboFiles, toolchain);
+          if (!builtCombo.providers || builtCombo.providers.join(',') !== 'gpu,cui' || builtCombo.gpuWebgl !== true) {
+            fail(`pack-time cui+gpu probe produced unexpected providers=${JSON.stringify(builtCombo.providers)} gpuWebgl=${String(builtCombo.gpuWebgl)}`);
+          }
+          if (lldCalls !== 1) fail(`expected positive cui+gpu probe to invoke wasm-ld once, observed ${lldCalls}`);
+        } finally {
+          await comboCompiler.dispose();
+        }
+      }
+    }
+  } finally {
+    toolchain.dispose();
   }
 }
 
-async function loadAdaptedLlvm(staging, assets) {
-  for (const name of ['llvm.mjs', 'wasm-opt.mjs', 'titanc.mjs']) {
-    if (assets.has(name)) fs.writeFileSync(path.join(staging, name), assets.get(name).bytes);
+function validateFormat2Lock(id, lockWrapper, providerSha, targetAbiKey) {
+  if (!lockWrapper || typeof lockWrapper !== 'object' || Array.isArray(lockWrapper) ||
+      !lockWrapper.lock || typeof lockWrapper.lock !== 'object' || Array.isArray(lockWrapper.lock) ||
+      !lockWrapper.catalog || typeof lockWrapper.catalog !== 'object' || Array.isArray(lockWrapper.catalog) ||
+      !lockWrapper.archive || typeof lockWrapper.archive !== 'object' || Array.isArray(lockWrapper.archive)) {
+    fail(`${id}.lock.json must contain non-optional lock, archive, and catalog objects`);
   }
-  const llvm = await import(pathToFileURL(path.join(staging, 'llvm.mjs')).href);
-  llvm.provideResources({
-    modules: async () => Object.fromEntries(await Promise.all(LLVM_CORE_MODULES.map(async name =>
-      [name, await WebAssembly.compile(assets.get(name).bytes)]))),
-    archive: async () => assets.get('llvm-resources-c99.tar').bytes.slice().buffer,
-  });
-  return llvm;
+  const { lock } = lockWrapper;
+  if (lock.format !== '2' || lock.name !== `${id}.a` ||
+      typeof lock.abi_key !== 'string' || !HEX64.test(lock.abi_key) ||
+      typeof lock.members_sha256 !== 'string' || !HEX64.test(lock.members_sha256) ||
+      typeof lock.sdk_sha256 !== 'string' || !HEX64.test(lock.sdk_sha256) ||
+      typeof lock.archive_sha256 !== 'string' || !HEX64.test(lock.archive_sha256) ||
+      typeof lock.catalog_sha256 !== 'string' || !HEX64.test(lock.catalog_sha256)) {
+    fail(`unexpected ${id}.lock.json identity (${lock.name}/format=${lock.format})`);
+  }
+  if (lock.sdk_sha256 !== providerSha) {
+    fail(`${id}.lock.json sdk_sha256 (${lock.sdk_sha256}) does not match titan.a (${providerSha})`);
+  }
+  if (lock.abi_key !== targetAbiKey) {
+    fail(`${id}.lock.json abi_key (${lock.abi_key}) does not match target.tpk (${targetAbiKey})`);
+  }
 }
 
 async function pack(options) {
-  for (const key of ['titan-bundle', 'titan-revision', 'wasm-opt', 'wasi-sdk', 'out']) {
+  for (const key of ['titan-bundle', 'titan-revision', 'wasm-opt', 'out']) {
     if (!options[key]) fail(`missing --${key}`);
   }
   if (!/^[0-9a-f]{7,40}$/.test(options['titan-revision'])) fail('--titan-revision must be a git commit id');
-  const fflateVersion = readJson(path.join(ROOT, 'node_modules', 'fflate', 'package.json')).version;
-  if (fflateVersion !== FFLATE_VERSION) fail(`fflate ${FFLATE_VERSION} required, found ${fflateVersion}`);
   const bundle = path.resolve(options['titan-bundle']);
   const out = path.resolve(options.out);
   const assets = new Map();
@@ -1463,15 +1074,6 @@ async function pack(options) {
     if (assets.has(name)) fail(`duplicate asset ${name}`);
     assets.set(name, { tier, bytes });
   };
-  const yowasp = path.join(ROOT, 'node_modules', '@yowasp', 'clang');
-  const yowaspVersion = readJson(path.join(yowasp, 'package.json')).version;
-  if (yowaspVersion !== YOWASP_VERSION) fail(`@yowasp/clang ${YOWASP_VERSION} required, found ${yowaspVersion}`);
-  for (const name of LLVM_CORE_MODULES) add(name, 2, read(path.join(yowasp, 'gen', name)));
-  add('llvm-resources-c99.tar', 2, buildC99Archive(read(path.join(yowasp, 'gen', 'llvm-resources.tar')),
-    path.resolve(options['wasi-sdk'])));
-  const resourceBytes = [...LLVM_CORE_MODULES, 'llvm-resources-c99.tar']
-    .reduce((sum, name) => sum + assets.get(name).bytes.length, 0);
-  add('llvm.mjs', 2, adaptYowaspBundle(read(path.join(yowasp, 'gen', 'bundle.js')), resourceBytes));
 
   const wasmOptDir = path.resolve(options['wasm-opt']);
   const wasmOptRecord = readJson(path.join(wasmOptDir, 'wasm-opt.json'));
@@ -1488,41 +1090,39 @@ async function pack(options) {
   for (const name of fs.readdirSync(emscriptenDir).sort()) {
     add(`licenses/emscripten/${name}`, 2, read(path.join(emscriptenDir, name)));
   }
-  // YoWASP (Apache-2.0 package, ISC runtime, bundled nanotar and jco glue),
-  // LLVM for Clang/LLD/compiler-rt, and wasi-libc for the packed sysroot.
+  // LLVM 23 and wasi-libc notices for code linked into every image.
   for (const name of fs.readdirSync(NOTICES_DIR).sort()) add(`licenses/toolchain/${name}`, 2, read(path.join(NOTICES_DIR, name)));
 
   for (const name of TITAN_TIER1) add(name, 1, read(path.join(bundle, name)));
   for (const name of TITAN_TIER2) add(name, 2, read(path.join(bundle, name)));
   const linkPlan = readJson(path.join(bundle, 'link-plan.json'));
+  if (linkPlan.abi !== 3 || linkPlan.target?.profile !== 'validation' || !HEX64.test(linkPlan.target?.abi_key ?? '')) {
+    fail(`link-plan.json must describe an ABI 3 validation bundle`);
+  }
+  const compilerPlan = linkPlan.compiler_wasm;
+  if (!compilerPlan || compilerPlan.path !== 'titanc.wasm.gz' || compilerPlan.encoding !== 'gzip') {
+    fail('link-plan.json must describe gzip compiler_wasm titanc.wasm.gz');
+  }
+  const workerPlan = linkPlan.llvm_worker;
+  if (!workerPlan || workerPlan.path !== 'llvm-worker.wasm.gz' || workerPlan.encoding !== 'gzip') {
+    fail('link-plan.json must describe gzip llvm_worker llvm-worker.wasm.gz');
+  }
+  const dtsPlan = linkPlan.dts_bundle;
+  if (!dtsPlan || dtsPlan.path !== 'dts-bundle.lua' ||
+      assets.get('dts-bundle.lua').bytes.length !== dtsPlan.bytes ||
+      sha256(assets.get('dts-bundle.lua').bytes) !== dtsPlan.sha256) {
+    fail('dts-bundle.lua does not match link-plan.json');
+  }
   const providerPlan = linkPlan.provider_archive;
   if (!providerPlan || providerPlan.path !== 'titan.a.gz' || providerPlan.encoding !== 'gzip') {
     fail('link-plan.json must describe gzip provider_archive titan.a.gz');
   }
-  const providerGz = read(path.join(bundle, 'titan.a.gz'));
-  let providerRaw;
-  try {
-    providerRaw = new Uint8Array(zlib.gunzipSync(providerGz, { maxOutputLength: MAX_DECODED_BYTES }));
-  } catch (error) {
-    fail(`cannot gunzip titan.a.gz: ${error.message}`);
-  }
-  const providerSha = sha256(providerRaw);
-  if (providerRaw.length !== providerPlan.bytes || providerSha !== providerPlan.sha256) {
-    fail(`titan.a.gz decoded payload (${providerRaw.length} B, ${providerSha}) does not match link-plan.json`);
-  }
-  let analysis;
-  try {
-    analysis = decodeAnalysisTarget(assets.get('analysis-target').bytes);
-  } catch (error) {
-    fail(`invalid analysis-target descriptor: ${error.message}`);
-  }
-  if (analysis.provider_sha256 !== providerSha) {
-    fail(`analysis-target provider_sha256 (${analysis.provider_sha256}) does not match titan.a (${providerSha})`);
-  }
-  const absentSha = sha256(assets.get('absent-modules').bytes);
-  if (analysis.absent_sha256 !== absentSha) {
-    fail(`analysis-target absent_sha256 (${analysis.absent_sha256}) does not match absent-modules (${absentSha})`);
-  }
+  add('titanc.wasm', 1, gunzipChecked(path.join(bundle, 'titanc.wasm.gz'), compilerPlan.bytes, compilerPlan.sha256, 'titanc.wasm.gz'));
+  add('llvm-worker.wasm', 2, gunzipChecked(path.join(bundle, 'llvm-worker.wasm.gz'), workerPlan.bytes, workerPlan.sha256, 'llvm-worker.wasm.gz'));
+  const providerRaw = gunzipChecked(path.join(bundle, 'titan.a.gz'), providerPlan.bytes, providerPlan.sha256, 'titan.a.gz');
+  const providerSha = providerPlan.sha256;
+  const sdkAbsentSha256 = sha256(assets.get('absent-modules').bytes);
+  const sdkTargetAbiKey = linkPlan.target.abi_key;
   add('titan.a', 2, providerRaw);
   const titanNotices = [['LICENSE', 'licenses/titan-LICENSE.txt'], ['THIRD_PARTY_NOTICES.md', 'licenses/titan-THIRD_PARTY_NOTICES.md']];
   const licenseDir = path.join(bundle, 'LICENSES');
@@ -1571,7 +1171,7 @@ async function pack(options) {
     if (typeof cuiRevision !== 'string' || !HEX40.test(cuiRevision)) {
       fail(`--cui-revision must be a 40-hex lowercase commit SHA (got ${String(cuiRevision)})`);
     }
-    const cuiVersion = sourcesJson.titanCui?.version ?? '0.1.0';
+    const cuiVersion = sourcesJson.titanCui?.version ?? '0.5.0';
     verifyCleanCuiCheckout(cuiCheckoutDir, cuiRevision);
     const cuiLockRaw = read(path.join(cuiProviderDir, 'cui.lock.json'));
     const cuiLockWrapper = JSON.parse(new TextDecoder().decode(cuiLockRaw));
@@ -1581,12 +1181,8 @@ async function pack(options) {
         !cuiLockWrapper.archive || typeof cuiLockWrapper.archive !== 'object' || Array.isArray(cuiLockWrapper.archive)) {
       fail('cui.lock.json must contain non-optional lock, archive, and catalog objects');
     }
+    validateFormat2Lock('cui', cuiLockWrapper, providerSha, sdkTargetAbiKey);
     const lock = cuiLockWrapper.lock;
-    if (lock.name !== 'cui.a' || lock.build_profile !== 'validation' || lock.abi !== '2' || lock.series !== '0.6' ||
-        typeof lock.release !== 'string' || !lock.release ||
-        typeof lock.target_fingerprint_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(lock.target_fingerprint_sha256)) {
-      fail(`unexpected cui.lock.json identity (${lock.name}/${lock.build_profile}/abi=${lock.abi}/series=${lock.series})`);
-    }
     const cuiCatalogRaw = read(path.join(cuiProviderDir, 'cui_catalog.bin'));
     const cuiCatalogSha = sha256(cuiCatalogRaw);
     if (cuiLockWrapper.catalog.path !== 'cui_catalog.bin' || cuiLockWrapper.catalog.bytes !== cuiCatalogRaw.length) {
@@ -1659,7 +1255,7 @@ async function pack(options) {
     if (typeof gpuRevision !== 'string' || !HEX40.test(gpuRevision)) {
       fail(`--gpu-revision must be a 40-hex lowercase commit SHA (got ${String(gpuRevision)})`);
     }
-    const gpuVersion = sourcesJson.titanGpu?.version ?? '0.1.0';
+    const gpuVersion = sourcesJson.titanGpu?.version ?? '0.3.0';
     verifyCleanGpuCheckout(gpuCheckoutDir, gpuRevision);
     const gpuLockRaw = read(path.join(gpuProviderDir, 'gpu.lock.json'));
     const gpuLockWrapper = JSON.parse(new TextDecoder().decode(gpuLockRaw));
@@ -1669,12 +1265,8 @@ async function pack(options) {
         !gpuLockWrapper.archive || typeof gpuLockWrapper.archive !== 'object' || Array.isArray(gpuLockWrapper.archive)) {
       fail('gpu.lock.json must contain non-optional lock, archive, and catalog objects');
     }
+    validateFormat2Lock('gpu', gpuLockWrapper, providerSha, sdkTargetAbiKey);
     const lock = gpuLockWrapper.lock;
-    if (lock.name !== 'gpu.a' || lock.build_profile !== 'validation' || lock.abi !== '2' || lock.series !== '0.6' ||
-        typeof lock.release !== 'string' || !lock.release ||
-        typeof lock.target_fingerprint_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(lock.target_fingerprint_sha256)) {
-      fail(`unexpected gpu.lock.json identity (${lock.name}/${lock.build_profile}/abi=${lock.abi}/series=${lock.series})`);
-    }
     const gpuCatalogRaw = read(path.join(gpuProviderDir, 'gpu_catalog.bin'));
     const gpuCatalogSha = sha256(gpuCatalogRaw);
     if (gpuLockWrapper.catalog.path !== 'gpu_catalog.bin' || gpuLockWrapper.catalog.bytes !== gpuCatalogRaw.length) {
@@ -1734,7 +1326,7 @@ async function pack(options) {
   const versionId = options.preview ? `${baseVersion}-preview-${randomBytes(4).toString('hex')}` : baseVersion;
   if (!isValidVersionId(versionId)) fail(`invalid playground version ${JSON.stringify(versionId)}`);
   for (const inputDir of [
-    options['titan-bundle'], options['wasm-opt'], options['wasi-sdk'],
+    options['titan-bundle'], options['wasm-opt'],
     cuiProviderDir, cuiCheckoutDir, gpuProviderDir, gpuCheckoutDir,
   ]) {
     if (inputDir && pathsOverlap(out, inputDir)) {
@@ -1749,15 +1341,23 @@ async function pack(options) {
   fs.mkdirSync(out, { recursive: true });
   const staging = fs.mkdtempSync(path.join(out, '.staging-'));
   try {
-    const llvm = await loadAdaptedLlvm(staging, assets);
-    const recipe = await expandRecipe(llvm, linkPlan);
-    add('llvm-recipe.json', 2, text.encode(JSON.stringify(recipe, null, 2) + '\n'));
+    for (const name of ['titanc.mjs', 'titanc.runner.mjs', 'titanc.runner.worker.mjs', 'llvm_worker.mjs', 'wasm-opt.mjs']) {
+      fs.writeFileSync(path.join(staging, name), assets.get(name).bytes);
+    }
+    const { parseBrowserTargetPack } = await import(pathToFileURL(path.join(staging, 'llvm_worker.mjs')).href);
+    const parsedPack = parseBrowserTargetPack(assets.get('target.tpk').bytes);
+    const parsedAbiKey = Buffer.from(parsedPack.abiKey).toString('hex');
+    if (parsedPack.profile !== 'validation' || parsedAbiKey !== sdkTargetAbiKey) {
+      fail(`target.tpk (${parsedPack.profile}/${parsedAbiKey}) does not match link-plan.json (validation/${sdkTargetAbiKey})`);
+    }
     await probeToolchain(staging, assets, {
-      schema: 2,
+      schema: 3,
       version: versionId,
       titanRevision: options['titan-revision'],
       profile: 'validation',
       sdkArchiveSha256: providerSha,
+      sdkAbsentSha256,
+      sdkTargetAbiKey,
       sdkSqliteSha256,
       sdkStorageWorkerSha256,
       ...(providers ? { providers } : {}),
@@ -1770,7 +1370,7 @@ async function pack(options) {
   const rows = [...assets.keys()].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map(name => {
     const { tier, bytes } = assets.get(name);
     const encoding = encodingOf(name);
-    const wire = encoding === 'gzip' ? gzipSync(bytes, { level: 9, mtime: 0 }) : bytes;
+    const wire = encoding === 'gzip' ? canonicalGzip(bytes) : bytes;
     if (wire.length >= MAX_WIRE_BYTES) {
       fail(`${name}: wire size ${wire.length} bytes reaches/exceeds ${MAX_WIRE_BYTES} byte limit`);
     }
@@ -1785,11 +1385,13 @@ async function pack(options) {
     };
   });
   const manifestObj = {
-    schema: 2,
+    schema: 3,
     version: versionId,
     titanRevision: options['titan-revision'],
     profile: 'validation',
     sdkArchiveSha256: providerSha,
+    sdkAbsentSha256,
+    sdkTargetAbiKey,
     sdkSqliteSha256,
     sdkStorageWorkerSha256,
     ...(providers ? { providers } : {}),
@@ -1823,7 +1425,7 @@ async function pack(options) {
   } finally {
     if (fs.existsSync(publishStage)) fs.rmSync(publishStage, { recursive: true, force: true });
   }
-  console.log(`playground assets ${versionId} (${rows.length} files, schema 2) in ${versionDir}`);
+  console.log(`playground assets ${versionId} (${rows.length} files, schema 3) in ${versionDir}`);
   for (const row of rows) {
     let line = `  tier ${row.tier}  wire ${String(row.wireBytes).padStart(10)}  raw ${String(row.bytes).padStart(10)}  ${row.encoding.padEnd(8)}  ${row.path}`;
     if (options.measure) {
@@ -1870,7 +1472,7 @@ if (import.meta.main) {
     allowPositionals: true,
     options: {
       'titan-bundle': { type: 'string' }, 'titan-revision': { type: 'string' }, 'wasm-opt': { type: 'string' },
-      'wasi-sdk': { type: 'string' }, 'cui-provider': { type: 'string' }, 'cui-dir': { type: 'string' },
+      'cui-provider': { type: 'string' }, 'cui-dir': { type: 'string' },
       'cui-revision': { type: 'string' }, 'cui-repo': { type: 'string' },
       'gpu-provider': { type: 'string' }, 'gpu-dir': { type: 'string' },
       'gpu-revision': { type: 'string' }, 'gpu-repo': { type: 'string' },

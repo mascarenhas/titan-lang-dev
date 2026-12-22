@@ -87,7 +87,7 @@ function parseManifest(bytes, source) {
     fail(`${source}: invalid JSON (${error.message})`);
   }
   const bad = (why) => fail(`${source}: ${why}`);
-  if (manifest?.schema !== 2) bad("schema must be 2");
+  if (manifest?.schema !== 3) bad("schema must be 3");
   if (manifest.profile !== "validation") bad("profile must be 'validation'");
   if (typeof manifest.titanRevision !== "string" || !manifest.titanRevision) bad("missing titanRevision");
   if (!isValidVersionId(manifest.version)) bad("invalid playground manifest version");
@@ -118,7 +118,7 @@ function parseManifest(bytes, source) {
     byPath.set(p, row);
     previous = p;
   }
-  for (const field of ["sdkArchiveSha256", "sdkSqliteSha256", "sdkStorageWorkerSha256"]) {
+  for (const field of ["sdkArchiveSha256", "sdkAbsentSha256", "sdkTargetAbiKey", "sdkSqliteSha256", "sdkStorageWorkerSha256"]) {
     if (manifest[field] !== undefined && (typeof manifest[field] !== "string" || !HEX64.test(manifest[field]))) {
       bad(`${field} must be a 64-hex lowercase SHA-256`);
     }
@@ -153,6 +153,9 @@ function parseManifest(bytes, source) {
       }
       if (typeof manifest.sdkArchiveSha256 !== "string" || !HEX64.test(manifest.sdkArchiveSha256)) {
         bad(`manifest with providers.${id} must declare sdkArchiveSha256`);
+      }
+      if (typeof manifest.sdkTargetAbiKey !== "string" || !HEX64.test(manifest.sdkTargetAbiKey)) {
+        bad(`manifest with providers.${id} must declare sdkTargetAbiKey`);
       }
       if (!desc.bindings || typeof desc.bindings !== "object" || Array.isArray(desc.bindings)) {
         bad(`provider ${id} bindings map is missing`);
@@ -195,6 +198,7 @@ function parseManifest(bytes, source) {
 function expectedTopLevelDigests(manifest) {
   const map = new Map();
   if (manifest.sdkArchiveSha256) map.set("titan.a", manifest.sdkArchiveSha256);
+  if (manifest.sdkAbsentSha256) map.set("absent-modules", manifest.sdkAbsentSha256);
   if (manifest.sdkSqliteSha256) map.set("titan-sqlite3-service.wasm", manifest.sdkSqliteSha256);
   if (manifest.sdkStorageWorkerSha256) map.set("titan-storage-relay-worker.mjs", manifest.sdkStorageWorkerSha256);
   for (const id of ["cui", "gpu"]) {
@@ -235,10 +239,17 @@ function validateProviderLockPayload(id, bytes, manifest, where) {
     fail(`${where}: ${lockFile} catalog metadata does not match manifest ${desc.catalogPath}`);
   }
   const { lock } = wrapper;
-  if (lock.abi !== "2" || lock.series !== "0.6" || lock.build_profile !== manifest.profile ||
-      lock.name !== desc.archiveName || typeof lock.release !== "string" || !lock.release ||
-      typeof lock.target_fingerprint_sha256 !== "string" || !HEX64.test(lock.target_fingerprint_sha256)) {
+  if (lock.format !== "2" || lock.name !== desc.archiveName ||
+      typeof lock.abi_key !== "string" || !HEX64.test(lock.abi_key) ||
+      typeof lock.members_sha256 !== "string" || !HEX64.test(lock.members_sha256) ||
+      typeof lock.sdk_sha256 !== "string" || !HEX64.test(lock.sdk_sha256)) {
     fail(`${where}: ${lockFile} lock identity fields are missing or invalid`);
+  }
+  if (manifest.sdkArchiveSha256 && lock.sdk_sha256 !== manifest.sdkArchiveSha256) {
+    fail(`${where}: ${lockFile} sdk_sha256 (${lock.sdk_sha256}) != manifest (${manifest.sdkArchiveSha256})`);
+  }
+  if (manifest.sdkTargetAbiKey && lock.abi_key !== manifest.sdkTargetAbiKey) {
+    fail(`${where}: ${lockFile} abi_key (${lock.abi_key}) != manifest (${manifest.sdkTargetAbiKey})`);
   }
   if (lock.archive_sha256 !== desc.archiveSha256) {
     fail(`${where}: ${lockFile} archive_sha256 (${String(lock.archive_sha256)}) != manifest (${desc.archiveSha256})`);
@@ -573,8 +584,9 @@ async function verifyLive({ version, titanRevision, cuiRevision, cuiRepo, gpuRev
     if (cui.revision !== cuiRevision) {
       fail(`${manifestUrl} was built from titan-cui ${cui.revision}, but the pinned titan-cui revision is ${cuiRevision}`);
     }
-    if (!manifest.sdkArchiveSha256 || !manifest.sdkSqliteSha256 || !manifest.sdkStorageWorkerSha256) {
-      fail(`${manifestUrl} is missing top-level SDK digests required for 0.6.5+ CUI/SQLite verification`);
+    if (!manifest.sdkArchiveSha256 || !manifest.sdkAbsentSha256 || !manifest.sdkTargetAbiKey ||
+        !manifest.sdkSqliteSha256 || !manifest.sdkStorageWorkerSha256) {
+      fail(`${manifestUrl} is missing top-level SDK digests required for 0.7.0+ CUI/SQLite verification`);
     }
   }
   if (gpuRevision !== undefined) {

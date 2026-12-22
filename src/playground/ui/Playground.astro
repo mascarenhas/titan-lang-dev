@@ -227,14 +227,13 @@ const tabs = ["output", "preview", "problems", "inspect"] as const;
         <div class="pg-panel" id="pg-panel-inspect" data-panel="inspect" role="tabpanel" hidden>
           <div class="pg-inspect" data-pg="inspect" data-empty>
             <div class="pg-subtabs">
-              <span class="pg-kicker">{copy.inspect.generatedC}</span>
-              <span class="pg-chips" role="tablist" aria-label={copy.inspect.generatedC} data-pg="inspect-chips"></span>
+              <span class="pg-kicker">{copy.inspect.emittedIr}</span>
               <span class="pg-spacer"></span>
               <span class="pg-stale" data-pg="inspect-stale" hidden>{copy.inspect.stale}</span>
               <span class="pg-hint" data-pg="inspect-hint"></span>
             </div>
             <p class="pg-inspect-empty" data-pg="inspect-empty">{copy.inspect.empty}</p>
-            <div class="pg-ccode" data-pg="inspect-code"></div>
+            <div class="pg-wasm" data-pg="inspect-units"></div>
             <div class="pg-wasm" data-pg="inspect-wasm"><p class="pg-muted">{copy.inspect.wasmEmpty}</p></div>
           </div>
         </div>

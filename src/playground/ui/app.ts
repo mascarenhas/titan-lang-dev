@@ -209,7 +209,7 @@ export function startPlayground(app: HTMLElement): void {
       cursorLine = line;
       cursorColumn = column;
       renderEditorStatus();
-      if (tab === "inspect" && isTitanPath(path)) inspect.followSource(path, line);
+      if (tab === "inspect" && isTitanPath(path)) void refreshEmit();
     },
     hover: async (path, offset) => {
       if (!engine || tier1 !== "ready") return null;
@@ -262,11 +262,6 @@ export function startPlayground(app: HTMLElement): void {
   });
 
   const inspect = createInspect(part(app, "inspect"), {
-    revealSource(path, line) {
-      if (!Object.hasOwn(project.files, path)) return;
-      openFile(path);
-      editor.reveal(path, line);
-    },
     download: () => void download(),
   });
 
@@ -615,13 +610,11 @@ export function startPlayground(app: HTMLElement): void {
       inspect.showEmit(null);
       return;
     }
-    const emit = await quietly(async (synced) => engine?.request("emit_c", null, synced) ?? null);
+    const emit = await quietly(async (synced) => engine?.request("emit", null, synced) ?? null);
     if (!emit || revision !== project.revision) return;
     emitRevision = revision;
     inspect.showEmit(emit);
     renderInspectStale();
-    const current = editor.current();
-    if (current && isTitanPath(current)) inspect.followSource(current, cursorLine);
   }
 
   function renderInspectStale() {

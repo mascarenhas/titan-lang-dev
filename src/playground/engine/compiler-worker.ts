@@ -1,14 +1,14 @@
-// The persistent compiler Worker. It owns titanc.wasm, the YoWASP toolchain,
-// Binaryen and the object cache; it never runs a program, so Stop never
-// touches it. Compiler jobs run one at a time under a priority + superseding
-// scheduler: `init`/`sync`/`clearCache` stay ordered ahead of project work,
-// `build`/`emit_c`/`generate_dts` preempt background `check`/`hover`/`complete`,
-// and at most one pending `complete`, `hover`, and `check` stay queued.
+// The persistent compiler Worker. It owns titanc.wasm, the offline LLVM+LLD
+// reactor worker, Binaryen and the object cache; it never runs a program, so
+// Stop never touches it. Compiler jobs run one at a time under a priority +
+// superseding scheduler: `init`/`sync`/`clearCache` stay ordered ahead of
+// project work, `build`/`emit`/`generate_dts` preempt background
+// `check`/`hover`/`complete`, and at most one pending `complete`, `hover`, and
+// `check` stay queued.
 
 import type { Files, Op, Operations, ProfileKey, Progress, ProviderId, Reply, Request, Snapshot } from '../types.ts';
 import { AssetManager, validateManifestStructure } from './assets.ts';
 import { clearBuildStore, openBuildStore } from './build-cache.ts';
-import { compileBatchInWorkers } from './cc-pool.ts';
 import { analysisProfile, buildProfile, detectProviderConflicts } from './providers.ts';
 import {
   Builder, compilerSources, DiagnosticsError, loadProviderCatalog, loadTier1Assets, openCompiler, Toolchain,
@@ -31,7 +31,7 @@ let snapshot: Snapshot = { revision: 0, files: {} };
 let clearEpoch = 0;
 
 const PROJECT_OPS: ReadonlySet<Op> = new Set<Op>([
-  'check', 'hover', 'complete', 'emit_c', 'generate_dts', 'cachedBuild', 'build',
+  'check', 'hover', 'complete', 'emit', 'generate_dts', 'cachedBuild', 'build',
 ]);
 class StaleError extends Error {}
 
@@ -113,14 +113,17 @@ function requireBuilder(): Builder {
   return builder;
 }
 
-/** Tier 2: YoWASP Clang/LLD, Binaryen, the SDK archives and headers. */
+/** Tier 2: offline LLVM+LLD reactor worker, Binaryen, and browser SDK archives. */
 let toolchainReady = false;
 function loadToolchain(): Promise<Toolchain> {
   if (!toolchain) {
     const epoch = clearEpoch;
-    const pending = Toolchain.open(requireAssets(), { compileBatch: compileBatchInWorkers }).then(
+    const pending = Toolchain.open(requireAssets()).then(
       tools => {
-        if (clearEpoch !== epoch) throw new StaleError();
+        if (clearEpoch !== epoch) {
+          tools.dispose();
+          throw new StaleError();
+        }
         toolchainReady = true;
         return tools;
       },
@@ -178,7 +181,7 @@ async function perform(request: Request): Promise<unknown> {
       return (await compilerForProfile(analysisProfile(rawFiles))).hover(files, request.args);
     case 'complete':
       return (await compilerForProfile(analysisProfile(rawFiles))).complete(files, request.args);
-    case 'emit_c':
+    case 'emit':
       return requireBuilder().emit(rawFiles);
     case 'generate_dts':
       return (await compilerForProfile(analysisProfile(rawFiles))).generate_dts(files);
@@ -221,10 +224,14 @@ async function perform(request: Request): Promise<unknown> {
       for (const key of ['cui', 'gpu', 'cui+gpu'] as const) {
         const old = compilers[key];
         delete compilers[key];
-        if (old) old.then(c => { try { c.dispose(); } catch { /* ignore */ } }, () => {});
+        if (old) old.then(c => { void c.dispose().catch(() => {}); }, () => {});
       }
       for (const id of ['cui', 'gpu'] as const) delete providerCatalogs[id];
-      toolchain = null;
+      if (toolchain) {
+        const oldTools = toolchain;
+        toolchain = null;
+        oldTools.then(t => { try { t.dispose(); } catch { /* ignore */ } }, () => {});
+      }
       toolchainReady = false;
       tier1Assets = null;
       await requireAssets().clear();
@@ -237,7 +244,7 @@ async function perform(request: Request): Promise<unknown> {
 
 // Priority + superseding compiler lane: one titanc/toolchain job runs at a
 // time, while downloads proceed concurrently. Control ops (`init`, `sync`,
-// `clearCache`) stay strictly FIFO; explicit user ops (`build`, `emit_c`,
+// `clearCache`) stay strictly FIFO; explicit user ops (`build`, `emit`,
 // `generate_dts`) preempt background `complete` / `hover` / `check`; and at
 // most one queued `complete`, `hover`, and `check` wait at once so rapid
 // typing or hovering can never pile up ahead of Run.
@@ -387,7 +394,7 @@ function enqueue(
     } else if (bucket === 'build') {
       buildQueue.push(job);
     } else if (bucket === 'explicit') {
-      if (request.op === 'generate_dts' || request.op === 'emit_c') {
+      if (request.op === 'generate_dts' || request.op === 'emit') {
         for (let i = explicitQueue.length - 1; i >= 0; i--) {
           if (explicitQueue[i].request.op === request.op) {
             const [old] = explicitQueue.splice(i, 1);
@@ -513,7 +520,7 @@ self.onmessage = (event: MessageEvent<Request>) => {
       throw error;
     });
     respond(request, outcome);
-  } else if (request.op === 'emit_c' || request.op === 'generate_dts') {
+  } else if (request.op === 'emit' || request.op === 'generate_dts') {
     respond(request, enqueue(request, 'explicit'));
   } else if (request.op === 'complete') {
     respond(request, enqueue(request, 'complete'));
