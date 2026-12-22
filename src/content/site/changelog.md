@@ -7,6 +7,14 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.7.0
+
+*Tag: [`v0.7.0`](https://github.com/mascarenhas/titan/releases/tag/v0.7.0)*
+
+- **Self-hosted Titan compiler and ABI 3 (`titan#484`):** Replaced the legacy Lua 0.6 compiler and generated-C pipeline with the self-hosted Titan compiler emitting LLVM IR directly, ABI 3 container/object metadata (`TTMD`/`TPK`/`TLB\1`), and single-executable Windows builds (no per-app DLL). Legacy `titan-compiler/*.lua`, Busted specs, and `TITAN_EXTRA_*`/`--cflag` knobs are retired; use `TITAN_PATH_0_7` and built-in `--coverage`.
+- **Browser Playground v3:** Upgraded `/play/` (`0.7.0-1`) from YoWASP Clang to the self-hosted `titanc.wasm` compiler and single-threaded offline LLVM/LLD WebAssembly reactor (`llvm-worker.wasm.gz`), with format-2 extra providers, `.wasm.trace.gz` source-mapped stack traces, and `titan-playground-v3-` Cache Storage scoping.
+- **Ecosystem 0.7 compatibility (`titan-cui` `0.5.0`, `titan-gpu` `0.3.0`, `titan-mk` `0.2.0`, `foundry-relay` `0.2.0`, `vscode-titan` `0.2.0`):** Each package requires Titan `0.7.x` (`~> 0.7`). Projects pinned to Titan `0.6.7` should stay on `titan-cui` `0.4.0`, `titan-gpu` `0.2.1`, `titan-mk` `0.1.1`, `foundry-relay` `0.1.0`, and `vscode-titan` `0.1.3`.
+
 ## v0.6.7
 
 *Tag: [`v0.6.7`](https://github.com/mascarenhas/titan/releases/tag/v0.6.7) · Commit `0164473`*

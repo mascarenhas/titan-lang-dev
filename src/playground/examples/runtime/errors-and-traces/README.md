@@ -30,7 +30,7 @@ Everything lives in `main.titan`:
 
 - **Type-narrowing `error` with `is` (`read_safely`):** Inside `catch`, `error` has dynamic type `value`. Checking `if error is TelemetryError then` narrows `local err: TelemetryError = error` statically, while any other error hits the bare `raise` in `read_safely` and keeps its original traceback.
 
-- **Clickable browser stack traces (`analyze_pass`, `verify_altitude`):** The Playground generates a `.wasm.trace` table during linking so raised Titan errors resolve back to numbered source frames (`verify_altitude`, `analyze_pass`, `main`). Every author frame that matches a project file links directly to that line in the editor.
+- **Clickable browser stack traces (`analyze_pass`, `verify_altitude`):** The Playground generates a `.wasm.trace.gz` table during linking so raised Titan errors resolve back to numbered source frames (`verify_altitude`, `analyze_pass`, `main`). Every author frame that matches a project file links directly to that line in the editor.
 
 ## Running and experimenting
 

@@ -262,11 +262,6 @@ export function startPlayground(app: HTMLElement): void {
   });
 
   const inspect = createInspect(part(app, "inspect"), {
-    revealSource(path, line) {
-      if (!Object.hasOwn(project.files, path)) return;
-      openFile(path);
-      editor.reveal(path, line);
-    },
     download: () => void download(),
   });
 

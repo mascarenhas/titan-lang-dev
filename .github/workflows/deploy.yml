@@ -75,6 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="$(jq -er .titan.repo sources.json)"
+          ref="$(jq -er .titan.ref sources.json)"
           sha="$(jq -er .titan.sha sources.json)"
           cui_repo="$(jq -er .titanCui.repo sources.json)"
           cui_sha="$(jq -er .titanCui.sha sources.json)"
@@ -119,6 +120,7 @@ jobs:
             echo "::error::sources.json playground.version is invalid: '$ver'."
             exit 1
           fi
+          echo "TITAN_REF=$ref" >> "$GITHUB_ENV"
           echo "TITAN_SHA=$sha" >> "$GITHUB_ENV"
           echo "TITAN_CUI_SHA=$cui_sha" >> "$GITHUB_ENV"
           echo "TITAN_CUI_EXAMPLES_SHA=$cui_examples_sha" >> "$GITHUB_ENV"
@@ -258,7 +260,7 @@ jobs:
     needs: playground-assets
     if: needs.playground-assets.outputs.live == 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 240
     permissions:
       contents: read
     env:
@@ -339,7 +341,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             ca-certificates curl gnupg lsb-release cmake ninja-build xz-utils \
-            libssl-dev libreadline-dev pkg-config make git unzip zip
+            libssl-dev libreadline-dev zlib1g-dev pkg-config make git unzip zip
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
             | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
@@ -475,21 +477,55 @@ jobs:
           export PATH="$prefix/bin:$PATH"
           unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 LUA_INIT LUA_INIT_5_5 \
             ROCKS_TREE TITAN_ROOT TITANC TITAN_PATH TITAN_PATH_0_6 TITAN_PATH_0_7 TITAN_TARGET
+          check_seed() {
+            [ -f bootstrap/verified/proof.json ] && [ -f bootstrap/verified/manifest.json ] &&
+            node --input-type=module -e '
+              import {readFileSync} from "node:fs";
+              import {sourceDigest} from "./scripts/bootstrap_sdk.mjs";
+              import {verifySeed} from "./scripts/seed_integrity.mjs";
+              const proof = JSON.parse(readFileSync("bootstrap/verified/proof.json", "utf8"));
+              if (proof.source !== sourceDigest() || !proof.manifest) process.exit(1);
+              verifySeed("bootstrap/verified/bundle", "bootstrap/verified/manifest.json", proof.manifest);
+            '
+          }
           make lua luarocks PREFIX="$prefix" TITAN_BUILD_PROFILE=production
-          make bootstrap-distfiles PREFIX="$prefix" DISTFILES="$distfiles"
           need_build=0
-          if [ ! -f bootstrap/verified/proof.json ] || [ ! -f bootstrap/verified/manifest.json ]; then
+          if ! check_seed; then
             need_build=1
-          elif ! node -e '
-            import {readFileSync} from "node:fs";
-            import {sourceDigest} from "./scripts/bootstrap_sdk.mjs";
-            import {verifySeed} from "./scripts/seed_integrity.mjs";
-            const proof = JSON.parse(readFileSync("bootstrap/verified/proof.json", "utf8"));
-            if (proof.source !== sourceDigest() || !proof.manifest) process.exit(1);
-            verifySeed("bootstrap/verified/bundle", "bootstrap/verified/manifest.json", proof.manifest);
-          '; then
-            need_build=1
+            shopt -s nullglob
+            rockspecs=(titan-[0-9]*.rockspec)
+            shopt -u nullglob
+            if [ "${#rockspecs[@]}" -eq 1 ]; then
+              rock_ver="${rockspecs[0]%.rockspec}"
+              rock_file="${rock_ver}.src.rock"
+              rock_url="https://github.com/${TITAN_REPO}/releases/download/${TITAN_REF}/${rock_file}"
+              rock_tmp="$RUNNER_TEMP/release-rock-seed"
+              rm -rf "$rock_tmp"
+              mkdir -p "$rock_tmp/unpacked"
+              if curl -fsSL -o "$rock_tmp/$rock_file" "$rock_url" &&
+                 unzip -q -o "$rock_tmp/$rock_file" "${rock_ver}.tar.gz" -d "$rock_tmp" &&
+                 tar -xzf "$rock_tmp/${rock_ver}.tar.gz" -C "$rock_tmp/unpacked" \
+                   "${rock_ver}/bootstrap/verified" "${rock_ver}/distfiles"; then
+                rm -rf bootstrap/verified
+                mkdir -p bootstrap/verified "$distfiles"
+                cp -a "$rock_tmp/unpacked/${rock_ver}/bootstrap/verified/." bootstrap/verified/
+                cp -an "$rock_tmp/unpacked/${rock_ver}/distfiles/." "$distfiles/"
+                if check_seed; then
+                  echo "::notice::Reused verified bootstrap seed from release rock ${rock_file} (${TITAN_REF})."
+                  need_build=0
+                else
+                  echo "::notice::Release rock ${rock_file} (${TITAN_REF}) seed did not match current sourceDigest(); falling back to full bootstrap_stage.mjs build."
+                  rm -rf bootstrap/verified
+                fi
+              else
+                echo "::notice::Could not fetch or unpack release rock ${rock_file} (${TITAN_REF}); falling back to full bootstrap_stage.mjs build."
+              fi
+              rm -rf "$rock_tmp"
+            else
+              echo "::notice::Expected one titan-[0-9]*.rockspec in .titan-src (found ${#rockspecs[@]}); falling back to full bootstrap_stage.mjs build."
+            fi
           fi
+          make bootstrap-distfiles PREFIX="$prefix" DISTFILES="$distfiles"
           if [ "$need_build" = "1" ]; then
             rm -rf "$RUNNER_TEMP/bootstrap-work"
             BOOTSTRAP_PATH="/usr/local/bin:/usr/bin:/bin" TITAN_BUILD_PROFILE=production TITAN_JOBS=4 \
@@ -511,6 +547,16 @@ jobs:
           make install PREFIX="$prefix"
           make browser-sdk PREFIX="$prefix" SEED_SHA256="$seed_sha"
           make install-browser-sdk PREFIX="$prefix"
+          prod_dir="$RUNNER_TEMP/abi3-browser-prod"
+          runner_dir="$RUNNER_TEMP/playground-runner"
+          rm -rf "$prod_dir" "$runner_dir"
+          PREFIX="$prefix" LUA="$prefix/bin/lua" TITAN_DISTFILES="$distfiles" TITAN_BUILD_PROFILE=production \
+            node scripts/bootstrap_sdk.mjs build browser "$prod_dir" "$seed_sha"
+          mkdir -p "$runner_dir"
+          prod_sdk="$prod_dir/prefix/lib/titan-browser/0.7"
+          TITAN_ROOT="$prefix" TITAN_BROWSER_SDK="$prod_sdk" TITAN_PATH_0_7="$prod_sdk" \
+            "$prefix/bin/titanc" -T browser --no-source-records -j 4 -q \
+              -t 'src;tools' -o "$runner_dir" --exe "$runner_dir/titanc.runner.mjs" playground_runner
           worker="${TITAN_WASM_LLVM_WORKER:-$RUNNER_TEMP/llvm-worker.wasm}"
           if [ -z "${TITAN_WASM_LLVM_WORKER:-}" ]; then
             wasm_llvm="$HOME/.cache/playground-toolchain/wasm-llvm"
@@ -520,7 +566,20 @@ jobs:
               --llvm-src "$wasm_llvm/src/llvm-project-${TITAN_LLVM_SRC_VERSION}.src" \
               --wasi-sdk "$WASI_SDK_PATH"
           fi
-          TITAN_WASM_LLVM_WORKER="$worker" make playground-sdk PREFIX="$prefix" PLAYGROUND_OUT="$out"
+          TITAN_NODE="$(command -v node)" \
+          WASI_SDK_PATH="$WASI_SDK_PATH" \
+          BINARYEN_ROOT="$BINARYEN_ROOT" \
+          TITAN_JOBS=4 \
+            node scripts/playground_sdk.mjs \
+              --build-dir "$RUNNER_TEMP/playground-build" \
+              --out "$out" \
+              --sdk "$prefix/lib/titan-browser/0.7" \
+              --repo "$PWD" \
+              --llvm-worker "$worker" \
+              --playground-runner "$runner_dir" \
+              titan.test titan.coroutine titan.gc titan.math titan.iteration \
+              titan.reflect titan.json titan.protobuf titan.transfer titan.peg titan.string titan.url titan.path titan.browser \
+              titan.async titan.timer titan.os titan.io titan.fs titan.lua titan.sqlite3 titan.http titan.websocket titan.thread
           echo "TITAN_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "TITAN_BUNDLE=$out" >> "$GITHUB_ENV"
 

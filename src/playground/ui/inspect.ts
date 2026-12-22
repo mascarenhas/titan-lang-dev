@@ -16,7 +16,6 @@ const SECTION_COLORS = [
 ];
 
 export interface InspectHooks {
-  revealSource(path: string, line: number): void;
   download(): void;
 }
 

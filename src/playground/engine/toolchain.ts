@@ -872,7 +872,6 @@ export class Toolchain {
     let status: number;
     try {
       status = instance.callMain([
-        '-O1',
         ...this.parts.linkPlan.optimizer_flags,
         '/in.wasm',
         '-ism', '/in.map',
