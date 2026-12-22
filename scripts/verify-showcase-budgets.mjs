@@ -108,7 +108,7 @@ for (const [slug, { example, build }] of builds) {
   fs.mkdirSync(path.join(dir, 'vendor'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'app.mjs'), build.image.mjs);
   fs.writeFileSync(path.join(dir, 'app.wasm'), build.image.wasm);
-  fs.writeFileSync(path.join(dir, 'app.wasm.trace'), build.image.trace);
+  fs.writeFileSync(path.join(dir, 'app.wasm.trace.gz'), build.image.trace);
   fs.writeFileSync(path.join(dir, 'generated.bindings.mjs'), build.generatedBindings.combined);
   fs.writeFileSync(path.join(dir, 'vendor/three.module.js'), threeModuleBytes);
   fs.writeFileSync(path.join(dir, 'vendor/three.core.js'), threeCoreBytes);

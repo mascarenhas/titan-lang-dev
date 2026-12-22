@@ -268,7 +268,7 @@ export async function buildBundle(
     'app.mjs': utf8.encode(image.mjs),
     // Already compressed or high-entropy payloads are stored.
     'app.wasm': [image.wasm, { level: 0 }],
-    'app.wasm.trace': [image.trace, { level: 0 }],
+    'app.wasm.trace.gz': [image.trace, { level: 0 }],
     'app.wasm.map': utf8.encode(image.map),
     'NOTICES.txt': noticesBytes,
   };

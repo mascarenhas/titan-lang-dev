@@ -535,8 +535,7 @@ export function detectProviderConflicts(files: Files, scope: 'all' | 'reached' =
 export function detectReachedCuiHud(files: Files, units: readonly string[]): boolean {
   const active = browserSelectedTitanFiles(files);
   for (const unit of units) {
-    if (!unit.endsWith('.c')) continue;
-    const stem = unit.slice(0, -2);
+    const stem = unit.replace(/\./g, '/');
     for (const entry of selectedFilesForEmittedStem(stem, active)) {
       for (const imp of scanTitanImports(entry.text)) {
         if (!imp.sourceRequired && imp.name === 'cui.web') return true;
@@ -555,8 +554,7 @@ export function detectReachedCuiHud(files: Files, units: readonly string[]): boo
 export function detectReachedGpuWebgl(files: Files, units: readonly string[]): boolean {
   const active = browserSelectedTitanFiles(files);
   for (const unit of units) {
-    if (!unit.endsWith('.c')) continue;
-    const stem = unit.slice(0, -2);
+    const stem = unit.replace(/\./g, '/');
     for (const entry of selectedFilesForEmittedStem(stem, active)) {
       for (const imp of scanTitanImports(entry.text)) {
         if (!imp.sourceRequired && (imp.name === 'gpu' || imp.name === 'gpu.cui')) return true;

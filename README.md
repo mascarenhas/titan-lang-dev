@@ -26,8 +26,8 @@ Output is written to `dist/`, including:
 
 The `/play/` route runs the entire Titan browser toolchain client-side with zero compilation servers:
 
-- **Tier 1 (instant):** `titanc.wasm`, `titanc.mjs`, and `stdlib_catalog.bin` power live diagnostics, hover types, completion, and generated C99 inspection.
-- **Tier 2 (cached once):** `@yowasp/clang`, trimmed `wasi-sdk` 34 C99 headers/sysroot, single-threaded Binaryen 133 `wasm-opt`, and lean browser `titan.a` compile, link, optimize, and execute programs inside disposable Workers and sandboxed `srcdoc` preview iframes (`bindings.js`).
+- **Tier 1 (instant):** `titanc.wasm.gz`, `titanc.mjs`, `titanc.runner.mjs`, `target.tpk`, `stdlib_catalog.bin.gz`, `absent-modules`, `dts-bundle.lua`, and `link-plan.json` power live diagnostics, hover types, completion, virtual `.d.ts` bindgen, and `TLB\1` IR emission.
+- **Tier 2 (cached once):** Offline WebAssembly LLVM+LLD reactor (`llvm-worker.wasm.gz` + `llvm_worker.mjs`), single-threaded Binaryen 133 `wasm-opt`, link-only browser `titan.a.gz`, and the WASI sysroot/runtime archives compile, link, optimize, and execute programs inside disposable Workers and sandboxed `srcdoc` preview iframes (`bindings.js`).
 
 Versioned playground bundles are served from `https://cdn.titan-lang.dev/playground/<version>/` (Cloudflare R2), using `playground.version` from `sources.json` (with a random `-pr<N>-<hex>` suffix on PR previews when bumping to an unpublished version). `public/play/playground-assets.json` is generated (gitignored): `npm run dev` and `npm run build` automatically fetch the matching manifest from the CDN when published, and CI builds and uploads a new version whenever `playground.version` in `sources.json` is bumped. For local development against a locally built `make playground-sdk` bundle and browser `wasm-opt` build (`scripts/build-wasm-opt.sh`):
 

@@ -51,11 +51,11 @@ Click **Run**. In the Playground preview, tasks live in an ephemeral in-memory d
 
 ### From the `titan-cui` repository
 
-Checkout builds write to `build/<platform>-<profile>/` (`build/linux-production` on Linux with the default production profile). Set `TITAN_PATH_0_6` before launching a dynamic checkout binary:
+Checkout builds write to `build/<platform>-<profile>/` (`build/linux-production` on Linux with the default production profile). Set `TITAN_PATH_0_7` before launching a dynamic checkout binary:
 
 ```sh
 make examples EXAMPLE=todo-cui
-export TITAN_PATH_0_6="$PWD/build/linux-production;;"
+export TITAN_PATH_0_7="$PWD/build/linux-production;;"
 ./build/linux-production/examples/todo-cui/todo-cui --db /tmp/todo.sqlite3
 ```
 

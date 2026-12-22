@@ -32,7 +32,7 @@ either library is compiled here. The scripts take the providers from the checkou
 directories; set `GPU_ROOT` or `CUI_ROOT` to use other checkouts:
 
 ```sh
-./build-native.sh      # build/native/arcane-library (gpu.so, cui.so on TITAN_PATH_0_6)
+./build-native.sh      # build/native/arcane-library (gpu.so, cui.so on TITAN_PATH_0_7)
 ./build-browser.sh     # build/browser/www/ (index.html, arcane-library.mjs/.wasm, grants)
 ./lint.sh              # strict lint, native and browser
 ```
@@ -40,7 +40,7 @@ directories; set `GPU_ROOT` or `CUI_ROOT` to use other checkouts:
 Run the native program in a desktop session, or headless:
 
 ```sh
-TITAN_PATH_0_6="$GPU_ROOT/build/linux-production;$CUI_ROOT/build/linux-production;;" \
+TITAN_PATH_0_7="$GPU_ROOT/build/linux-production;$CUI_ROOT/build/linux-production;;" \
   build/native/arcane-library
 tools/capture-native.sh NAME FRAMES [flags]    # Xvfb + X11 -> shots/NAME.png
 tools/capture-wayland.sh NAME FRAMES [flags]   # cage + Wayland -> shots/NAME.png

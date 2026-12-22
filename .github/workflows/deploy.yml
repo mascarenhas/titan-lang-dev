@@ -27,7 +27,7 @@ env:
   # `playground/<version>/`; PR previews for an unpublished version publish to a
   # unique `playground/<version>-pr<N>-<hex>/` folder so deploys never collide.
   R2_BUCKET: titan-lang-cdn
-  TITAN_NODE_VERSION: "26.13.0"
+  TITAN_NODE_VERSION: "26.15.0"
   # The only repositories playground versions and providers may be built from.
   TITAN_REPO: mascarenhas/titan
   TITAN_CUI_REPO: mascarenhas/titan-cui
@@ -39,6 +39,8 @@ env:
   WASI_SDK_SHA256: "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4"
   BINARYEN_VERSION: "133"
   BINARYEN_SHA256: "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+  TITAN_LLVM_SRC_VERSION: "23.1.7"
+  TITAN_LLVM_SRC_SHA256: "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c"
   # scripts/build-wasm-opt.sh refuses any other Emscripten.
   EMSDK_VERSION: "6.0.13"
 
@@ -255,7 +257,7 @@ jobs:
     name: Playground assets (rebuild + publish to R2)
     needs: playground-assets
     if: needs.playground-assets.outputs.live == 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
       contents: read
@@ -331,8 +333,27 @@ jobs:
           fi
           df -h "$GITHUB_WORKSPACE"
 
-      - name: Install build packages
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libreadline-dev ninja-build
+      - name: Install LLVM/Clang 23, libclang-cpp, compiler-rt, CMake, and build packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl gnupg lsb-release cmake ninja-build xz-utils \
+            libssl-dev libreadline-dev pkg-config make git unzip zip
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            clang-23 lld-23 llvm-23 llvm-23-dev llvm-23-tools \
+            libclang-23-dev libclang-cpp23-dev libclang-rt-23-dev
+          for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-dwarfdump llvm-dlltool llvm-config; do
+            sudo ln -sf "/usr/bin/${tool}-23" "/usr/local/bin/${tool}"
+          done
+          test -x /usr/lib/llvm-23/bin/llvm-tblgen
+          clang --version
+          llvm-config --version
 
       - *setup-node-26
 
@@ -376,20 +397,130 @@ jobs:
             echo "TITAN_NODE=$(command -v node)"
           } >> "$GITHUB_ENV"
 
+      - name: Restore cached verified ABI 3 bootstrap seed and distfiles
+        uses: actions/cache@v6
+        with:
+          path: |
+            .titan-src/bootstrap/verified
+            .titan-src/distfiles
+          key: abi3-seed-v2-${{ hashFiles('.titan-src/src/**', '.titan-src/tools/**', '.titan-src/titan/**', '.titan-src/titan-runtime/**', '.titan-src/bootstrap/**', '.titan-src/scripts/**', '.titan-src/vendor/**', '.titan-src/lua-5.5.1/**', '.titan-src/*.rockspec', '.titan-src/LICENSE*') }}
+
+      - name: Restore cached WASI LLVM 23.1.7 archives and headers
+        id: llvm_cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/playground-toolchain/wasm-llvm
+          key: ubuntu-24.04-x64-wasm-llvm-${{ env.TITAN_LLVM_SRC_VERSION }}-wasi-${{ env.WASI_SDK_SHA256 }}-${{ hashFiles('.titan-src/scripts/wasi-llvm-23.1.7.patch') }}
+
+      - name: Build and stage minimal WASI LLVM 23.1.7 tree on cache miss
+        if: steps.llvm_cache.outputs.cache-hit != 'true' && env.TITAN_WASM_LLVM_WORKER == ''
+        working-directory: .titan-src
+        run: |
+          set -euo pipefail
+          wasm_llvm="$HOME/.cache/playground-toolchain/wasm-llvm"
+          work="$RUNNER_TEMP/wasm-llvm-work"
+          project="llvm-project-${TITAN_LLVM_SRC_VERSION}.src"
+          rm -rf "$work" "$wasm_llvm"
+          mkdir -p "$work/src" "$wasm_llvm/build" "$wasm_llvm/src/$project/llvm" "$wasm_llvm/src/$project/lld"
+          archive="$work/$project.tar.xz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-${TITAN_LLVM_SRC_VERSION}/$project.tar.xz"
+          echo "$TITAN_LLVM_SRC_SHA256  $archive" | sha256sum -c --strict -
+          tar -C "$work/src" -xf "$archive" --wildcards \
+            "$project/llvm/*" "$project/lld/*" "$project/cmake/*" "$project/third-party/*" "$project/libc/*" \
+            --exclude='*/test/*' --exclude='*/unittests/*'
+          patch_file="$PWD/scripts/wasi-llvm-23.1.7.patch"
+          (cd "$work/src/$project" && git apply "$patch_file")
+          flags='-D_WASI_EMULATED_MMAN -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS -ffunction-sections -fdata-sections'
+          libs='-lwasi-emulated-mman -lwasi-emulated-getpid -lwasi-emulated-signal -lwasi-emulated-process-clocks'
+          cmake -G Ninja -B "$work/build" -S "$work/src/$project/llvm" \
+            -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK_PATH/share/cmake/wasi-sdk-p1.cmake" \
+            -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags -fno-exceptions" \
+            -DCMAKE_EXE_LINKER_FLAGS="$libs -Wl,--max-memory=4294967296,-z,stack-size=8388608,--stack-first" \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_SHARED_LIBS=OFF \
+            -DLLVM_ENABLE_PROJECTS=lld -DLLVM_TARGETS_TO_BUILD=WebAssembly \
+            -DLLVM_DEFAULT_TARGET_TRIPLE=wasm32-unknown-wasip1 -DLLVM_HOST_TRIPLE=wasm32-unknown-wasip1 \
+            -DLLVM_NATIVE_TOOL_DIR=/usr/lib/llvm-23/bin \
+            -DLLVM_HEADERS_TABLEGEN=/usr/lib/llvm-23/bin/llvm-tblgen \
+            -DLLVM_TABLEGEN=/usr/lib/llvm-23/bin/llvm-tblgen \
+            -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_THREADS=OFF -DLLVM_ENABLE_PIC=OFF \
+            -DLLVM_ENABLE_EH=OFF -DLLVM_ENABLE_RTTI=OFF \
+            -DLLVM_BUILD_TOOLS=OFF -DLLD_BUILD_TOOLS=OFF -DLLVM_BUILD_UTILS=OFF \
+            -DLLVM_INCLUDE_RUNTIMES=OFF -DLLVM_INCLUDE_UTILS=OFF -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_LIBPFM=OFF -DLLVM_ENABLE_LIBCXX=OFF \
+            -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_BACKTRACES=OFF \
+            -DHAVE_DLOPEN=OFF -DHAVE_GETRUSAGE=OFF \
+            -DLLVM_ENABLE_DIA_SDK=OFF -DLLVM_BUILD_LLVM_DYLIB=OFF -DLLVM_LINK_LLVM_DYLIB=OFF \
+            -DLLVM_APPEND_VC_REV=OFF -DLLVM_ENABLE_WARNINGS=OFF -DLLVM_ENABLE_PLUGINS=OFF
+          ninja -C "$work/build" lldWasm LLVMWebAssemblyCodeGen LLVMPasses
+          mkdir -p "$wasm_llvm/build/lib"
+          cp -a "$work/build/lib/"lib{LLVM,lld}*.a "$wasm_llvm/build/lib/"
+          cp -a "$work/build/include" "$wasm_llvm/build/include"
+          cp -a "$work/src/$project/llvm/include" "$wasm_llvm/src/$project/llvm/include"
+          cp -a "$work/src/$project/lld/include" "$wasm_llvm/src/$project/lld/include"
+          (cd "$wasm_llvm" && ls build/lib/libLLVM*.a | sort > build/archives.rsp)
+          test -s "$wasm_llvm/build/archives.rsp"
+          rm -rf "$work"
+
       - name: Build the Titan playground SDK bundle
         working-directory: .titan-src
         run: |
           set -euo pipefail
           prefix="$RUNNER_TEMP/titan-prefix"
+          distfiles="$PWD/distfiles"
           out="$RUNNER_TEMP/titan-bundle"
           export PATH="$prefix/bin:$PATH"
           unset LUA_PATH LUA_CPATH LUA_PATH_5_5 LUA_CPATH_5_5 LUA_INIT LUA_INIT_5_5 \
-            ROCKS_TREE TITAN_ROOT TITANC TITAN_PATH TITAN_PATH_0_6 TITAN_TARGET
-          make lua luarocks PREFIX="$prefix"
-          "$prefix/bin/luarocks" make --force titan-[0-9]*.rockspec
-          make lua-browser PREFIX="$prefix"
-          make browser-sdk PREFIX="$prefix"
-          make playground-sdk PREFIX="$prefix" PLAYGROUND_OUT="$out"
+            ROCKS_TREE TITAN_ROOT TITANC TITAN_PATH TITAN_PATH_0_6 TITAN_PATH_0_7 TITAN_TARGET
+          make lua luarocks PREFIX="$prefix" TITAN_BUILD_PROFILE=production
+          make bootstrap-distfiles PREFIX="$prefix" DISTFILES="$distfiles"
+          need_build=0
+          if [ ! -f bootstrap/verified/proof.json ] || [ ! -f bootstrap/verified/manifest.json ]; then
+            need_build=1
+          elif ! node -e '
+            import {readFileSync} from "node:fs";
+            import {sourceDigest} from "./scripts/bootstrap_sdk.mjs";
+            import {verifySeed} from "./scripts/seed_integrity.mjs";
+            const proof = JSON.parse(readFileSync("bootstrap/verified/proof.json", "utf8"));
+            if (proof.source !== sourceDigest() || !proof.manifest) process.exit(1);
+            verifySeed("bootstrap/verified/bundle", "bootstrap/verified/manifest.json", proof.manifest);
+          '; then
+            need_build=1
+          fi
+          if [ "$need_build" = "1" ]; then
+            rm -rf "$RUNNER_TEMP/bootstrap-work"
+            BOOTSTRAP_PATH="/usr/local/bin:/usr/bin:/bin" TITAN_BUILD_PROFILE=production TITAN_JOBS=4 \
+              node scripts/bootstrap_stage.mjs full "$RUNNER_TEMP/bootstrap-work" "$distfiles"
+            rm -rf bootstrap/verified
+            mkdir -p bootstrap/verified
+            cp -a "$RUNNER_TEMP/bootstrap-work/verified/." bootstrap/verified/
+          fi
+          seed_sha="$(node -e '
+            const fs = require("node:fs");
+            const p = JSON.parse(fs.readFileSync("bootstrap/verified/proof.json", "utf8"));
+            if (typeof p.manifest !== "string" || !/^[0-9a-f]{64}$/.test(p.manifest)) process.exit(1);
+            process.stdout.write(p.manifest);
+          ')"
+          node scripts/seed_integrity.mjs verify bootstrap/verified/bundle bootstrap/verified/manifest.json "$seed_sha"
+          make lua luarocks luarocks-deps luarocks-browser-deps distfiles \
+            PREFIX="$prefix" DISTFILES="$distfiles"
+          make all PREFIX="$prefix" SEED_SHA256="$seed_sha"
+          make install PREFIX="$prefix"
+          make browser-sdk PREFIX="$prefix" SEED_SHA256="$seed_sha"
+          make install-browser-sdk PREFIX="$prefix"
+          worker="${TITAN_WASM_LLVM_WORKER:-$RUNNER_TEMP/llvm-worker.wasm}"
+          if [ -z "${TITAN_WASM_LLVM_WORKER:-}" ]; then
+            wasm_llvm="$HOME/.cache/playground-toolchain/wasm-llvm"
+            node scripts/playground_llvm_worker.mjs \
+              --out "$worker" \
+              --llvm-build "$wasm_llvm/build" \
+              --llvm-src "$wasm_llvm/src/llvm-project-${TITAN_LLVM_SRC_VERSION}.src" \
+              --wasi-sdk "$WASI_SDK_PATH"
+          fi
+          TITAN_WASM_LLVM_WORKER="$worker" make playground-sdk PREFIX="$prefix" PLAYGROUND_OUT="$out"
           echo "TITAN_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "TITAN_BUNDLE=$out" >> "$GITHUB_ENV"
 
@@ -466,7 +597,6 @@ jobs:
             --gpu-repo "$TITAN_GPU_REPO" \
             --version "$PLAYGROUND_VERSION" \
             --wasm-opt "$HOME/.cache/playground-toolchain/wasm-opt" \
-            --wasi-sdk "$WASI_SDK_PATH" \
             --out "$staged"
       - *restore-chrome
       - *install-chrome

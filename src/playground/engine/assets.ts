@@ -1,15 +1,15 @@
 // The engine's asset manager: every manifest file is fetched once from the
 // versioned base, checked against its exact wire byte size, boundedly
 // decompressed when `encoding === 'gzip'` (checking gzip framing and exact
-// decoded size), and kept decoded in the `titan-playground-v2-<version>` Cache
+// decoded size), and kept decoded in the `titan-playground-v3-<version>` Cache
 // Storage bucket for later visits. When Cache Storage is unavailable, or fails
 // later, assets last for the session and a `storage` progress event says so;
 // network, size, and decompression failures still fail the request.
 import type { PlaygroundAsset, PlaygroundManifest, PlaygroundProviderDescriptor, Progress } from '../types.ts';
 import type { AssetSource } from './toolchain.ts';
 
-const CACHE_PREFIX = 'titan-playground-v2-';
-const LEGACY_CACHE_PREFIX = 'titan-playground-v1-';
+const CACHE_PREFIX = 'titan-playground-v3-';
+const LEGACY_CACHE_PREFIXES = ['titan-playground-v2-', 'titan-playground-v1-'] as const;
 /** Cloudflare Workers Static Assets and R2 per-object wire limit (strictly < 25 MiB). */
 export const MAX_WIRE_BYTES = 25 * 1024 * 1024;
 /** Hard upper bound on any single decompressed asset (128 MiB). */
@@ -28,6 +28,8 @@ const ALLOWED_BINDING_KEYS: Record<'cui' | 'gpu', Record<string, true>> = {
 export function manifestCacheScope(manifest: PlaygroundManifest): string {
   const parts = [manifest.version, manifest.titanRevision.slice(0, 12)];
   if (manifest.sdkArchiveSha256) parts.push(manifest.sdkArchiveSha256.slice(0, 8));
+  if (manifest.sdkAbsentSha256) parts.push(manifest.sdkAbsentSha256.slice(0, 8));
+  if (manifest.sdkTargetAbiKey) parts.push(manifest.sdkTargetAbiKey.slice(0, 8));
   if (manifest.sdkSqliteSha256) parts.push(manifest.sdkSqliteSha256.slice(0, 8));
   if (manifest.sdkStorageWorkerSha256) parts.push(manifest.sdkStorageWorkerSha256.slice(0, 8));
   const cui = manifest.providers?.cui;
@@ -67,11 +69,11 @@ export function validateAssetRow(row: PlaygroundAsset): void {
   }
 }
 
-/** Validates manifest structure (schema 2, version folder ID, caps, collision-free paths) synchronously. */
+/** Validates manifest structure (schema 3, version folder ID, caps, collision-free paths) synchronously. */
 export function validateManifestStructure(manifest: unknown): asserts manifest is PlaygroundManifest {
   if (!manifest || typeof manifest !== 'object') throw new Error('the playground asset manifest is invalid');
   const candidate = manifest as Record<string, unknown>;
-  if (candidate.schema !== 2) throw new Error(`unsupported playground manifest schema ${String(candidate.schema)}`);
+  if (candidate.schema !== 3) throw new Error(`unsupported playground manifest schema ${String(candidate.schema)}`);
   if (candidate.profile !== 'validation') throw new Error('unsupported playground manifest profile');
   if (typeof candidate.titanRevision !== 'string' || !candidate.titanRevision) throw new Error('missing titanRevision');
   if (typeof candidate.version !== 'string' || candidate.version.length === 0 || candidate.version.length > 128 ||
@@ -93,7 +95,7 @@ export function validateManifestStructure(manifest: unknown): asserts manifest i
     physicalKeys.add(physical);
     byPath.set(row.path, row);
   }
-  for (const digestField of ['sdkArchiveSha256', 'sdkSqliteSha256', 'sdkStorageWorkerSha256'] as const) {
+  for (const digestField of ['sdkArchiveSha256', 'sdkAbsentSha256', 'sdkTargetAbiKey', 'sdkSqliteSha256', 'sdkStorageWorkerSha256'] as const) {
     const val = candidate[digestField];
     if (val !== undefined && (typeof val !== 'string' || !HEX64.test(val))) {
       throw new Error(`playground manifest ${digestField} must be a 64-hex lowercase digest`);
@@ -173,6 +175,9 @@ export function validateManifestStructure(manifest: unknown): asserts manifest i
       }
       if (typeof candidate.sdkArchiveSha256 !== 'string' || !HEX64.test(candidate.sdkArchiveSha256)) {
         throw new Error(`playground manifest with providers.${id} must declare sdkArchiveSha256`);
+      }
+      if (typeof candidate.sdkTargetAbiKey !== 'string' || !HEX64.test(candidate.sdkTargetAbiKey)) {
+        throw new Error(`playground manifest with providers.${id} must declare sdkTargetAbiKey`);
       }
     }
   }
@@ -300,9 +305,9 @@ export class AssetManager implements AssetSource {
   private async openCache(): Promise<Cache | null> {
     try {
       const name = CACHE_PREFIX + this.scope;
-      // Older versions' buckets (including v1) are ours to drop; the current one is kept.
+      // Older versions' buckets (including v1 and v2) are ours to drop; the current one is kept.
       for (const key of await caches.keys()) {
-        if ((key.startsWith(CACHE_PREFIX) && key !== name) || key.startsWith(LEGACY_CACHE_PREFIX)) {
+        if ((key.startsWith(CACHE_PREFIX) && key !== name) || LEGACY_CACHE_PREFIXES.some(p => key.startsWith(p))) {
           await caches.delete(key);
         }
       }
@@ -540,7 +545,7 @@ export class AssetManager implements AssetSource {
     this.digests.clear();
     try {
       for (const key of await caches.keys()) {
-        if (key.startsWith(CACHE_PREFIX) || key.startsWith(LEGACY_CACHE_PREFIX)) await caches.delete(key);
+        if (key.startsWith(CACHE_PREFIX) || LEGACY_CACHE_PREFIXES.some(p => key.startsWith(p))) await caches.delete(key);
       }
     } catch {
       this.storage(false);

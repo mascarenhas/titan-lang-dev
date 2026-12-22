@@ -43,11 +43,11 @@ Click **Run** to open the interactive instrument:
 
 ### From the `titan-cui` repository
 
-Checkout builds write to `build/<platform>-<profile>/` (`build/linux-production` on Linux with the default production profile). Set `TITAN_PATH_0_6` before launching a dynamic checkout binary:
+Checkout builds write to `build/<platform>-<profile>/` (`build/linux-production` on Linux with the default production profile). Set `TITAN_PATH_0_7` before launching a dynamic checkout binary:
 
 ```sh
 make examples EXAMPLE=caffeine-instrument
-export TITAN_PATH_0_6="$PWD/build/linux-production;;"
+export TITAN_PATH_0_7="$PWD/build/linux-production;;"
 ./build/linux-production/examples/caffeine-instrument/caffeine-instrument
 ```
 

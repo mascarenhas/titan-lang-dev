@@ -1,21 +1,24 @@
 // The playground build pipeline, shared verbatim by the compiler Worker and
-// `scripts/verify-examples.mjs`: titanc.wasm emits C, YoWASP compiles each
-// unit with the driver's packed `-cc1` expansion and links with the packed
-// `wasm-ld` command, `prepare_trace` extracts the compact DWARF line table
-// into a v3 source map and classifies authoritative link-gated capabilities,
-// slim Binaryen 133 `wasm-opt` instruments stack checks while rewriting the
-// source map (`-ism/-osm/-osu`) in parallel with lazy capability-driven
-// companion loading, and `build_trace` writes the trace table and embeds the
-// loader. No DOM, no network: assets arrive through `AssetSource`.
+// `scripts/verify-examples.mjs`: ABI 3 `titanc.wasm` checks, analyzes, runs
+// offline `.d.ts` bindgen, and emits compact binary `TLB\1` IR units; the
+// offline WebAssembly LLVM+LLD reactor (`llvm-worker.wasm`) lowers each unit to
+// a relocatable `.o` and links `app.wasm` in-memory; `prepare_trace` extracts
+// the compact DWARF line table into a v3 source map and classifies authoritative
+// link-gated capabilities; slim Binaryen 133 `wasm-opt` instruments stack checks
+// while rewriting the source map (`-ism/-osm/-osu`); and `build_trace` writes
+// the deterministic `.wasm.trace.gz` table and embeds the loader.
+// No DOM, no network: assets arrive through `AssetSource`.
 
 import type {
-  Build, Completion, Cursor, Diagnostic, Emit, EmittedProvider, Files, GeneratedBindings, GeneratedDts, Hover, Image,
-  ImageCapabilities, PlaygroundManifest, PlaygroundProviderDescriptor, ProfileKey, ProviderId, Stage,
+  Build, Completion, Cursor, Diagnostic, Emit, EmittedProvider, EmittedUnit, Files, GeneratedBindings,
+  GeneratedDts, Hover, Image, ImageCapabilities, PlaygroundManifest, PlaygroundProviderDescriptor, ProfileKey,
+  ProviderId, Stage,
 } from '../types.ts';
 import type { BuildStore } from './build-cache.ts';
-import { hasDtsFiles, isCompilerSourcePath, isValidBuildProviders, isValidGeneratedBindings, unsupportedDtsImports } from './paths.ts';
+import {
+  hasDtsFiles, isCompilerSourcePath, isValidBuildProviders, isValidGeneratedBindings, unsupportedDtsImports,
+} from './paths.ts';
 import { buildProfile, detectProviderConflicts, detectReachedCuiHud, detectReachedGpuWebgl } from './providers.ts';
-import { tarTree, type Tree } from './tar.ts';
 import { wasmSections } from './wasm-sections.ts';
 
 /** Playground manifest assets, however the host stores and loads them. */
@@ -50,16 +53,16 @@ export interface BuildTraceInput {
   threads?: string;
 }
 
-/** The titanc.mjs adapter (CONTRACTS.md §4). */
+/** The ABI 3 `titanc.mjs` adapter. */
 export interface Compiler {
-  check(files: Files): Diagnostic[];
-  hover(files: Files, at: Cursor): Hover | null;
-  complete(files: Files, at: Cursor): Completion | null;
-  emit_c(files: Files, identity: string): Emit;
-  generate_dts(files: Files): GeneratedDts;
-  prepare_trace(linked: Uint8Array): PreparedTrace;
-  build_trace(input: BuildTraceInput): Image;
-  dispose(): void;
+  check(files: Files): Promise<Diagnostic[]>;
+  hover(files: Files, at: Cursor): Promise<Hover | null>;
+  complete(files: Files, at: Cursor): Promise<Completion | null>;
+  emit(files: Files, identity: string): Promise<Emit>;
+  generate_dts(files: Files): Promise<GeneratedDts>;
+  prepare_trace(linked: Uint8Array): Promise<PreparedTrace>;
+  build_trace(input: BuildTraceInput): Promise<Image>;
+  dispose(): Promise<void>;
 }
 
 export interface ProviderCatalogInput {
@@ -67,43 +70,147 @@ export interface ProviderCatalogInput {
   catalog: Uint8Array;
 }
 
-/** Opaque frozen handle to a provider archive authenticated and privately owned by one `Toolchain` (`P4C-5`). */
+/** Opaque frozen handle to a provider archive authenticated and privately owned by one `Toolchain`. */
 export interface VerifiedProviderArchive {
   readonly id: ProviderId;
   readonly name: string;
   readonly sha256: string;
 }
 
+export interface LinkPlanTarget {
+  readonly abi_key: string;
+  readonly cpu: string;
+  readonly data_layout: string;
+  readonly features: string;
+  readonly profile: string;
+  readonly triple: string;
+}
+
+export interface LinkPlanArtifact {
+  readonly bytes: number;
+  readonly encoding?: string;
+  readonly path: string;
+  readonly sha256: string;
+  readonly runner?: string;
+  readonly worker?: string;
+}
+
+export interface LinkPlan {
+  readonly abi: number;
+  readonly compiler_wasm: LinkPlanArtifact;
+  readonly dts_bundle: LinkPlanArtifact;
+  readonly link_flags: readonly string[];
+  readonly llvm_worker: LinkPlanArtifact;
+  readonly optimizer_flags: readonly string[];
+  readonly provider_archive: LinkPlanArtifact;
+  readonly runtime_inputs: readonly string[];
+  readonly target: LinkPlanTarget;
+}
+
 export interface Tier1Assets {
   adapter: Record<string, unknown>;
+  runner: (options?: Record<string, unknown>) => unknown;
   wasm: Uint8Array;
+  targetPack: Uint8Array;
   catalog: Uint8Array;
-  analysisTarget: Uint8Array;
   absentModules: Uint8Array;
+  dtsBundle: Uint8Array;
+  linkPlan: LinkPlan;
 }
 
 export interface OpenCompilerOptions {
   providers?: readonly ProviderCatalogInput[];
-  /** Pre-loaded Tier 1 bytes (`Uint8Array`, never `WebAssembly.Module`, per Addendum A2). */
+  /** Pre-loaded Tier 1 bytes (`Uint8Array`, never `WebAssembly.Module`). */
   tier1?: Tier1Assets;
 }
 
 type OpenCompiler = (input: {
   wasm: Uint8Array;
+  runner: (options?: Record<string, unknown>) => unknown;
+  targetPack: Uint8Array;
   catalog: Uint8Array;
-  analysisTarget: Uint8Array;
+  sdkSha256: string;
   absentModules: Uint8Array;
+  dtsBundle: Uint8Array;
   providers?: readonly ProviderCatalogInput[];
 }) => Promise<Compiler>;
-export const TIER1_PATHS: readonly string[] = ['titanc.mjs', 'titanc.wasm', 'stdlib_catalog.bin', 'analysis-target',
-  'absent-modules'];
 
-/** A failure of the C toolchain itself, never a Titan language error. */
+interface LlvmWorker {
+  emitObject(options: {
+    triple: string;
+    cpu: string;
+    features: string;
+    dataLayout: string;
+    optimized: boolean;
+    commands: Uint8Array;
+  }): Uint8Array;
+  mountFiles(fileMap: Record<string, Uint8Array>): void;
+  link(options: { files: Record<string, Uint8Array>; args: string[]; outputPath: string }): Uint8Array;
+  dispose(): void;
+}
+
+interface ParsedBrowserTargetPack {
+  triple: string;
+  cpu: string;
+  features: string;
+  dataLayout: string;
+  abiKey: Uint8Array;
+  packKey: Uint8Array;
+  profile: string;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+interface EmscriptenModule {
+  FS: { writeFile(path: string, data: Uint8Array): void; readFile(path: string): Uint8Array; unlink(path: string): void };
+  callMain(args: string[]): number;
+}
+
+type WasmOptFactory = (options: Record<string, unknown>) => Promise<EmscriptenModule>;
+
+export const TIER1_PATHS: readonly string[] = [
+  'titanc.mjs',
+  'titanc.runner.mjs',
+  'titanc.wasm',
+  'target.tpk',
+  'stdlib_catalog.bin',
+  'absent-modules',
+  'dts-bundle.lua',
+  'link-plan.json',
+];
+
+export const RUNTIME_INPUTS: readonly string[] = [
+  'crt1-reactor.o',
+  'titan-runtime.a',
+  'liblua.a',
+  'libsetjmp.a',
+  'libwasi-emulated-getpid.a',
+  'libwasi-emulated-signal.a',
+  'libwasi-emulated-process-clocks.a',
+  'libc.a',
+  'libclang_rt.builtins.a',
+];
+
+/** Every asset `Toolchain.open` loads eagerly; licenses and lazy companions load separately. */
+export const TIER2_PATHS: readonly string[] = [
+  'llvm_worker.mjs',
+  'llvm-worker.wasm',
+  'wasm-opt.mjs',
+  'wasm-opt.wasm',
+  'titan-wasm-factory.mjs',
+  'titan-browser.mjs',
+  'titan.a',
+  ...RUNTIME_INPUTS,
+];
+
+/** A failure of the LLVM/LLD/Binaryen toolchain itself, never a Titan language error. */
 export class ToolchainError extends Error {
   override name = 'ToolchainError';
 }
 
-/** Titan diagnostics that stopped C emission. */
+/** Titan diagnostics that stopped compilation. */
 export class DiagnosticsError extends Error {
   override name = 'DiagnosticsError';
   readonly diagnostics: Diagnostic[];
@@ -115,13 +222,20 @@ export class DiagnosticsError extends Error {
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
-const LOCK_FIELDS = ['abi', 'archive_sha256', 'build_profile', 'catalog_sha256', 'name', 'release', 'series',
-  'target_fingerprint_sha256'] as const;
+const LOCK_FIELDS = [
+  'abi_key',
+  'archive_sha256',
+  'catalog_sha256',
+  'format',
+  'members_sha256',
+  'name',
+  'sdk_sha256',
+] as const;
 const bufferDigestCache = new WeakMap<Uint8Array, Promise<string>>();
 
 /**
- * Computes SHA-256 hex once per immutable `Uint8Array` object identity (Addendum A1, `P4C-5`).
- * Always hashes the exact passed `bytes` buffer — never re-fetching by `path` across cache generations.
+ * Computes SHA-256 hex once per immutable `Uint8Array` object identity.
+ * Always hashes the exact passed `bytes` buffer — never re-fetching by `path`.
  */
 export function hashPayload(bytes: Uint8Array): Promise<string> {
   let cached = bufferDigestCache.get(bytes);
@@ -134,20 +248,122 @@ export function hashPayload(bytes: Uint8Array): Promise<string> {
   return cached;
 }
 
-/** Loads Tier 1 compiler adapter and immutable `Uint8Array` payloads once (Addendum A2). */
+function validateLinkPlan(raw: unknown): LinkPlan {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ToolchainError('link-plan.json must be an object');
+  }
+  const plan = raw as Record<string, unknown>;
+  if (plan.abi !== 3) throw new ToolchainError(`link-plan.json must declare abi 3 (got ${String(plan.abi)})`);
+  const checkArtifact = (key: string) => {
+    const a = plan[key] as Record<string, unknown> | undefined;
+    if (!a || typeof a !== 'object' || typeof a.path !== 'string' || !a.path ||
+        typeof a.sha256 !== 'string' || !HEX64.test(a.sha256) ||
+        typeof a.bytes !== 'number' || !Number.isSafeInteger(a.bytes) || a.bytes < 0) {
+      throw new ToolchainError(`link-plan.json ${key} entry is invalid`);
+    }
+  };
+  checkArtifact('compiler_wasm');
+  checkArtifact('dts_bundle');
+  checkArtifact('llvm_worker');
+  checkArtifact('provider_archive');
+  for (const key of ['link_flags', 'optimizer_flags', 'runtime_inputs'] as const) {
+    const arr = plan[key];
+    if (!Array.isArray(arr) || arr.length === 0 || !arr.every(v => typeof v === 'string' && v.length > 0)) {
+      throw new ToolchainError(`link-plan.json ${key} must be a non-empty string array`);
+    }
+  }
+  const runtimeInputs = plan.runtime_inputs as string[];
+  if (runtimeInputs.join(',') !== RUNTIME_INPUTS.join(',')) {
+    throw new ToolchainError(`link-plan.json runtime_inputs mismatch (${runtimeInputs.join(',')})`);
+  }
+  const t = plan.target as Record<string, unknown> | undefined;
+  if (!t || typeof t !== 'object' || t.profile !== 'validation' ||
+      typeof t.abi_key !== 'string' || !HEX64.test(t.abi_key) ||
+      typeof t.triple !== 'string' || !t.triple ||
+      typeof t.cpu !== 'string' || !t.cpu ||
+      typeof t.features !== 'string' || !t.features ||
+      typeof t.data_layout !== 'string' || !t.data_layout) {
+    throw new ToolchainError('link-plan.json target descriptor is invalid');
+  }
+  return raw as LinkPlan;
+}
+
+/** Loads and authenticates Tier 1 ABI 3 compiler adapter, runner, target pack, catalog, `.d.ts` bundle, and link plan. */
 export async function loadTier1Assets(assets: AssetSource): Promise<Tier1Assets> {
-  const [adapter, wasm, catalog, analysisTarget, absentModules] = await Promise.all([
+  const [adapter, runnerMod, wasm, targetPack, catalog, absentModules, dtsBundle, linkPlanBytes] = await Promise.all([
     assets.importModule('titanc.mjs'),
-    ...TIER1_PATHS.slice(1).map(path => assets.bytes(path)),
-  ]) as [Record<string, unknown>, Uint8Array, Uint8Array, Uint8Array, Uint8Array];
+    assets.importModule('titanc.runner.mjs'),
+    assets.bytes('titanc.wasm'),
+    assets.bytes('target.tpk'),
+    assets.bytes('stdlib_catalog.bin'),
+    assets.bytes('absent-modules'),
+    assets.bytes('dts-bundle.lua'),
+    assets.bytes('link-plan.json'),
+  ]) as [
+    Record<string, unknown>,
+    Record<string, unknown>,
+    Uint8Array,
+    Uint8Array,
+    Uint8Array,
+    Uint8Array,
+    Uint8Array,
+    Uint8Array,
+  ];
   if (typeof adapter.openCompiler !== 'function') throw new ToolchainError('titanc.mjs does not export openCompiler');
-  return { adapter, wasm, catalog, analysisTarget, absentModules };
+  if (typeof runnerMod.default !== 'function') throw new ToolchainError('titanc.runner.mjs does not export a default factory');
+  let parsedPlan: unknown;
+  try {
+    parsedPlan = JSON.parse(new TextDecoder().decode(linkPlanBytes));
+  } catch (error) {
+    await assets.evict?.('link-plan.json', linkPlanBytes);
+    throw new ToolchainError(`link-plan.json is not valid JSON (${error instanceof Error ? error.message : String(error)})`);
+  }
+  const linkPlan = validateLinkPlan(parsedPlan);
+  const [wasmSha, dtsSha, absentSha] = await Promise.all([
+    hashPayload(wasm),
+    hashPayload(dtsBundle),
+    hashPayload(absentModules),
+  ]);
+  if (wasmSha !== linkPlan.compiler_wasm.sha256) {
+    await assets.evict?.('titanc.wasm', wasm);
+    throw new ToolchainError(`titanc.wasm digest mismatch (${wasmSha} != ${linkPlan.compiler_wasm.sha256})`);
+  }
+  if (dtsSha !== linkPlan.dts_bundle.sha256) {
+    await assets.evict?.('dts-bundle.lua', dtsBundle);
+    throw new ToolchainError(`dts-bundle.lua digest mismatch (${dtsSha} != ${linkPlan.dts_bundle.sha256})`);
+  }
+  if (assets.manifest?.sdkArchiveSha256 && linkPlan.provider_archive.sha256 !== assets.manifest.sdkArchiveSha256) {
+    await assets.evict?.('link-plan.json', linkPlanBytes);
+    throw new ToolchainError(
+      `link-plan.json titan.a digest ${linkPlan.provider_archive.sha256} does not match manifest ${assets.manifest.sdkArchiveSha256}`,
+    );
+  }
+  if (assets.manifest?.sdkAbsentSha256 && absentSha !== assets.manifest.sdkAbsentSha256) {
+    await assets.evict?.('absent-modules', absentModules);
+    throw new ToolchainError(`absent-modules digest mismatch (${absentSha} != ${assets.manifest.sdkAbsentSha256})`);
+  }
+  if (assets.manifest?.sdkTargetAbiKey && linkPlan.target.abi_key !== assets.manifest.sdkTargetAbiKey) {
+    await assets.evict?.('link-plan.json', linkPlanBytes);
+    throw new ToolchainError(
+      `link-plan.json target ABI key ${linkPlan.target.abi_key} does not match manifest ${assets.manifest.sdkTargetAbiKey}`,
+    );
+  }
+  return {
+    adapter,
+    runner: runnerMod.default as (options?: Record<string, unknown>) => unknown,
+    wasm,
+    targetPack,
+    catalog,
+    absentModules,
+    dtsBundle,
+    linkPlan,
+  };
 }
 
 /**
- * Loads and authenticates an extra provider's format-2 lock and semantic catalog.
- * Passes the nested `lockWrapper.lock` (never the outer wrapper) to `titanc.mjs` (`P4D-1`),
- * evicting ONLY the offending path on mismatch (`P4D-5`).
+ * Loads and authenticates an extra provider's format-2 lock and `TPG\1` semantic catalog.
+ * Passes the nested `lockWrapper.lock` (never the outer wrapper) to `titanc.mjs`,
+ * evicting ONLY the offending path on mismatch.
  */
 export async function loadProviderCatalog(assets: AssetSource, id: ProviderId): Promise<ProviderCatalogInput> {
   const desc = assets.manifest?.providers?.[id];
@@ -184,25 +400,39 @@ export async function loadProviderCatalog(assets: AssetSource, id: ProviderId): 
     }
     lock[key] = val;
   }
+  if (lock.format !== '2' || !HEX64.test(lock.abi_key) || !HEX64.test(lock.members_sha256) || !HEX64.test(lock.sdk_sha256)) {
+    await assets.evict?.(desc.lockPath, lockBytes);
+    throw new ToolchainError(`${desc.lockPath} is not a valid ABI 3 format-2 provider lock`);
+  }
   if (lock.name !== desc.archiveName || lock.archive_sha256 !== desc.archiveSha256 ||
       lock.catalog_sha256 !== desc.catalogSha256) {
     await assets.evict?.(desc.lockPath, lockBytes);
     throw new ToolchainError(`${desc.lockPath} does not match manifest provider descriptor for '${id}'`);
+  }
+  if (assets.manifest?.sdkArchiveSha256 && lock.sdk_sha256 !== assets.manifest.sdkArchiveSha256) {
+    await assets.evict?.(desc.lockPath, lockBytes);
+    throw new ToolchainError(`${desc.lockPath} sdk_sha256 does not match manifest sdkArchiveSha256`);
+  }
+  if (assets.manifest?.sdkTargetAbiKey && lock.abi_key !== assets.manifest.sdkTargetAbiKey) {
+    await assets.evict?.(desc.lockPath, lockBytes);
+    throw new ToolchainError(`${desc.lockPath} abi_key does not match manifest sdkTargetAbiKey`);
   }
   return { lock, catalog };
 }
 
 export async function openCompiler(assets: AssetSource, options: OpenCompilerOptions = {}): Promise<Compiler> {
   const tier1 = options.tier1 ?? await loadTier1Assets(assets);
-  // titanc.mjs is the matched adapter of titanc.wasm; pass cached Uint8Array bytes (A2).
   const open: unknown = tier1.adapter.openCompiler;
   if (typeof open !== 'function') throw new ToolchainError('titanc.mjs does not export openCompiler');
   const providers = options.providers ?? [];
   return (open as OpenCompiler)({
     wasm: tier1.wasm,
+    runner: tier1.runner,
+    targetPack: tier1.targetPack,
     catalog: tier1.catalog,
-    analysisTarget: tier1.analysisTarget,
+    sdkSha256: tier1.linkPlan.provider_archive.sha256,
     absentModules: tier1.absentModules,
+    dtsBundle: tier1.dtsBundle,
     ...(providers.length > 0 ? { providers } : {}),
   });
 }
@@ -214,7 +444,7 @@ export interface VerifiedLinkPlan {
 }
 
 /**
- * Fail-closed pre-`lld` verification of `emit.providers` (`P4D-1`):
+ * Fail-closed pre-`lld` verification of `emit.providers`:
  * enforces non-empty `{ name, archiveSha256 }[]`, exactly one `'titan.a'` anchor
  * matching the mounted SDK archive digest (and manifest `sdkArchiveSha256`),
  * unique known extra provider archive names matching manifest descriptors, and
@@ -226,7 +456,7 @@ export function verifyEmittedProviders(
   manifest?: PlaygroundManifest | null,
 ): VerifiedLinkPlan {
   if (!Array.isArray(emitted) || emitted.length === 0) {
-    throw new ToolchainError('compiler emit_c returned no provider link list');
+    throw new ToolchainError('compiler emit returned no provider link list');
   }
   if (manifest?.sdkArchiveSha256 && sdkArchiveSha256 !== manifest.sdkArchiveSha256) {
     throw new ToolchainError(`mounted titan.a digest ${sdkArchiveSha256} does not match manifest ${manifest.sdkArchiveSha256}`);
@@ -245,10 +475,10 @@ export function verifyEmittedProviders(
   for (const item of emitted) {
     if (!item || typeof item !== 'object' || typeof item.name !== 'string' || !item.name ||
         typeof item.archiveSha256 !== 'string' || !HEX64.test(item.archiveSha256)) {
-      throw new ToolchainError('compiler emit_c returned a malformed provider entry');
+      throw new ToolchainError('compiler emit returned a malformed provider entry');
     }
     if (seen.has(item.name)) {
-      throw new ToolchainError(`compiler emit_c named duplicate provider archive '${item.name}'`);
+      throw new ToolchainError(`compiler emit named duplicate provider archive '${item.name}'`);
     }
     seen.add(item.name);
     orderedNames.push(item.name);
@@ -263,7 +493,7 @@ export function verifyEmittedProviders(
     } else {
       const desc = byArchiveName.get(item.name);
       if (!desc) {
-        throw new ToolchainError(`compiler emit_c requested unknown provider archive '${item.name}'`);
+        throw new ToolchainError(`compiler emit requested unknown provider archive '${item.name}'`);
       }
       if (item.archiveSha256 !== desc.archiveSha256) {
         throw new ToolchainError(
@@ -274,7 +504,7 @@ export function verifyEmittedProviders(
     }
   }
   if (sdkCount !== 1) {
-    throw new ToolchainError(`compiler emit_c must anchor titan.a exactly once (found ${sdkCount})`);
+    throw new ToolchainError(`compiler emit must anchor titan.a exactly once (found ${sdkCount})`);
   }
   return { orderedNames, extraIds, expectedByName };
 }
@@ -282,8 +512,8 @@ export function verifyEmittedProviders(
 /**
  * Project inventory passed to `titanc.wasm`: full source text for `.titan` and
  * `.d.ts` files, and an empty-string sentinel for every other project filename
- * so `.d.ts` output collision preflight sees user-owned paths (e.g. `dom.bindings.mjs`)
- * without letting content-only `bindings.js` edits invalidate C compilation.
+ * so `.d.ts` output collision preflight sees user-owned paths without letting
+ * content-only `bindings.js` edits invalidate compilation.
  */
 export function compilerSources(files: Files): Files {
   const sources: Files = {};
@@ -309,15 +539,14 @@ async function recipeDigest(fields: string[]): Promise<string> {
 }
 
 // Bump when this file changes how sources become an image or an object.
-const IMAGE_RECIPE = 'titan-playground-image/6';
-const OBJECT_RECIPE = 'titan-playground-object/1';
+const IMAGE_RECIPE = 'titan-playground-image/7';
+const OBJECT_RECIPE = 'titan-playground-object/2';
 
 /**
  * The image identity: the cache scope (version, Titan revision, SDK/provider
- * digests), compiler profile (`'base'` or `'cui'`), this pipeline's recipe
- * version, every `.titan` / `.d.ts` path with its exact text, and every
- * non-compiler filename (as an empty sentinel) for `.d.ts` collision preflight
- * without invalidating on `bindings.js` content-only edits.
+ * digests, target ABI key), compiler profile, this pipeline's recipe version,
+ * every `.titan` / `.d.ts` path with its exact text, and every non-compiler
+ * filename (as an empty sentinel) for `.d.ts` collision preflight.
  */
 export function imageIdentity(scope: string, files: Files, profile: ProfileKey = 'base'): Promise<string> {
   const sources = compilerSources(files);
@@ -325,172 +554,13 @@ export function imageIdentity(scope: string, files: Files, profile: ProfileKey =
   return recipeDigest([IMAGE_RECIPE, scope, profile, ...paths.flatMap(path => [path, sources[path]])]);
 }
 
-export interface Recipe {
-  cc1: string[];
-  wasmLd: string[];
-  wasmOpt: string[];
-  headers: { mount: string; roots: string[] };
-  archives: { mount: string; names: string[]; sdkAnchor?: string };
-  placeholders: {
-    unitSource: string; unitDirectory: string; unitObject: string; unitMainFile: string;
-    linkOutput: string; linkEntry: string; linkUnits: string;
-  };
-}
-
-export interface Llvm {
-  provideResources(resources: { modules(): Promise<Record<string, WebAssembly.Module>>; archive(): Promise<ArrayBuffer> }): void;
-  runLLVM(args: string[], files: Tree | Record<string, unknown>, options: {
-    stdout?: (bytes: Uint8Array | null) => void; stderr?: (bytes: Uint8Array | null) => void;
-    decodeASCII?: boolean; fetchProgress?: () => void;
-  }): Promise<Record<string, unknown>>;
-}
-
-/** Pre-loaded YoWASP assets structured-cloned into parallel compilation sub-workers. */
-export interface CompileWorkerBundle {
-  readonly recipe: Recipe;
-  readonly llvmModules: Record<string, WebAssembly.Module>;
-  readonly llvmMjs: Uint8Array;
-  readonly resourceArchive: Uint8Array;
-  readonly headersTar: Uint8Array;
-}
-
-/** Optional parallel batch compiler (browser sub-workers); returns objects keyed by unit path. */
-export type CompileBatch = (
-  bundle: CompileWorkerBundle,
-  files: Files,
-  keys: readonly string[],
-) => Promise<Map<string, Uint8Array>>;
-
-export interface ToolchainOptions {
-  compileBatch?: CompileBatch;
-}
-
-interface EmscriptenModule {
-  FS: { writeFile(path: string, data: Uint8Array): void; readFile(path: string): Uint8Array; unlink(path: string): void };
-  callMain(args: string[]): number;
-}
-
-type WasmOptFactory = (options: Record<string, unknown>) => Promise<EmscriptenModule>;
-
-const LLVM_CORE_MODULES = ['llvm.core.wasm', 'llvm.core2.wasm', 'llvm.core3.wasm', 'llvm.core4.wasm'];
-const SDK_ARCHIVES = ['titan.a', 'libtitan-lpeglabel.a', 'libtitan.a', 'liblua.a'];
-
-/** Every asset `Toolchain.open` loads; licenses, link-plan.json and the Three graph load lazily or never. */
-export const TIER2_PATHS: readonly string[] = ['llvm.mjs', ...LLVM_CORE_MODULES, 'llvm-resources-c99.tar',
-  'llvm-recipe.json', 'wasm-opt.mjs', 'wasm-opt.wasm', 'headers.tar', 'titan-wasm-factory.mjs', 'titan-browser.mjs',
-  ...SDK_ARCHIVES];
-
-function dirname(key: string): string {
-  const slash = key.lastIndexOf('/');
-  return slash === -1 ? '' : key.slice(0, slash);
-}
-
-function join(directory: string, name: string): string | null {
-  const parts = directory ? directory.split('/') : [];
-  for (const part of name.split('/')) {
-    if (part === '..') {
-      if (parts.length === 0) return null;
-      parts.pop();
-    } else if (part !== '.' && part !== '') {
-      parts.push(part);
-    }
-  }
-  return parts.join('/');
-}
-
-/** Generated files as the nested tree runLLVM mounts. */
-export function filesTree(files: Files): Tree {
-  const root: Record<string, unknown> = Object.create(null);
-  for (const [key, text] of Object.entries(files)) {
-    const parts = key.split('/');
-    let dir = root;
-    for (const part of parts.slice(0, -1)) dir = (dir[part] ??= Object.create(null)) as Record<string, unknown>;
-    dir[parts[parts.length - 1]] = utf8.encode(text);
-  }
-  return root as Tree;
-}
-
-/**
- * The generated headers a unit can reach through quoted or angle includes,
- * resolved like the compiler: the including file's directory, then the
- * unit's own directory (its include root). SDK headers are fixed by the
- * asset version and are not part of the closure.
- */
-export function headerClosure(files: Files, unit: string): string[] {
-  const seen = new Set<string>();
-  const pending = [unit];
-  const include = /^[ \t]*#[ \t]*include[ \t]*([<"])([^>"\n]+)[>"]/gm;
-  while (pending.length > 0) {
-    const key = pending.pop() as string;
-    for (const match of files[key].matchAll(include)) {
-      const directories = match[1] === '"' ? [dirname(key), dirname(unit)] : [dirname(unit)];
-      for (const directory of directories) {
-        const target = join(directory, match[2]);
-        if (target !== null && target in files) {
-          if (!seen.has(target)) {
-            seen.add(target);
-            pending.push(target);
-          }
-          break;
-        }
-      }
-    }
-  }
-  seen.delete(unit);
-  return [...seen].sort();
-}
-
-/** Mounts `tree` at slash-separated `root` for `runLLVM`. */
-export function mountTree(root: string, tree: Tree): Record<string, unknown> {
-  const parts = root.split('/').filter(Boolean);
-  let node: Record<string, unknown> = tree;
-  for (const part of parts.reverse()) node = { [part]: node };
-  return node;
-}
-
-/** Substitutes the per-unit placeholders in `recipe.cc1` for generated unit `key`. */
-export function compileUnitArgv(recipe: Recipe, key: string): string[] {
-  const p = recipe.placeholders;
-  const directory = dirname(key);
-  return recipe.cc1.map(arg =>
-    arg === p.unitSource ? `/work/${key}` :
-    arg === p.unitDirectory ? (directory ? `/work/${directory}` : '/work') :
-    arg === p.unitObject ? '/unit.o' :
-    arg === p.unitMainFile ? key.slice(directory ? directory.length + 1 : 0) : arg);
-}
-
-/** Runs a YoWASP LLVM tool (`clang` or `wasm-ld`), throwing `ToolchainError` with captured output on failure. */
-export async function runLlvmTool(
-  llvm: Llvm,
-  tool: string,
-  args: string[],
-  files: Record<string, unknown>,
-): Promise<Record<string, unknown>> {
-  const decoder = new TextDecoder();
-  let out = '';
-  const sink = (bytes: Uint8Array | null) => { if (bytes) out += decoder.decode(bytes, { stream: true }); };
-  try {
-    return await llvm.runLLVM(args, files, { stdout: sink, stderr: sink, decodeASCII: false });
-  } catch (error) {
-    const output = (out + decoder.decode()).trim();
-    throw new ToolchainError(`${tool} failed${output ? `:\n${output}` : ` (${String(error)})`}`);
-  }
-}
-
-const MIN_PARALLEL_UNIT_BYTES = 32 * 1024;
-
 interface ToolchainParts {
-  llvm: Llvm;
+  worker: LlvmWorker;
   wasmOpt: { factory: WasmOptFactory; module: WebAssembly.Module };
-  recipe: Recipe;
-  headers: Tree;
-  archives: Tree;
-  sdkAnchor: string;
-  workerBundle: CompileWorkerBundle | null;
-  compileBatch: CompileBatch | null;
+  linkPlan: LinkPlan;
 }
 
-/** The Tier 2 tools, loaded once and kept warm across builds and Stop. */
+/** The Tier 2 tools (offline LLVM+LLD reactor, Binaryen, mounted SDK archives), kept warm across builds and Stop. */
 export class Toolchain {
   private readonly parts: ToolchainParts;
   private readonly assets: AssetSource;
@@ -499,15 +569,17 @@ export class Toolchain {
   private processSource: Promise<string> | null = null;
   private threadsSource: Promise<string> | null = null;
   private readonly providerArchives = new Map<ProviderId, Promise<VerifiedProviderArchive>>();
-  /** Private verified archive records keyed strictly by opaque handles issued by this `Toolchain` (`P4C-5`). */
+  /** Private verified archive records keyed strictly by opaque handles issued by this `Toolchain`. */
   private readonly verifiedArchiveRecords = new WeakMap<
     VerifiedProviderArchive,
     { id: ProviderId; name: string; sha256: string; bytes: Uint8Array }
   >();
   readonly factory: string;
   readonly loader: string;
-  /** Memoized SHA-256 of the mounted SDK `titan.a` archive (computed once per open, A1). */
+  /** Memoized SHA-256 of the mounted SDK `titan.a` archive. */
   readonly sdkArchiveSha256: string;
+  readonly linkPlan: LinkPlan;
+
   private constructor(
     parts: ToolchainParts,
     assets: AssetSource,
@@ -520,74 +592,96 @@ export class Toolchain {
     this.factory = factory;
     this.loader = loader;
     this.sdkArchiveSha256 = sdkArchiveSha256;
+    this.linkPlan = parts.linkPlan;
   }
 
   get manifest(): PlaygroundManifest | undefined {
     return this.assets.manifest;
   }
-  static async open(assets: AssetSource, options: ToolchainOptions = {}): Promise<Toolchain> {
-    const text = async (path: string) => new TextDecoder().decode(await assets.bytes(path));
-    // A packed asset written by scripts/build-playground-assets.mjs.
-    const recipe = JSON.parse(await text('llvm-recipe.json')) as Recipe;
-    if (recipe.archives.names.join() !== SDK_ARCHIVES.join()) throw new ToolchainError('llvm-recipe.json names other SDK archives');
-    const [llvmExports, wasmOptExports, wasmOptModule, headersTar, factory, loader, archives, llvmModules, resourceArchive, llvmMjs] = await Promise.all([
-      assets.importModule('llvm.mjs'),
+
+  static async open(assets: AssetSource): Promise<Toolchain> {
+    const decoder = new TextDecoder();
+    const [
+      llvmMod,
+      llvmWasm,
+      llvmModule,
+      wasmOptExports,
+      wasmOptModule,
+      factoryBytes,
+      loaderBytes,
+      linkPlanBytes,
+      targetPackBytes,
+      titanArchive,
+      runtimeBytes,
+    ] = await Promise.all([
+      assets.importModule('llvm_worker.mjs'),
+      assets.bytes('llvm-worker.wasm'),
+      assets.wasmModule('llvm-worker.wasm'),
       assets.importModule('wasm-opt.mjs'),
       assets.wasmModule('wasm-opt.wasm'),
-      assets.bytes('headers.tar'),
-      text('titan-wasm-factory.mjs'),
-      text('titan-browser.mjs'),
-      Promise.all(recipe.archives.names.map(name => assets.bytes(name))),
-      Promise.all(LLVM_CORE_MODULES.map(async name => [name, await assets.wasmModule(name)] as const))
-        .then(entries => Object.fromEntries(entries) as Record<string, WebAssembly.Module>),
-      assets.bytes('llvm-resources-c99.tar'),
-      options.compileBatch ? assets.bytes('llvm.mjs') : Promise.resolve(null),
+      assets.bytes('titan-wasm-factory.mjs'),
+      assets.bytes('titan-browser.mjs'),
+      assets.bytes('link-plan.json'),
+      assets.bytes('target.tpk'),
+      assets.bytes('titan.a'),
+      Promise.all(RUNTIME_INPUTS.map(async name => [name, await assets.bytes(name)] as const)),
     ]);
-    const { runLLVM, provideResources } = llvmExports;
-    const createWasmOpt = wasmOptExports.default;
-    if (typeof runLLVM !== 'function' || typeof provideResources !== 'function') {
-      throw new ToolchainError('llvm.mjs is not the packed YoWASP bundle');
+    const openWorker = llvmMod.openLlvmWorker;
+    const parsePack = llvmMod.parseBrowserTargetPack;
+    if (typeof openWorker !== 'function' || typeof parsePack !== 'function') {
+      throw new ToolchainError('llvm_worker.mjs does not export openLlvmWorker and parseBrowserTargetPack');
     }
+    const createWasmOpt = wasmOptExports.default;
     if (typeof createWasmOpt !== 'function') throw new ToolchainError('wasm-opt.mjs exports no module factory');
-    // The entry points of the two packed modules, checked above.
-    const llvm = { runLLVM, provideResources } as Llvm;
-    const privateArchives = archives.map(buf => buf.slice());
-    const archiveTree: Tree = Object.create(null);
-    recipe.archives.names.forEach((name, index) => { archiveTree[name] = privateArchives[index]; });
-    const sdkArchiveSha256 = await hashPayload(privateArchives[0]);
+    let parsedPlan: unknown;
+    try {
+      parsedPlan = JSON.parse(decoder.decode(linkPlanBytes));
+    } catch (error) {
+      await assets.evict?.('link-plan.json', linkPlanBytes);
+      throw new ToolchainError(`link-plan.json is not valid JSON (${error instanceof Error ? error.message : String(error)})`);
+    }
+    const linkPlan = validateLinkPlan(parsedPlan);
+    const parsedPack = (parsePack as (bytes: Uint8Array) => ParsedBrowserTargetPack)(targetPackBytes);
+    const parsedAbiKey = bytesToHex(parsedPack.abiKey);
+    if (parsedPack.profile !== 'validation' || parsedAbiKey !== linkPlan.target.abi_key) {
+      await assets.evict?.('target.tpk', targetPackBytes);
+      throw new ToolchainError(
+        `target.tpk (${parsedPack.profile}/${parsedAbiKey}) does not match link-plan.json (${linkPlan.target.profile}/${linkPlan.target.abi_key})`,
+      );
+    }
+    const [llvmSha, sdkArchiveSha256] = await Promise.all([
+      hashPayload(llvmWasm),
+      hashPayload(titanArchive),
+    ]);
+    if (llvmSha !== linkPlan.llvm_worker.sha256) {
+      await assets.evict?.('llvm-worker.wasm', llvmWasm);
+      throw new ToolchainError(`llvm-worker.wasm digest mismatch (${llvmSha} != ${linkPlan.llvm_worker.sha256})`);
+    }
+    if (sdkArchiveSha256 !== linkPlan.provider_archive.sha256) {
+      await assets.evict?.('titan.a', titanArchive);
+      throw new ToolchainError(`titan.a digest mismatch (${sdkArchiveSha256} != ${linkPlan.provider_archive.sha256})`);
+    }
     if (assets.manifest?.sdkArchiveSha256 && sdkArchiveSha256 !== assets.manifest.sdkArchiveSha256) {
-      await assets.evict?.('titan.a', archives[0]);
+      await assets.evict?.('titan.a', titanArchive);
       throw new ToolchainError(`titan.a digest mismatch (${sdkArchiveSha256} != ${assets.manifest.sdkArchiveSha256})`);
     }
-    const sdkAnchor = recipe.archives.sdkAnchor ?? `${recipe.archives.mount}/titan.a`;
-    const anchorCount = recipe.wasmLd.filter(arg => arg === sdkAnchor).length;
-    if (anchorCount !== 1) {
-      throw new ToolchainError(`llvm-recipe.json wasmLd must contain sdkAnchor ${sdkAnchor} exactly once (found ${anchorCount})`);
-    }
-    llvm.provideResources({
-      modules: async () => llvmModules,
-      // The tar reader may keep views into this buffer; hand it a private copy.
-      archive: async () => resourceArchive.slice().buffer,
+    const worker = await (openWorker as (opts: { module: WebAssembly.Module }) => Promise<LlvmWorker>)({
+      module: llvmModule,
     });
-    // An argument-less run only stages the toolchain resources.
-    await llvm.runLLVM(null as unknown as string[], {}, { fetchProgress: () => {} });
-    const workerBundle: CompileWorkerBundle | null = options.compileBatch && llvmMjs
-      ? { recipe, llvmModules, llvmMjs, resourceArchive, headersTar }
-      : null;
-    return new Toolchain({
-      llvm,
-      wasmOpt: { factory: createWasmOpt as WasmOptFactory, module: wasmOptModule },
-      recipe,
-      headers: tarTree(headersTar),
-      archives: archiveTree,
-      sdkAnchor,
-      workerBundle,
-      compileBatch: options.compileBatch ?? null,
-    }, assets, factory, loader, sdkArchiveSha256);
+    const mounted: Record<string, Uint8Array> = { '/sdk/titan.a': titanArchive.slice() };
+    for (const [name, bytes] of runtimeBytes) mounted[`/sdk/${name}`] = bytes.slice();
+    worker.mountFiles(mounted);
+    return new Toolchain(
+      { worker, wasmOpt: { factory: createWasmOpt as WasmOptFactory, module: wasmOptModule }, linkPlan },
+      assets,
+      decoder.decode(factoryBytes),
+      decoder.decode(loaderBytes),
+      sdkArchiveSha256,
+    );
   }
 
   /**
-   * Lazily loads, snapshots privately, authenticates, and memoizes one extra provider archive (A1, `P4C-5`).
+   * Lazily loads, snapshots privately, authenticates, and memoizes one extra provider archive.
    * Returns an opaque frozen handle; the verified archive bytes remain private to this `Toolchain`.
    */
   loadProviderArchive(id: ProviderId): Promise<VerifiedProviderArchive> {
@@ -615,48 +709,38 @@ export class Toolchain {
     return cached;
   }
 
-  /** Compiles generated unit `key` of `files` to a relocatable object. */
-  async compile(files: Files, key: string): Promise<Uint8Array> {
-    const { llvm, recipe, headers } = this.parts;
-    const argv = compileUnitArgv(recipe, key);
-    const tree = { work: filesTree(files), ...mountTree(recipe.headers.mount, headers) };
-    const result = await runLlvmTool(llvm, 'clang', argv, tree);
-    const object = result['unit.o'];
-    if (!(object instanceof Uint8Array)) throw new ToolchainError(`clang produced no object for ${key}`);
-    return object;
+  /** Lowers one `TLB\1` IR command stream to a relocatable WebAssembly `.o` object. */
+  emitObject(unit: EmittedUnit): Uint8Array {
+    const { target } = this.parts.linkPlan;
+    try {
+      const object = this.parts.worker.emitObject({
+        triple: target.triple,
+        cpu: target.cpu,
+        features: target.features,
+        dataLayout: target.data_layout,
+        optimized: false,
+        commands: unit.payload,
+      });
+      if (object.length === 0) throw new ToolchainError(`LLVM emitted an empty object for ${unit.name}`);
+      return object;
+    } catch (error) {
+      if (error instanceof ToolchainError) throw error;
+      throw new ToolchainError(`LLVM emit failed for ${unit.name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
-  /** Compiles `keys` of `files`, fanning out to `compileBatch` when 2+ substantial units are uncached. */
-  async compileMany(files: Files, keys: readonly string[]): Promise<Map<string, Uint8Array>> {
-    if (keys.length === 0) return new Map();
-    if (keys.length === 1) return new Map([[keys[0], await this.compile(files, keys[0])]]);
-    const sorted = [...keys].sort((a, b) => (files[b]?.length ?? 0) - (files[a]?.length ?? 0));
-    const bigCount = sorted.filter(key => (files[key]?.length ?? 0) >= MIN_PARALLEL_UNIT_BYTES).length;
-    if (this.parts.compileBatch && this.parts.workerBundle && bigCount >= 2) {
-      try {
-        return await this.parts.compileBatch(this.parts.workerBundle, files, sorted);
-      } catch (error) {
-        if (error instanceof ToolchainError) throw error;
-      }
-    }
-    const out = new Map<string, Uint8Array>();
-    for (const key of sorted) out.set(key, await this.compile(files, key));
-    return out;
-  }
   /**
-   * Links the entry and unit objects with the SDK archives and any toolchain-authenticated
-   * extra provider archives spliced in exact emitted dependency order (`P4D-1`, `P4C-5`).
-   * `emittedProviders` is mandatory and mounted extra archives must be opaque handles
-   * issued by this `Toolchain`; only the internal private verified bytes are mounted.
+   * Links the launcher and unit objects with the mounted SDK archives and any
+   * toolchain-authenticated extra provider archives spliced in exact emitted
+   * dependency order (`outputPath: '/out/app.wasm'`).
    */
-  async link(
-    entry: Uint8Array,
+  link(
+    launcher: Uint8Array,
     units: Uint8Array[],
     emittedProviders: readonly EmittedProvider[],
     extraArchives: readonly VerifiedProviderArchive[] = [],
-  ): Promise<Uint8Array> {
-    const { recipe, archives, sdkAnchor } = this.parts;
-    const p = recipe.placeholders;
+  ): Uint8Array {
+    const { linkPlan, worker } = this.parts;
     const plan = verifyEmittedProviders(emittedProviders, this.sdkArchiveSha256, this.assets.manifest);
     const extraByName = new Map<string, { id: ProviderId; name: string; sha256: string; bytes: Uint8Array }>();
     for (const handle of extraArchives) {
@@ -668,39 +752,52 @@ export class Toolchain {
       }
       extraByName.set(record.name, record);
     }
-    const mountedArchives: Tree = plan.extraIds.length > 0
-      ? (Object.assign(Object.create(null), archives) as Tree)
-      : archives;
+    const files: Record<string, Uint8Array> = { '/work/launcher.o': launcher };
+    const unitPaths = ['/work/launcher.o'];
+    for (let i = 0; i < units.length; i++) {
+      const path = `/work/u_${i}.o`;
+      files[path] = units[i];
+      unitPaths.push(path);
+    }
+    const archiveArgs: string[] = [];
     for (const name of plan.orderedNames) {
-      if (name === 'titan.a') continue;
+      if (name === 'titan.a') {
+        archiveArgs.push('/sdk/titan.a');
+        continue;
+      }
       const record = extraByName.get(name);
       if (!record) throw new ToolchainError(`missing mounted provider archive '${name}' before wasm-ld`);
       const expected = plan.expectedByName.get(name);
       if (record.sha256 !== expected) {
         throw new ToolchainError(`mounted ${name} authenticated digest ${record.sha256} does not match emitted ${expected}`);
       }
-      mountedArchives[name] = record.bytes;
+      const workPath = `/work/${name}`;
+      files[workPath] = record.bytes;
+      archiveArgs.push(workPath);
     }
-    const archiveOrder = plan.orderedNames.map(name => `${recipe.archives.mount}/${name}`);
-    const objects: Tree = Object.create(null);
-    units.forEach((object, index) => { objects[`${index}.o`] = object; });
-    const argv = recipe.wasmLd.flatMap(arg =>
-      arg === p.linkOutput ? ['/image.wasm'] :
-      arg === p.linkEntry ? ['/entry.o'] :
-      arg === p.linkUnits ? units.map((_, index) => `/objects/${index}.o`) :
-      arg === sdkAnchor ? archiveOrder : [arg]);
-    const tree = { 'entry.o': entry, objects, ...mountTree(recipe.archives.mount, mountedArchives) };
-    const result = await runLlvmTool(this.parts.llvm, 'wasm-ld', argv, tree);
-    const image = result['image.wasm'];
-    if (!(image instanceof Uint8Array)) throw new ToolchainError('wasm-ld produced no image');
-    return image;
+    const args = [
+      'wasm-ld',
+      ...linkPlan.link_flags,
+      '/sdk/crt1-reactor.o',
+      ...unitPaths,
+      ...archiveArgs,
+      ...linkPlan.runtime_inputs.slice(1).map(name => `/sdk/${name}`),
+      '-o',
+      '/out/app.wasm',
+    ];
+    try {
+      return worker.link({ files, args, outputPath: '/out/app.wasm' });
+    } catch (error) {
+      throw new ToolchainError(`wasm-ld failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /** Lazily fetches only the runtime sources the compiler's capability classifier requested. */
   async runtimeSources(capabilities: ImageCapabilities): Promise<{
     vfs?: string; sql?: string; worker?: string; sqlite?: Uint8Array; process?: string; threads?: string;
   }> {
-    const text = async (path: string) => new TextDecoder().decode(await this.assets.bytes(path));
+    const decoder = new TextDecoder();
+    const text = async (path: string) => decoder.decode(await this.assets.bytes(path));
     const tasks: Promise<void>[] = [];
     const out: { vfs?: string; sql?: string; worker?: string; sqlite?: Uint8Array; process?: string; threads?: string } = {};
     if (capabilities.storage !== null) {
@@ -725,7 +822,7 @@ export class Toolchain {
         tasks.push(this.sqlSources.then(sources => { Object.assign(out, sources); }));
       } else {
         // `titanc.mjs` expects all four storage fields when passing the 'storage'
-        // tag, while `playground.lua` ignores sql/sqlite for 'vfs'-only images.
+        // tag, while `playground.titan` ignores sql/sqlite for 'vfs'-only images.
         out.sql = '';
         out.sqlite = new Uint8Array(0);
       }
@@ -775,8 +872,13 @@ export class Toolchain {
     let status: number;
     try {
       status = instance.callMain([
-        '/in.wasm', ...this.parts.recipe.wasmOpt,
-        '-ism', '/in.map', '-osm', '/out.map', '-osu', 'app.wasm.map', '-o', '/out.wasm',
+        '-O1',
+        ...this.parts.linkPlan.optimizer_flags,
+        '/in.wasm',
+        '-ism', '/in.map',
+        '-osm', '/out.map',
+        '-osu', 'app.wasm.map',
+        '-o', '/out.wasm',
       ]);
     } catch (error) {
       // Emscripten reports exit(N) from main as a thrown ExitStatus.
@@ -790,9 +892,13 @@ export class Toolchain {
     if (status !== 0) throw new ToolchainError(`wasm-opt failed (status ${status}):\n${output.join('\n')}`);
     return { wasm: instance.FS.readFile('/out.wasm'), map: instance.FS.readFile('/out.map') };
   }
+
+  dispose(): void {
+    this.parts.worker.dispose();
+  }
 }
 
-/** Keeps recent unit objects keyed by generated TU, header closure and recipe. */
+/** Keeps recent unit objects keyed by `TLB\1` payload digest, target ABI key, and recipe. */
 class ObjectCache {
   private readonly objects = new Map<string, Uint8Array>();
   private readonly capacity = 96;
@@ -857,12 +963,12 @@ export class Builder {
   async emit(files: Files): Promise<Emit> {
     const conflicts = detectProviderConflicts(files, 'reached');
     if (conflicts.length > 0) {
-      return { files: {}, units: [], entry: '', providers: [], diagnostics: conflicts };
+      return { launcher: { name: '', payload: new Uint8Array(0) }, units: [], providers: [], diagnostics: conflicts };
     }
     const sources = compilerSources(files);
     const profile = buildProfile(files);
     const compiler = await this.compilerFor(profile);
-    return compiler.emit_c(sources, await imageIdentity(this.version, sources, profile));
+    return compiler.emit(sources, await imageIdentity(this.version, sources, profile));
   }
 
   clearObjects(): void {
@@ -890,7 +996,6 @@ export class Builder {
       this.last = null;
     }
     const persisted = await this.store?.getBuild(identity);
-    // Re-check cancellation AFTER awaiting IDB so a superseded sync/clear never repopulates `this.last` (`P4C-4`).
     checkCancelled();
     if (!persisted) return null;
     if (!isValidGeneratedBindings(persisted.build.generatedBindings, requiresDts) ||
@@ -929,7 +1034,7 @@ export class Builder {
     const [[emit, generatedBindings, linkPlan], check] = await timed('check', async () => {
       let generated: GeneratedBindings | null = null;
       if (hasDtsFiles(sources)) {
-        const dts = compiler.generate_dts(sources);
+        const dts = await compiler.generate_dts(sources);
         if (dts.diagnostics.some(d => d.severity === 'error')) throw new DiagnosticsError(dts.diagnostics);
         const unsupported = unsupportedDtsImports(dts.imports);
         if (unsupported.length > 0) {
@@ -945,24 +1050,29 @@ export class Builder {
           imports: dts.imports,
         };
       }
-      const emitted = compiler.emit_c(sources, identity);
+      const emitted = await compiler.emit(sources, identity);
       if (emitted.diagnostics.some(d => d.severity === 'error')) throw new DiagnosticsError(emitted.diagnostics);
-      // Fail closed on emitted provider/SDK digests BEFORE compiling or fetching archives (`P4D-1`).
+      // Fail closed on emitted provider/SDK digests BEFORE compiling or fetching archives.
       const plan = verifyEmittedProviders(emitted.providers, toolchain.sdkArchiveSha256, this.manifest ?? toolchain.manifest);
       return [emitted, generated, plan] as const;
     });
     checkCancelled();
     const reused: string[] = [];
-    const [[entry, units, extraArchives], compile] = await timed('compile', async () => {
-      const allKeys = [...emit.units, emit.entry];
-      const cacheKeys = await Promise.all(allKeys.map(key => {
-        const closure = headerClosure(emit.files, key);
-        return recipeDigest([OBJECT_RECIPE, this.version, key, emit.files[key],
-          ...closure.flatMap(header => [header, emit.files[header]])]);
-      }));
+    const unitNames = emit.units.map(u => u.name);
+    const [[launcherObj, unitObjs, extraArchives], compile] = await timed('compile', async () => {
+      const archiveTask = linkPlan.extraIds.length > 0
+        ? Promise.all(linkPlan.extraIds.map(id => toolchain.loadProviderArchive(id)))
+        : Promise.resolve<VerifiedProviderArchive[]>([]);
+      const allUnits: Array<{ key: string; unit: EmittedUnit }> = [
+        { key: `__launcher__:${emit.launcher.name}`, unit: emit.launcher },
+        ...emit.units.map(unit => ({ key: unit.name, unit })),
+      ];
+      const abiKey = toolchain.linkPlan.target.abi_key;
+      const cacheKeys = await Promise.all(allUnits.map(async ({ key, unit }) =>
+        recipeDigest([OBJECT_RECIPE, this.version, abiKey, key, await hashPayload(unit.payload)])));
       const resolved = new Map<string, Uint8Array>();
-      const missing: { key: string; cacheKey: string }[] = [];
-      await Promise.all(allKeys.map(async (key, index) => {
+      const missing: Array<{ key: string; cacheKey: string; unit: EmittedUnit }> = [];
+      await Promise.all(allUnits.map(async ({ key, unit }, index) => {
         const cacheKey = cacheKeys[index];
         let object = this.objects.get(cacheKey);
         if (!object) {
@@ -970,40 +1080,30 @@ export class Builder {
           if (object && !options.isCancelled?.()) this.objects.set(cacheKey, object);
         }
         if (object) resolved.set(key, object);
-        else missing.push({ key, cacheKey });
+        else missing.push({ key, cacheKey, unit });
       }));
       checkCancelled();
-      for (const key of emit.units) if (resolved.has(key)) reused.push(key);
-      const compileTask = missing.length > 0
-        ? toolchain.compileMany(emit.files, missing.map(item => item.key))
-        : Promise.resolve(new Map<string, Uint8Array>());
-      const archiveTask = linkPlan.extraIds.length > 0
-        ? Promise.all(linkPlan.extraIds.map(id => toolchain.loadProviderArchive(id)))
-        : Promise.resolve<VerifiedProviderArchive[]>([]);
-      const [compileSettled, archiveSettled] = await Promise.allSettled([compileTask, archiveTask]);
-      checkCancelled();
-      if (compileSettled.status === 'rejected') throw compileSettled.reason;
-      if (archiveSettled.status === 'rejected') throw archiveSettled.reason;
-      const compiled = compileSettled.value;
-      for (const { key, cacheKey } of missing) {
+      for (const name of unitNames) if (resolved.has(name)) reused.push(name);
+      for (const { key, cacheKey, unit } of missing) {
         checkCancelled();
-        const object = compiled.get(key);
-        if (!object) throw new ToolchainError(`clang produced no object for ${key}`);
+        const object = toolchain.emitObject(unit);
         resolved.set(key, object);
         this.objects.set(cacheKey, object);
         await this.store?.putObject(cacheKey, object);
       }
+      const archives = await archiveTask;
+      checkCancelled();
       return [
-        resolved.get(emit.entry) as Uint8Array,
-        emit.units.map(key => resolved.get(key) as Uint8Array),
-        archiveSettled.value,
+        resolved.get(allUnits[0].key) as Uint8Array,
+        unitNames.map(name => resolved.get(name) as Uint8Array),
+        archives,
       ] as const;
     });
     checkCancelled();
     const [image, link] = await timed('link', async () => {
-      const linked = await toolchain.link(entry, units, emit.providers, extraArchives);
+      const linked = toolchain.link(launcherObj, unitObjs, emit.providers, extraArchives);
       checkCancelled();
-      const prep = compiler.prepare_trace(linked);
+      const prep = await compiler.prepare_trace(linked);
       const [optimized, runtimes] = await Promise.all([
         toolchain.optimize(prep.wasm, prep.map),
         toolchain.runtimeSources(prep.capabilities),
@@ -1019,8 +1119,8 @@ export class Builder {
       });
     });
     checkCancelled();
-    const cuiHud = linkPlan.extraIds.includes('cui') && detectReachedCuiHud(files, emit.units);
-    const gpuWebgl = linkPlan.extraIds.includes('gpu') && detectReachedGpuWebgl(files, emit.units);
+    const cuiHud = linkPlan.extraIds.includes('cui') && detectReachedCuiHud(files, unitNames);
+    const gpuWebgl = linkPlan.extraIds.includes('gpu') && detectReachedGpuWebgl(files, unitNames);
     const build: Build = {
       image,
       sections: wasmSections(image.wasm),
@@ -1031,9 +1131,9 @@ export class Builder {
       ...(cuiHud ? { cuiHud: true } : {}),
       ...(gpuWebgl ? { gpuWebgl: true } : {}),
     };
-    await this.store?.putBuild(identity, { units: emit.units, build });
+    await this.store?.putBuild(identity, { units: unitNames, build });
     checkCancelled();
-    this.last = { identity, units: emit.units, build };
+    this.last = { identity, units: unitNames, build };
     return build;
   }
 }

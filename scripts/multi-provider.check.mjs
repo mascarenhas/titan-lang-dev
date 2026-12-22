@@ -127,11 +127,13 @@ function makeTestManifest({ includeGpu = true, includeCapture = false, extraGpuB
   }
   rows.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return {
-    schema: 2,
-    version: "0.6.5-2",
-    titanRevision: "537af67ec8385610c014d2b4ae4ca65a1bdc2b5f",
+    schema: 3,
+    version: "0.7.0-1",
+    titanRevision: "1a13fd4b00000000000000000000000000000000",
     profile: "validation",
     sdkArchiveSha256: "9".repeat(64),
+    sdkAbsentSha256: "8".repeat(64),
+    sdkTargetAbiKey: "7".repeat(64),
     providers,
     assets: rows,
   };
@@ -242,26 +244,26 @@ await check("B6.4 conflict diagnostic: local cui shadow + import \"gpu.cui\"", (
 await check("B6.4 closure-exact WebGL2 grant detection: gpu.math gets 0 WebGL2 grants; gpu & gpu.cui get WebGL2", () => {
   assert.equal(detectReachedGpuWebgl({
     "main.titan": 'local gm = import "gpu.math"\n',
-  }, ["main.c"]), false);
+  }, ["main"]), false);
   assert.equal(detectReachedGpuWebgl({
     "main.titan": 'local gm = import "gpu.math"\n',
     "unused.titan": 'local g = import "gpu"\n',
-  }, ["main.c"]), false);
+  }, ["main"]), false);
   assert.equal(detectReachedGpuWebgl({
     "main.titan": 'local g = import "gpu"\n',
-  }, ["main.c"]), true);
+  }, ["main"]), true);
   assert.equal(detectReachedGpuWebgl({
     "main.titan": 'local gc = import "gpu.cui"\n',
-  }, ["main.c"]), true);
+  }, ["main"]), true);
   // Folder module contributor importing gpu.cui triggers gpuWebgl when folder module is reached.
   assert.equal(detectReachedGpuWebgl({
     "main.titan": 'local ui = import "ui"\n',
     "ui/ui.titan": "function init(): integer return 0 end\n",
     "ui/viewport.titan": 'local gc = import "gpu.cui"\n',
-  }, ["main.c", "ui.c"]), true);
+  }, ["main", "ui"]), true);
   assert.equal(detectReachedCuiHud({
     "main.titan": 'local gc = import "gpu.cui"\n',
-  }, ["main.c"]), false);
+  }, ["main"]), false);
 });
 
 await check("manifest validation, cache scope, provider list, and gpu-capture prohibition", () => {
@@ -481,7 +483,7 @@ end
         "cui.notes": "local notes sentinel",
       };
       const gpuCompiler = await compilerFor(analysisProfile(shadowFiles));
-      const diags = gpuCompiler.check({
+      const diags = await gpuCompiler.check({
         "main.titan": shadowFiles["main.titan"],
         "cui.titan": shadowFiles["cui.titan"],
         "cui.notes": "",
@@ -492,7 +494,7 @@ end
       assert.equal(built.gpuWebgl, undefined);
       assert.deepEqual(lookups.filter((p) => p.startsWith("providers/cui/")), []);
 
-      // When main ALSO imports the local cui.titan alongside gpu.a, Titan 0.6.5's finalize check
+      // When main ALSO imports the local cui.titan alongside gpu.a, Titan 0.7.0's finalize check
       // cleanly reports a DiagnosticsError (since gpu.a carries gpu.cui's dynamic binding to cui.a)
       // without ever loading the cui provider or crashing on package shadow.
       lookups.length = 0;
@@ -564,15 +566,15 @@ end
       await assert.rejects(() => loadProviderCatalog(tamperedSource, "gpu"), ToolchainError);
       assert.deepEqual(evicted, ["providers/gpu/gpu.lock.json"]);
 
-      // Also test stale target_fingerprint_sha256 accepted by manifest check but rejected inside titanc.wasm.
-      const wrongFpLock = JSON.parse(new TextDecoder().decode(readAsset("providers/gpu/gpu.lock.json")));
-      wrongFpLock.lock.target_fingerprint_sha256 = "0".repeat(64);
+      // Also test stale abi_key accepted by openCompiler shape check but rejected inside titanc.wasm.
+      const wrongAbiLock = JSON.parse(new TextDecoder().decode(readAsset("providers/gpu/gpu.lock.json")));
+      wrongAbiLock.lock.abi_key = "0".repeat(64);
       await assert.rejects(
         () => openCompiler(assetSource, {
           tier1,
-          providers: [{ lock: wrongFpLock.lock, catalog: readAsset("providers/gpu/gpu_catalog.bin") }],
+          providers: [{ lock: wrongAbiLock.lock, catalog: readAsset("providers/gpu/gpu_catalog.bin") }],
         }),
-        /target_fingerprint_sha256|does not match/i,
+        /abi_key|does not match/i,
       );
     });
   } finally {

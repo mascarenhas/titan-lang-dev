@@ -264,7 +264,7 @@ async function start(message) {
       requireTrace: true,
       env: message.env,
       locateFile: name => {
-        if (name.endsWith('.wasm.trace')) return trace;
+        if (name.endsWith('.wasm.trace.gz')) return trace;
         if (storageToken !== null && name.endsWith('.worker.mjs')) return storageToken;
         if (storageToken !== null && name.endsWith('.sqlite3.wasm')) return `${storageToken}#sqlite`;
         return wasm;
