@@ -1062,6 +1062,7 @@ export class Builder {
       const archiveTask = linkPlan.extraIds.length > 0
         ? Promise.all(linkPlan.extraIds.map(id => toolchain.loadProviderArchive(id)))
         : Promise.resolve<VerifiedProviderArchive[]>([]);
+      archiveTask.catch(() => {}); // reported by the await below
       const allUnits: Array<{ key: string; unit: EmittedUnit }> = [
         { key: `__launcher__:${emit.launcher.name}`, unit: emit.launcher },
         ...emit.units.map(unit => ({ key: unit.name, unit })),
