@@ -5,8 +5,8 @@
   "titan": {
     "repo": "mascarenhas/titan",
     "ref": "v0.7.0",
-    "sha": "1a13fd4b83bc31068155b6e67f890c0620f140b7",
-    "docsSha": "1a13fd4b83bc31068155b6e67f890c0620f140b7",
+    "sha": "359ce195b116c600daa1065175a02070fa9495af",
+    "docsSha": "359ce195b116c600daa1065175a02070fa9495af",
     "version": "0.7.0",
     "paths": [
       "doc/language",
@@ -17,21 +17,21 @@
   "titanCui": {
     "repo": "mascarenhas/titan-cui",
     "ref": "v0.5.0",
-    "sha": "f97f92032963044a980993ea78a5a39864c020d7",
-    "examplesSha": "f97f92032963044a980993ea78a5a39864c020d7",
+    "sha": "8bf00757c91e970292963f0110bc848ad8c65aec",
+    "examplesSha": "8bf00757c91e970292963f0110bc848ad8c65aec",
     "version": "0.5.0"
   },
   "titanGpu": {
     "repo": "mascarenhas/titan-gpu",
     "ref": "v0.3.0",
-    "sha": "87fda4b3c6766a1a5d80ec147a8b2c380c46e38b",
-    "examplesSha": "87fda4b3c6766a1a5d80ec147a8b2c380c46e38b",
+    "sha": "2e45e3ffbc0f21ec2ca169048bf9fb292bbeb29f",
+    "examplesSha": "2e45e3ffbc0f21ec2ca169048bf9fb292bbeb29f",
     "version": "0.3.0"
   },
   "vscodeTitan": {
     "repo": "mascarenhas/vscode-titan",
     "ref": "v0.2.0",
-    "sha": "aa9d75b2461aa184625bffacf3f71ef274f75e74",
+    "sha": "1a6c8306ec0eccdfb98b533b80ec6f673c04342a",
     "paths": [
       "README.md",
       "docs",
