@@ -27,7 +27,7 @@ The art comes from Kenney's CC0 *Isometric Dungeon* and *Isometric Library* pack
 ## Building and running
 
 The example is an ordinary consumer of the two libraries' compiled providers. It imports
-`gpu`, `gpu.batch` and `gpu.cui` from titan-gpu, and `cui` from titan-cui 0.3.0. None of
+`gpu`, `gpu.batch` and `gpu.cui` from titan-gpu, and `cui` from titan-cui 0.5.0. None of
 either library is compiled here. The scripts take the providers from the checkouts' build
 directories; set `GPU_ROOT` or `CUI_ROOT` to use other checkouts:
 
