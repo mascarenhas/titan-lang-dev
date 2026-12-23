@@ -25,6 +25,7 @@ import type {
   Progress,
   RunEvent,
   Stage,
+  TirSpan,
 } from "../types";
 import { el, part } from "./dom";
 import { createEditor, isTitanPath } from "./editor";
@@ -137,6 +138,7 @@ export function startPlayground(app: HTMLElement): void {
   let lastCanReset: boolean | null = null;
   let previewLive = false;
   let previewExpanded = false;
+  let inspectExpanded = false;
   let runStarted = 0;
   let clockTimer = 0;
   let runTerminals: Terminal[] = [];
@@ -168,6 +170,8 @@ export function startPlayground(app: HTMLElement): void {
   const previewEmpty = part(app, "preview-empty");
   const previewExpand = part<HTMLButtonElement>(app, "preview-expand");
   const previewExpandLabel = previewExpand.querySelector<HTMLElement>("[data-pg-label]");
+  const inspectExpand = part<HTMLButtonElement>(app, "inspect-expand");
+  const inspectExpandLabel = inspectExpand.querySelector<HTMLElement>("[data-pg-label]");
   const previewCached = part(app, "preview-cached");
   const bindingsRow = part(app, "bindings-row");
   const bindingsList = part(app, "bindings-list");
@@ -263,6 +267,20 @@ export function startPlayground(app: HTMLElement): void {
 
   const inspect = createInspect(part(app, "inspect"), {
     download: () => void download(),
+    compact: () => app.dataset.compact === "true",
+    revision: () => project.revision,
+    async inspectTir(moduleName) {
+      if (tier1 === "failed") throw new Error(copy.pipeline.toolchainFailed(toolchainError ?? ""));
+      if (!engine || tier1 !== "ready") return null;
+      const revision = await ensureSynced();
+      return { revision, result: await engine.request("inspect_tir", { moduleName }, revision) };
+    },
+    openSpan: (span) => void openSpan(span),
+    locate(at) {
+      const { path, line, column } = locate(at.path, at.from);
+      return { path, line, col: column, from: at.from, to: at.to };
+    },
+    viewChanged: () => refreshInspect(),
   });
 
   const gallery = createGallery(part(app, "gallery"), part<HTMLButtonElement>(app, "example-btn"), examples, (example) => {
@@ -416,7 +434,18 @@ export function startPlayground(app: HTMLElement): void {
     return work;
   }
 
-  async function openFrame(frame: Frame) {
+  /** Shows a TIR span in the editor, which an expanded Inspect would cover. */
+  async function openSpan(span: TirSpan) {
+    setInspectExpanded(false);
+    const source = project.files[span.path];
+    const lines =
+      source === undefined || span.from === undefined || span.to === undefined
+        ? 0
+        : source.slice(span.from, span.to).trimEnd().split("\n").length - 1;
+    await openFrame({ path: span.path, line: span.line }, span.line + lines);
+  }
+
+  async function openFrame(frame: Frame, lastLine?: number) {
     if (!Object.hasOwn(project.files, frame.path)) {
       if (frame.path.startsWith("titan/")) {
         await loadLibrary();
@@ -429,7 +458,7 @@ export function startPlayground(app: HTMLElement): void {
     }
     openFile(frame.path);
     // Hosts that print no line numbers name only the file; open it without inventing a line.
-    if (frame.line !== null) editor.reveal(frame.path, frame.line);
+    if (frame.line !== null) editor.reveal(frame.path, frame.line, lastLine);
   }
   function afterEdit(affectsCompiler = true, affectsRuntime = true) {
     forgetLink();
@@ -502,6 +531,7 @@ export function startPlayground(app: HTMLElement): void {
     editor.setRuntimeMark(null, 0, "");
     inspect.showEmit(null);
     inspect.showBuild(null);
+    inspect.clearTir();
     inspect.setStale(false, false);
     terminal.clear();
     previewConsole.clear();
@@ -575,7 +605,10 @@ export function startPlayground(app: HTMLElement): void {
       checkMs = Math.round(performance.now() - started);
       applyDiagnostics(result);
       if (dtsInputSignature(project.files) !== generatedInputsKey) void refreshGenerated();
-      if (tab === "inspect") void refreshEmit();
+      if (tab !== "inspect") return;
+      // Typing never replaces a graph under the reader; it is marked stale instead.
+      if (inspect.view() === "tir") inspect.replaceMissingTir();
+      else void refreshEmit();
     } catch (error) {
       clearIncompleteProviderProgress();
       if (isRequestError(error) && error.code === "stale") return;
@@ -583,6 +616,7 @@ export function startPlayground(app: HTMLElement): void {
       setLamp("check", "error", "");
       renderToolchain();
       showToolchainFailure(errorMessage(error));
+      refreshInspect();
     }
   }
 
@@ -602,8 +636,16 @@ export function startPlayground(app: HTMLElement): void {
     renderEditorStatus();
   }
 
+  /** Brings the Inspect view on screen up to date; a hidden one computes nothing. */
+  function refreshInspect() {
+    if (tab !== "inspect") return;
+    if (inspect.view() === "tir") inspect.refreshTir();
+    else void refreshEmit();
+    renderInspectStale();
+  }
+
   async function refreshEmit() {
-    if (!engine || tier1 !== "ready") return;
+    if (!engine || tier1 !== "ready" || inspect.view() !== "units") return;
     const revision = project.revision;
     if (emitRevision === revision) return;
     if (diagnostics.some((diagnostic) => diagnostic.severity === "error")) {
@@ -859,6 +901,7 @@ export function startPlayground(app: HTMLElement): void {
       for (const stage of STAGES) setLamp(stage, "error", "");
       showToolchainFailure(errorMessage(error));
       renderToolchain();
+      refreshInspect();
       return;
     }
     tier1 = "ready";
@@ -1302,6 +1345,21 @@ export function startPlayground(app: HTMLElement): void {
     if (previewExpandLabel) previewExpandLabel.textContent = next ? copy.preview.collapse : copy.preview.expand;
   }
 
+  function setInspectExpanded(expanded: boolean) {
+    if (expanded === inspectExpanded) return;
+    if (expanded) {
+      gallery.close();
+      panel.close();
+      more.close();
+      setDrawer(false);
+    }
+    inspectExpanded = expanded;
+    app.dataset.inspectExpanded = String(expanded);
+    inspectExpand.setAttribute("aria-pressed", String(expanded));
+    inspectExpand.title = expanded ? copy.inspect.collapseHint : copy.inspect.expandHint;
+    if (inspectExpandLabel) inspectExpandLabel.textContent = expanded ? copy.inspect.collapse : copy.inspect.expand;
+  }
+
   function renderPreviewEmpty() {
     previewEmpty.hidden = previewLive;
     if (!previewLive) {
@@ -1329,24 +1387,27 @@ export function startPlayground(app: HTMLElement): void {
   function selectTab(next: Tab) {
     tab = next;
     if (next !== "preview" && previewExpanded) setPreviewExpanded(false);
+    if (next !== "inspect") setInspectExpanded(false);
     for (const button of app.querySelectorAll<HTMLElement>("[data-tab]")) {
       button.setAttribute("aria-selected", String(button.dataset.tab === next));
     }
     for (const panelElement of app.querySelectorAll<HTMLElement>("[data-panel]")) {
       panelElement.hidden = panelElement.dataset.panel !== next;
     }
-    if (next === "inspect") void refreshEmit();
     if (app.dataset.compact === "true" && app.dataset.mseg !== "code") setSegment(next);
+    else refreshInspect();
   }
 
   function setSegment(segment: Segment) {
     app.dataset.mseg = segment;
     if (segment !== "preview" && previewExpanded) setPreviewExpanded(false);
+    if (segment !== "inspect") setInspectExpanded(false);
     for (const button of app.querySelectorAll<HTMLElement>("[data-segment]")) {
       button.setAttribute("aria-selected", String(button.dataset.segment === segment));
     }
     if (segment === "code") requestAnimationFrame(() => editor.view.requestMeasure());
     else if (tab !== segment) selectTab(segment);
+    else refreshInspect();
   }
 
   function setDrawer(open: boolean) {
@@ -1458,6 +1519,7 @@ export function startPlayground(app: HTMLElement): void {
   part(app, "mobile-files").addEventListener("click", () => toggleDrawer());
   sheet.addEventListener("click", () => setSegment("output"));
   previewExpand.addEventListener("click", () => setPreviewExpanded(!previewExpanded));
+  inspectExpand.addEventListener("click", () => setInspectExpanded(!inspectExpanded));
 
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented) return;
@@ -1465,6 +1527,9 @@ export function startPlayground(app: HTMLElement): void {
     if (mod && event.key === "Enter") {
       event.preventDefault();
       void run();
+    } else if (event.key === "Escape" && inspectExpanded) {
+      event.preventDefault();
+      setInspectExpanded(false);
     } else if (event.key === "Escape" && previewExpanded) {
       event.preventDefault();
       setPreviewExpanded(false);

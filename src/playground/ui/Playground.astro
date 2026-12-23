@@ -13,7 +13,7 @@ const stages = ["check", "compile", "link"] as const;
 const tabs = ["output", "preview", "problems", "inspect"] as const;
 ---
 
-<div class="pg-app" data-pg="app" data-version={version} data-drawer="closed" data-mseg="code" data-compact="false" data-preview-expanded="false">
+<div class="pg-app" data-pg="app" data-version={version} data-drawer="closed" data-mseg="code" data-compact="false" data-preview-expanded="false" data-inspect-expanded="false">
   <div class="pg-strip" role="toolbar" aria-label={copy.toolbar.label}>
     <div class="pg-strip-group">
       <button
@@ -225,16 +225,48 @@ const tabs = ["output", "preview", "problems", "inspect"] as const;
           <ul class="pg-problems" data-pg="problems"></ul>
         </div>
         <div class="pg-panel" id="pg-panel-inspect" data-panel="inspect" role="tabpanel" hidden>
-          <div class="pg-inspect" data-pg="inspect" data-empty>
+          <div class="pg-inspect" data-pg="inspect" data-view="tir" data-empty>
             <div class="pg-subtabs">
-              <span class="pg-kicker">{copy.inspect.emittedIr}</span>
+              <div class="pg-inspect-views pg-desk-only" role="tablist" aria-label={copy.inspect.viewsLabel}>
+                {
+                  (["tir", "units"] as const).map((view) => (
+                    <button type="button" class="pg-chip" role="tab" data-inspect-view={view} aria-selected={String(view === "tir")} aria-controls={`pg-inspect-${view}`}>
+                      {copy.inspect.views[view]}
+                    </button>
+                  ))
+                }
+              </div>
+              <span class="pg-kicker pg-compact-only">{copy.inspect.emittedIr}</span>
               <span class="pg-spacer"></span>
-              <span class="pg-stale" data-pg="inspect-stale" hidden>{copy.inspect.stale}</span>
+              <span class="pg-stale" data-pg="inspect-stale" title={copy.inspect.stale} hidden>
+                <span class="pg-stale-long">{copy.inspect.stale}</span><span class="pg-stale-short">{copy.inspect.staleShort}</span>
+              </span>
               <span class="pg-hint" data-pg="inspect-hint"></span>
+              <button type="button" class="pg-btn pg-inspect-action pg-desk-only" data-pg="inspect-refresh" title={copy.inspect.refreshHint}>
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12.75 6.5A5 5 0 1 0 11.6 11.5"></path>
+                  <path d="M13.5 3.5v3.25h-3.25"></path>
+                </svg>
+                <span>{copy.inspect.refresh}</span>
+              </button>
+              <button type="button" class="pg-btn pg-inspect-action pg-inspect-expand pg-desk-only" data-pg="inspect-expand" aria-pressed="false" title={copy.inspect.expandHint}>
+                <svg class="pg-icon-expand" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9.5 2.5h4v4M13.5 2.5l-4.25 4.25M6.5 13.5h-4v-4M2.5 13.5l4.25-4.25"></path>
+                </svg>
+                <svg class="pg-icon-collapse" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9.5 2.5v4h4M13.5 2.5l-4 4M6.5 13.5v-4h-4M2.5 13.5l4-4"></path>
+                </svg>
+                <span data-pg-label>{copy.inspect.expand}</span>
+              </button>
             </div>
-            <p class="pg-inspect-empty" data-pg="inspect-empty">{copy.inspect.empty}</p>
-            <div class="pg-wasm" data-pg="inspect-units"></div>
-            <div class="pg-wasm" data-pg="inspect-wasm"><p class="pg-muted">{copy.inspect.wasmEmpty}</p></div>
+            <div class="pg-tir pg-desk-only" id="pg-inspect-tir" role="tabpanel" aria-label={copy.inspect.views.tir} data-pg="inspect-tir">
+              <p class="pg-tir-first" role="status">{copy.inspect.tir.lowering}</p>
+            </div>
+            <div class="pg-units" id="pg-inspect-units" role="tabpanel" aria-label={copy.inspect.views.units}>
+              <p class="pg-inspect-empty" data-pg="inspect-empty">{copy.inspect.empty}</p>
+              <div class="pg-wasm" data-pg="inspect-units"></div>
+              <div class="pg-wasm" data-pg="inspect-wasm"><p class="pg-muted">{copy.inspect.wasmEmpty}</p></div>
+            </div>
           </div>
         </div>
       </div>

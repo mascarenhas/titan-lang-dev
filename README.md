@@ -53,6 +53,12 @@ node scripts/verify-examples.mjs --assets .generated/playground [--chrome /path/
 node scripts/upload-r2.check.mjs   # offline verification of the create-only R2 publisher
 ```
 
+The desktop TIR graph in **Inspect** has its own check. Alone it covers the graph layout; with staged assets (Titan 0.7.2 or later) it also drives the built `dist/` in Chromium:
+
+```sh
+node scripts/tir-visualizer.check.mjs [--assets .generated/playground] [--chrome /path/to/chrome] [--shots <dir>]
+```
+
 ## Previewing Local Upstream Checkouts
 
 By default `scripts/fetch-sources.mjs` downloads immutable commit-SHA tarballs declared in `sources.json` into gitignored `.generated/cache/`. To preview local checkouts without editing `sources.json`:
