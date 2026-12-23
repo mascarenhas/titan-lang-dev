@@ -28,6 +28,7 @@ export interface InspectHooks {
   inspectTir(module: string | undefined): Promise<{ revision: number; result: TirInspectResult } | null>;
   openSpan(span: TirSpan): void;
   locate(at: Span): TirSpan;
+  hasFile(path: string): boolean;
   viewChanged(): void;
 }
 
@@ -92,6 +93,7 @@ export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectCo
           },
           openSpan: hooks.openSpan,
           locate: hooks.locate,
+          hasFile: hooks.hasFile,
         });
       }
       // The layout may have become narrow, or a newer request may have started, meanwhile.
@@ -101,7 +103,12 @@ export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectCo
       // Without an answer the compiler is still loading; its first check asks again.
       if (request !== current || !answer) return;
       const { revision, result } = answer;
-      shown = { revision, module: result.module_name, graph: result.tlb !== null };
+      if (module !== undefined && result.module_name === "") {
+        // The chosen module was deleted or renamed; go back to the default one, which names no module.
+        module = undefined;
+        return void loadTir();
+      }
+      shown = { revision, module: result.module_name, graph: result.tlb !== null && result.semantic.length > 0 };
       visualizer.show(result);
     } catch (error) {
       if (request !== current) return;

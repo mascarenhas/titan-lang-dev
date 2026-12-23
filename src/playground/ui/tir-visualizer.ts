@@ -39,6 +39,7 @@ export interface TirVisualizerHooks {
   selectModule(name: string): void;
   openSpan(span: TirSpan): void;
   locate(at: Span): TirSpan;
+  hasFile(path: string): boolean;
 }
 
 export interface TirVisualizer {
@@ -95,8 +96,8 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
   let chosen: Pick<TirFuncGraph, "name" | "role"> | null = null;
   let layout: TirLayout | null = null;
   let selected: DrawnBlock | null = null;
-  /** Every module this project has listed or been asked for; the compiler lists only those that check. */
-  const known = new Set<string>();
+  /** Modules this project has listed or been asked for, with their files; the compiler lists only those that check. */
+  const known = new Map<string, readonly string[]>();
   const blocks = new Map<number, DrawnBlock>();
   let edges: DrawnEdge[] = [];
   let lit: SVGGElement[] = [];
@@ -187,20 +188,26 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
   }
 
   function renderModules(): void {
-    const modules = new Map(result?.modules.map((module) => [module.name, module.paths.join(", ")]));
+    const modules = new Map(result?.modules.map((module) => [module.name, module.paths]));
     const current = result?.module_name ?? "";
-    for (const name of [...modules.keys(), current]) if (name) known.add(name);
+    for (const [name, paths] of modules) known.set(name, paths);
+    if (current && !known.has(current)) known.set(current, []);
     const failing = result?.diagnostics.some((diagnostic) => diagnostic.severity === "error") ?? false;
-    const names = [...known].filter((name) => modules.has(name) || name === current || failing).sort();
+    const names = [...known]
+      .filter(([name, paths]) => modules.has(name) || name === current || (failing && paths.every(hooks.hasFile)))
+      .map(([name]) => name)
+      .sort();
     modulePicker.replaceChildren(
       ...names.map((name) =>
         el(
           "option",
-          { value: name, title: modules.get(name), selected: name === current },
+          { value: name, title: known.get(name)?.join(", "), selected: name === current },
           modules.has(name) ? name : text.broken(name),
         ),
       ),
     );
+    // A picker showing a module that is not the current one could never choose it.
+    if (!current) modulePicker.selectedIndex = -1;
     modulePicker.disabled = names.length === 0;
   }
 
@@ -221,7 +228,7 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
     );
     functionPicker.disabled = functions.length === 0;
     drawGraph();
-    if (fn) select(blocks.get(keptBlock ?? fn.entry_id) ?? blocks.get(fn.entry_id) ?? null);
+    select(fn && (blocks.get(keptBlock ?? fn.entry_id) ?? blocks.get(fn.entry_id) ?? null));
     renderView();
     renderHomes();
   }
@@ -545,8 +552,9 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
 
   function renderRail(): void {
     const block = selected?.info;
+    const blockLabel = text.block(block ? `b${block.id}` : "");
     scopes.set(scope);
-    scopes.label("block", text.block(block ? `b${block.id}` : ""));
+    scopes.label("block", blockLabel);
     const code = scope === "function" ? (fn?.dump ?? "") : (block?.dump ?? "");
     if (code.length > HIGHLIGHT_LIMIT) {
       dump.textContent = code;
@@ -556,7 +564,7 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
       );
     }
     dump.scrollTo(0, 0);
-    dump.setAttribute("aria-label", scope === "function" ? text.functionDump(fn?.name ?? "") : text.block(`b${block?.id}`));
+    dump.setAttribute("aria-label", scope === "function" ? text.functionDump(fn?.name ?? "") : blockLabel);
     const span = scope === "function" ? fn?.span : (block?.span ?? fn?.span);
     source.hidden = !span;
     if (span) {
@@ -612,11 +620,13 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
     host.setAttribute("aria-busy", String(state === "busy" || state === "refreshing"));
   }
 
-  function showProblems(title: string, diagnostics: readonly Diagnostic[]): void {
+  function showProblems(title: string, diagnostics: readonly Diagnostic[] = []): void {
     fn = null;
     drawGraph();
+    select(null);
     functionPicker.replaceChildren();
     functionPicker.disabled = true;
+    renderHomes();
     renderTelemetry();
     const rows = diagnostics.map((diagnostic) => {
       const span = diagnostic.at && hooks.locate(diagnostic.at);
@@ -642,6 +652,10 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
       if (!next.tlb) {
         const errors = next.diagnostics.filter((diagnostic) => diagnostic.severity === "error");
         showProblems(errors.length > 0 ? text.failed(next.module_name) : text.empty, errors);
+        return;
+      }
+      if (next.semantic.length === 0) {
+        showProblems(text.noFunctions(next.module_name));
         return;
       }
       setStatus(null);

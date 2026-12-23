@@ -232,6 +232,12 @@ async function openPlayground(example, { width = 1280, height = 800, theme = "da
       await page.keyboard.press("Shift+ArrowDown");
       await page.keyboard.press("Delete");
     },
+    /** Replaces the whole open file. */
+    async rewrite(text) {
+      await page.evaluate(() => document.querySelector(".cm-content").focus());
+      await page.keyboard.press("Control+a");
+      await page.keyboard.insertText(text);
+    },
     /** Waits until the compiler has checked the last edit. */
     checked: () => page.waitForTimeout(500),
     async noOverflow() {
@@ -389,6 +395,40 @@ console.log("tir-visualizer: edits and errors");
     await page.click(".pg-gallery-pick:has-text('Generic')");
   });
   check((await page.$$eval(`${FUNCTION} option`, (all) => all.some((o) => o.textContent.startsWith("foldl ")))) && !(await view.stale()), "another example replaces the graph");
+  await view.close();
+}
+
+{
+  const view = await openPlayground("saturns-moons");
+  const { page } = view;
+  page.on("dialog", (dialog) => dialog.accept());
+  const modules = () => page.$$eval(`${MODULE} option`, (all) => all.map((option) => option.textContent).join());
+  await view.inspect();
+  await view.module("moons");
+  await page.click("[data-pg=drawer-toggle]");
+  await page.hover("[data-pg=project-tree] li:has-text('moons.titan')");
+  await page.click("[aria-label='Delete moons.titan']");
+  await view.checked();
+  await view.lowers(() => page.click("[data-pg=inspect-refresh]"));
+  await page.waitForFunction((selector) => document.querySelector(selector).value === "main", MODULE);
+  await view.settled();
+  const status = await view.text(".pg-tir-status");
+  check(status.startsWith("main has errors") && !status.includes("unknown project module"), "deleting the chosen module falls back to main's own errors");
+  check((await modules()) === "main (error)", "the picker drops the deleted module");
+  await view.lowers(() => view.rewrite("function main(_args: {string}): integer\n  return 0\nend\n"));
+  check((await page.$(".pg-tir-block")) !== null && (await modules()) === "main", "fixing main then brings its graph back");
+
+  await page.click(".pg-tir-block");
+  await view.rewrite("-- comments only\n");
+  await view.checked();
+  await view.lowers(() => page.click("[data-pg=inspect-refresh]"));
+  check((await view.text(".pg-tir-status")) === "main has no functions to draw.", "a module without functions says so");
+  check((await view.text(".pg-tir-dump")) === "" && (await view.text(".pg-tir-homes")) === "", "and leaves no dump or homes behind");
+  check(await page.$eval(".pg-tir-source", (pill) => pill.hidden), "nor a source to jump to");
+  check(!(await page.$eval(".pg-tir-rail", (rail) => rail.outerHTML)).includes("undefined"), "nor an undefined block label");
+  await view.shot("no-functions-dark");
+  await view.lowers(() => view.rewrite("function main(_args: {string}): integer\n  return 1\nend\n"));
+  check((await page.$(".pg-tir-block")) !== null, "typing a function brings the graph back");
   await view.close();
 }
 

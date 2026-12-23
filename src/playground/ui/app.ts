@@ -280,6 +280,7 @@ export function startPlayground(app: HTMLElement): void {
       const { path, line, column } = locate(at.path, at.from);
       return { path, line, col: column, from: at.from, to: at.to };
     },
+    hasFile: (path) => Object.hasOwn(project.files, path) || Object.hasOwn(generatedFiles, path),
     viewChanged: () => refreshInspect(),
   });
 
