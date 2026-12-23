@@ -7,6 +7,16 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.7.1
+
+*Tag: [`v0.7.1`](https://github.com/mascarenhas/titan/releases/tag/v0.7.1)*
+
+- **Inline LLVM hot paths and Playground warm-check cache (`titan#486`, `titan#491`):** Inlines C-pointer null checks, `L->stack.p` root-slot access, typed `Array` reads and writes, short `TValue` helpers (`kind`/`copy`/`nil`), `fits_float`, and constant-step integer `for` loops; omits `titan_gc_poll` on non-allocating loops and rooting on untraced scalar options; enables `--coalesce-locals` in validation Wasm images; and caches decoded `metadata.read_public` interface snapshots across Playground requests (`4.76×` native / `3.15×` browser micro-benchmark geomean, `2.6×–26.3×` faster warm Playground checks).
+- **`titanc` CLI UX (`titan#489`, `titan#491`, `titan#498`):** Adds `--help` / `-h` usage output, `--version` / `-V` (`titanc 0.7.1 (ABI 3)`), and concise misuse hints, and updates `titan-browser-run --version` (`Titan 0.7.1 browser runner (Node 26+)`).
+- **Runtime GC safety and headless Chromium traps (`titan#490`, `titan#492`, `titan#493`):** Pauses ordinary and emergency GC across `errorhandler` / `titan_recovery_raise` and pre-allocates a spare `CallInfo` in `titan_protect` so `foreign TValue` out-parameters written before `raise` stay rooted through traceback capture; configures Linux `chrome-headless-shell` with `--disable-features=WebAssemblyTrapHandler` and zeroed `/proc/self/coredump_filter` so Wasm out-of-bounds accesses trap cleanly and crashed pages report in under a second.
+- **Compiler ergonomics, Windows UTF-8 manifests, and constrained generic callables (`titan#488`, `titan#494`, `titan#487`, `titan#495`, `titan#497`):** Exports public host C-toolchain discovery (`build.discover_toolchain`, `system_includes`, `clang_resources`, `library_dirs`, `wasi_sdk`), `TCA\1` Clang answer codecs, and browser absent-module reasons; ships neutral-language UTF-8 `activeCodePage` / `longPathAware` manifests in Windows `target.tpk` startup (automatically overridden by custom caller manifests) with running-`.exe` rebuild support and lock-hashed `.titan-stage-*` cleanup; and relays callables and erased witnesses across constrained generic type parameters (`T: I`).
+- **Browser Playground v3 (`0.7.1-1`) and ABI 3 compatibility:** Refreshes `/play/` to Titan `0.7.1-1` (keeping `titan-cui` `0.5.0`, `titan-gpu` `0.3.0`, and `vscode-titan` `0.2.0`). ABI `3` and library series `0.7` remain backward compatible with `0.7.0`-compiled libraries and apps; code compiled by `0.7.1` that passes callables across a constrained type parameter uses the additive `titan_relay_callable` helper and requires the `0.7.1` runtime.
+
 ## v0.7.0
 
 *Tag: [`v0.7.0`](https://github.com/mascarenhas/titan/releases/tag/v0.7.0)*
