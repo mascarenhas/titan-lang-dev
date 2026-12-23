@@ -59,6 +59,8 @@ const GZIP_MIME = "application/gzip";
 const MAX_WIRE_BYTES = 25 * 1024 * 1024;
 const MAX_DECODED_BYTES = 128 * 1024 * 1024;
 const CONCURRENCY = 4;
+const R2_MAX_ATTEMPTS = 5;
+const R2_RETRY_BASE_MS = Math.max(0, Number(process.env.R2_RETRY_BASE_MS ?? 500) || 0);
 const EXIT_NOT_PUBLISHED = 3;
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -317,25 +319,43 @@ function r2Client({ endpoint, bucket, accessKeyId, secretAccessKey }) {
 
   async function request(method, key, { body, headers = {} } = {}) {
     const uri = `/${bucket}/${encodeKey(key)}`;
-    const amzDate = new Date().toISOString().replace(/[-:]|\.\d{3}/g, "");
-    const date = amzDate.slice(0, 8);
     const payloadHash = sha256(body ?? Buffer.alloc(0));
-    const all = { ...headers, host, "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate };
-    const names = Object.keys(all).map((name) => name.toLowerCase()).sort();
-    const lower = Object.fromEntries(Object.entries(all).map(([name, value]) => [name.toLowerCase(), String(value).trim()]));
-    const signedHeaders = names.join(";");
-    // Each canonical header line ends in "\n", so the join leaves the blank line SigV4 requires.
-    const canonicalHeaders = names.map((name) => `${name}:${lower[name]}\n`).join("");
-    const canonical = [method, uri, "", canonicalHeaders, signedHeaders, payloadHash].join("\n");
-    const scope = `${date}/${region}/s3/aws4_request`;
-    const toSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256(Buffer.from(canonical))].join("\n");
-    let key4 = hmac(`AWS4${secretAccessKey}`, date);
-    for (const part of [region, "s3", "aws4_request"]) key4 = hmac(key4, part);
-    const signature = crypto.createHmac("sha256", key4).update(toSign).digest("hex");
-    // fetch derives Host from the URL; it was signed above and must not be sent twice.
-    const { host: _host, ...sent } = lower;
-    sent.authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
-    return fetch(`${base.origin}${uri}`, { method, headers: sent, body });
+    const retryableStatus = (status) => status === 408 || status === 429 || (status >= 500 && status < 600);
+    for (let attempt = 1; ; attempt++) {
+      const amzDate = new Date().toISOString().replace(/[-:]|\.\d{3}/g, "");
+      const date = amzDate.slice(0, 8);
+      const all = { ...headers, host, "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate };
+      const names = Object.keys(all).map((name) => name.toLowerCase()).sort();
+      const lower = Object.fromEntries(Object.entries(all).map(([name, value]) => [name.toLowerCase(), String(value).trim()]));
+      const signedHeaders = names.join(";");
+      // Each canonical header line ends in "\n", so the join leaves the blank line SigV4 requires.
+      const canonicalHeaders = names.map((name) => `${name}:${lower[name]}\n`).join("");
+      const canonical = [method, uri, "", canonicalHeaders, signedHeaders, payloadHash].join("\n");
+      const scope = `${date}/${region}/s3/aws4_request`;
+      const toSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256(Buffer.from(canonical))].join("\n");
+      let key4 = hmac(`AWS4${secretAccessKey}`, date);
+      for (const part of [region, "s3", "aws4_request"]) key4 = hmac(key4, part);
+      const signature = crypto.createHmac("sha256", key4).update(toSign).digest("hex");
+      // fetch derives Host from the URL; it was signed above and must not be sent twice.
+      const { host: _host, ...sent } = lower;
+      sent.authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+      let response;
+      let err;
+      try {
+        response = await fetch(`${base.origin}${uri}`, { method, headers: sent, body });
+        if (!retryableStatus(response.status) || attempt >= R2_MAX_ATTEMPTS) return response;
+        await response.body?.cancel().catch(() => {});
+      } catch (caught) {
+        if (attempt >= R2_MAX_ATTEMPTS) throw caught;
+        err = caught;
+      }
+      const delayMs = R2_RETRY_BASE_MS * (1 << (attempt - 1));
+      console.warn(
+        `[upload-r2] retry ${attempt}/${R2_MAX_ATTEMPTS - 1} ${method} ${key}: ` +
+          `${err ? err.message : `HTTP ${response.status}`} (waiting ${delayMs} ms)`,
+      );
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
   }
 
   return {
