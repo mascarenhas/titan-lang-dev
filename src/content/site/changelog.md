@@ -7,6 +7,15 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.7.2
+
+*Tag: [`v0.7.2`](https://github.com/mascarenhas/titan/releases/tag/v0.7.2)*
+
+- **Constrained-generic Interface unwrapping on concrete nominal reads (`titan#496`, `titan#500`):** Concrete nominal reads (`Array` reads, `T` / `T?` conversions, strict/Lua callable entries, `v is Impl`, and `v as Impl`) unwrap `TITAN_INTERFACE` wrappers on the cold mismatch path with zero hot-path overhead, fixing typed containers and callback lists populated by bounded generic code (`T: Base`). `titan.iteration` `pairs()` tracks unwrapped Interface keys across mixed concrete/wrapper Maps without looping, and `titan.protobuf` / `titan.transfer` unwrap Interface wrappers on declared concrete record and union fields while preserving cycle detection.
+- **Desktop SSA TIR & CFG visualizer in Browser Playground (`/play/`, `titan#499`, `titan-lang-dev#22`):** Adds the strictly additive `inspect_tir` compiler RPC in `titanc.wasm` and a lazy-loaded interactive SSA TIR and CFG graph visualizer in the desktop Playground's **Inspect** tab (`> 760 px`), with Semantic vs. Physical TIR tabs, block-to-source highlighting, pan/zoom/minimap navigation, and `TLB\1` bytecode stats.
+- **Early checker error reporting and Playground `inspect_tir` diagnostics (`titan#502`):** Modules with a duplicate declaration, bad import, duplicate C alias, or missing C include environment now report that error cleanly even when they also import C-bearing modules, instead of failing with `C service omitted a requested declaration`. `Service:inspect_tir` with an explicit module name on a zero-`.titan` project now reports `unknown project module`.
+- **Browser Playground v3 (`0.7.2-1`) and ABI 3 compatibility:** Refreshes `/play/` to Titan `0.7.2-1` (keeping `titan-cui` `0.5.0`, `titan-gpu` `0.3.0`, and `vscode-titan` `0.2.0`). ABI `3` and library series `0.7` remain backward compatible with `0.7.0` and `0.7.1` consumers; code compiled by `0.7.2` that unwraps Interface wrappers on concrete nominal reads uses the additive `titan_wrapped_nominal` runtime helper.
+
 ## v0.7.1
 
 *Tag: [`v0.7.1`](https://github.com/mascarenhas/titan/releases/tag/v0.7.1)*
