@@ -2,9 +2,9 @@
 // reactor worker, Binaryen and the object cache; it never runs a program, so
 // Stop never touches it. Compiler jobs run one at a time under a priority +
 // superseding scheduler: `init`/`sync`/`clearCache` stay ordered ahead of
-// project work, `build`/`emit`/`generate_dts` preempt background
-// `check`/`hover`/`complete`, and at most one pending `complete`, `hover`, and
-// `check` stay queued.
+// project work, `build`/`emit`/`generate_dts` and then `inspect_tir` preempt
+// background `check`/`hover`/`complete`, and at most one pending `inspect_tir`,
+// `complete`, `hover`, and `check` stay queued.
 
 import type { Files, Op, Operations, ProfileKey, Progress, ProviderId, Reply, Request, Snapshot } from '../types.ts';
 import { AssetManager, validateManifestStructure } from './assets.ts';
@@ -31,7 +31,7 @@ let snapshot: Snapshot = { revision: 0, files: {} };
 let clearEpoch = 0;
 
 const PROJECT_OPS: ReadonlySet<Op> = new Set<Op>([
-  'check', 'hover', 'complete', 'emit', 'generate_dts', 'cachedBuild', 'build',
+  'check', 'hover', 'complete', 'emit', 'generate_dts', 'inspect_tir', 'cachedBuild', 'build',
 ]);
 class StaleError extends Error {}
 
@@ -185,6 +185,14 @@ async function perform(request: Request): Promise<unknown> {
       return requireBuilder().emit(rawFiles);
     case 'generate_dts':
       return (await compilerForProfile(analysisProfile(rawFiles))).generate_dts(files);
+    case 'inspect_tir': {
+      const conflicts = detectProviderConflicts(rawFiles, 'all');
+      if (conflicts.length > 0) throw new DiagnosticsError(conflicts);
+      // The profile of `check`, so an unchanged project reuses its checked snapshot.
+      const compiler = await compilerForProfile(analysisProfile(rawFiles));
+      if (!compiler.inspect_tir) throw new Error('This toolchain cannot show TIR; it needs Titan 0.7.2 or later.');
+      return compiler.inspect_tir(files, request.args.moduleName);
+    }
     case 'cachedBuild': {
       const startEpoch = clearEpoch;
       return requireBuilder().cachedBuild(rawFiles, {
@@ -245,9 +253,9 @@ async function perform(request: Request): Promise<unknown> {
 // Priority + superseding compiler lane: one titanc/toolchain job runs at a
 // time, while downloads proceed concurrently. Control ops (`init`, `sync`,
 // `clearCache`) stay strictly FIFO; explicit user ops (`build`, `emit`,
-// `generate_dts`) preempt background `complete` / `hover` / `check`; and at
-// most one queued `complete`, `hover`, and `check` wait at once so rapid
-// typing or hovering can never pile up ahead of Run.
+// `generate_dts`, then `inspect_tir`) preempt background `complete` / `hover` /
+// `check`; and at most one queued `inspect_tir`, `complete`, `hover`, and
+// `check` wait at once so rapid typing or hovering can never pile up ahead of Run.
 interface QueuedJob {
   request: Request;
   resolve(value: unknown): void;
@@ -265,6 +273,7 @@ const controlQueue: QueuedJob[] = [];
 const buildQueue: QueuedJob[] = [];
 const explicitQueue: QueuedJob[] = [];
 const buildPreflights = new Map<number, BuildPreflight>();
+let pendingInspect: QueuedJob | null = null;
 let pendingComplete: QueuedJob | null = null;
 let pendingHover: QueuedJob | null = null;
 let pendingCheck: QueuedJob | null = null;
@@ -291,6 +300,10 @@ function hasCurrentBuildReservation(): boolean {
   return false;
 }
 function dropSupersededForRevision(minRevision: number): void {
+  if (pendingInspect && pendingInspect.request.revision < minRevision) {
+    pendingInspect.reject(new StaleError());
+    pendingInspect = null;
+  }
   if (pendingComplete && pendingComplete.request.revision < minRevision) {
     pendingComplete.reject(new StaleError());
     pendingComplete = null;
@@ -323,7 +336,8 @@ function dropSupersededForRevision(minRevision: number): void {
 function hasQueuedWork(): boolean {
   if (controlQueue.length > 0 || buildQueue.length > 0) return true;
   if (hasCurrentBuildReservation()) return false;
-  return explicitQueue.length > 0 || pendingComplete !== null || pendingHover !== null || pendingCheck !== null;
+  return explicitQueue.length > 0 || pendingInspect !== null || pendingComplete !== null || pendingHover !== null ||
+    pendingCheck !== null;
 }
 
 function nextJob(): QueuedJob | null {
@@ -331,6 +345,11 @@ function nextJob(): QueuedJob | null {
   if (buildQueue.length > 0) return buildQueue.shift() ?? null;
   if (hasCurrentBuildReservation()) return null;
   if (explicitQueue.length > 0) return explicitQueue.shift() ?? null;
+  if (pendingInspect) {
+    const job = pendingInspect;
+    pendingInspect = null;
+    return job;
+  }
   if (pendingComplete) {
     const job = pendingComplete;
     pendingComplete = null;
@@ -384,7 +403,7 @@ function pump(): void {
 
 function enqueue(
   request: Request,
-  bucket: 'control' | 'build' | 'explicit' | 'complete' | 'hover' | 'check',
+  bucket: 'control' | 'build' | 'explicit' | 'inspect' | 'complete' | 'hover' | 'check',
 ): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const job: QueuedJob = { request, resolve, reject };
@@ -403,6 +422,9 @@ function enqueue(
         }
       }
       explicitQueue.push(job);
+    } else if (bucket === 'inspect') {
+      if (pendingInspect) pendingInspect.reject(new StaleError());
+      pendingInspect = job;
     } else if (bucket === 'complete') {
       if (pendingComplete) pendingComplete.resolve(null);
       pendingComplete = job;
@@ -522,6 +544,8 @@ self.onmessage = (event: MessageEvent<Request>) => {
     respond(request, outcome);
   } else if (request.op === 'emit' || request.op === 'generate_dts') {
     respond(request, enqueue(request, 'explicit'));
+  } else if (request.op === 'inspect_tir') {
+    respond(request, enqueue(request, 'inspect'));
   } else if (request.op === 'complete') {
     respond(request, enqueue(request, 'complete'));
   } else if (request.op === 'hover') {

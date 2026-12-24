@@ -75,13 +75,14 @@ interface Card {
 interface Marks {
   runtime: { pos: number; text: string } | null;
   linked: readonly number[];
-  flash: number | null;
+  /** Start and end of the lines being pointed out. */
+  flash: readonly [number, number] | null;
   cards: readonly Card[];
 }
 
 const setRuntimeMark = StateEffect.define<Marks["runtime"]>();
 const setLinked = StateEffect.define<readonly number[]>();
-const setFlash = StateEffect.define<number | null>();
+const setFlash = StateEffect.define<Marks["flash"]>();
 const setCards = StateEffect.define<readonly Card[]>();
 
 class LensWidget extends WidgetType {
@@ -157,7 +158,10 @@ const marksField = StateField.define<Marks>({
         ranges.push(raisedLine.range(line.from));
         ranges.push(Decoration.widget({ widget: new LensWidget(marks.runtime.text), side: 1 }).range(line.to));
       }
-      if (marks.flash !== null) ranges.push(flashLine.range(doc.lineAt(marks.flash).from));
+      if (marks.flash) {
+        const last = doc.lineAt(marks.flash[1]).number;
+        for (let n = doc.lineAt(marks.flash[0]).number; n <= last; n++) ranges.push(flashLine.range(doc.line(n).from));
+      }
       for (const card of marks.cards) {
         ranges.push(Decoration.widget({ widget: new CardWidget(card), block: true, side: 1 }).range(doc.lineAt(card.pos).to));
       }
@@ -233,7 +237,8 @@ export interface EditorController {
   setDiagnostics(byPath: ReadonlyMap<string, readonly Diagnostic[]>): void;
   setRuntimeMark(path: string | null, line: number, text: string): void;
   setLinkedLines(path: string, lines: readonly number[]): void;
-  reveal(path: string, line: number): void;
+  /** Moves the cursor to `line` and points out the lines from there to `lastLine`. */
+  reveal(path: string, line: number, lastLine?: number): void;
   focus(): void;
 }
 
@@ -460,13 +465,14 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): EditorCon
       const positions = lines.map((line) => lineStart(path, line)).filter((pos): pos is number => pos !== null);
       update(path, () => [{ effects: setLinked.of(positions) }]);
     },
-    reveal(path, line) {
+    reveal(path, line, lastLine = line) {
       const from = lineStart(path, line);
       if (path !== currentPath || from === null) return;
+      const to = lineStart(path, lastLine) ?? view.state.doc.length;
       window.clearTimeout(flashTimer);
       view.dispatch({
         selection: { anchor: from },
-        effects: [EditorView.scrollIntoView(from, { y: "center" }), setFlash.of(from)],
+        effects: [EditorView.scrollIntoView(from, { y: "center" }), setFlash.of([from, Math.max(from, to)])],
       });
       flashTimer = window.setTimeout(() => {
         if (currentPath === path) view.dispatch({ effects: setFlash.of(null) });

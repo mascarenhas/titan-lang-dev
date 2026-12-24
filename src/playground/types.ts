@@ -133,6 +133,100 @@ export interface GeneratedBindings {
   imports: string[];
 }
 
+/**
+ * Where a function or block starts in its source. `from`/`to` are present only
+ * for project files; a module generated from `.d.ts` has just a line and byte column.
+ */
+export interface TirSpan {
+  path: string;
+  line: number;
+  col: number;
+  from?: number;
+  to?: number;
+}
+
+export interface TirModuleEntry {
+  name: string;
+  paths: string[];
+}
+
+export type TirEdgeKind = 'normal' | 'true' | 'false' | 'variant' | 'error' | 'cleanup';
+
+export interface TirEdge {
+  from_id: number;
+  to_id: number;
+  kind: TirEdgeKind;
+  label: string;
+}
+
+/** One basic block; IDs are 1-based and `scope_id` 0 means no region. */
+export interface TirBlockInfo {
+  id: number;
+  params: number;
+  insts: number;
+  scope_id: number;
+  term_kind: string;
+  term_summary: string;
+  dump: string;
+  span: TirSpan | null;
+}
+
+export interface TirHomeCounts {
+  total: number;
+  stable_local: number;
+  root_slot: number;
+  recovery_field: number;
+  cell: number;
+  tail: number;
+  foreign_auto: number;
+}
+
+export interface TirFuncGraph {
+  name: string;
+  role: string;
+  entry_id: number;
+  blocks: TirBlockInfo[];
+  edges: TirEdge[];
+  homes: TirHomeCounts;
+  regions: number;
+  inst_total: number;
+  dump: string;
+  span: TirSpan | null;
+}
+
+export interface TirTlbStats {
+  bytes: number;
+  functions: number;
+  blocks: number;
+  values: number;
+  dwarf_nodes: number;
+  commands: number;
+  sha256: string;
+}
+
+export interface TirTimings {
+  snapshot_ms: number;
+  lower_ms: number;
+  verify_ms: number;
+  physical_ms: number;
+  llvm_ms: number;
+  total_ms: number;
+}
+
+/**
+ * One module's Semantic and Physical SSA TIR. The graphs are present exactly when
+ * `tlb` is; `modules` lists only modules that checked, so it can lack `module_name`.
+ */
+export interface TirInspectResult {
+  diagnostics: Diagnostic[];
+  modules: TirModuleEntry[];
+  module_name: string;
+  semantic: TirFuncGraph[];
+  physical: TirFuncGraph[];
+  tlb: TirTlbStats | null;
+  timings: TirTimings;
+}
+
 export interface ImageCapabilities {
   storage: 'vfs' | 'sql' | null;
   process: boolean;
@@ -261,6 +355,7 @@ export interface Operations {
   complete: [Cursor, Completion | null];
   emit: [null, Emit];
   generate_dts: [null, GeneratedDts];
+  inspect_tir: [{ moduleName?: string }, TirInspectResult];
   cachedBuild: [null, Build | null];
   build: [null, Build];
   stdlib: [null, Files];

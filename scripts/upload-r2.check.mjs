@@ -185,14 +185,16 @@ const s3 = http.createServer((req, res) => {
     const key = decodeURIComponent(req.url.replace(/^\/test-bucket\//, ""));
     assert.match(req.headers.authorization ?? "", /^AWS4-HMAC-SHA256 Credential=AKID\//);
     if (req.method === "HEAD") {
-      hooks.onHead?.(key);
+      const override = hooks.onHead?.(key, req, res);
+      if (override === true) return;
       const obj = bucket.get(key);
       if (!obj) return res.writeHead(404).end();
       return res.writeHead(200, { "content-length": obj.body.length, ...obj.headers }).end();
     }
     if (req.method === "PUT") {
-      hooks.onPut?.(key);
       const body = Buffer.concat(chunks);
+      const override = hooks.onPut?.(key, body, req, res);
+      if (override === true) return;
       assert.equal(req.headers["x-amz-content-sha256"], sha(body), "signed payload hash is the sent body");
       if (req.headers["if-none-match"] !== "*") return res.writeHead(400).end("not create-only");
       if (bucket.has(key)) return res.writeHead(412).end();
@@ -227,6 +229,7 @@ const env = {
   R2_BUCKET: "test-bucket",
   R2_ACCESS_KEY_ID: "AKID",
   R2_SECRET_ACCESS_KEY: "secret",
+  R2_RETRY_BASE_MS: "1",
 };
 const cdnBase = `http://127.0.0.1:${cdn.address().port}/playground/`;
 
@@ -590,6 +593,65 @@ await check("verify-live enforces pinned gpuRevision, gpuRepo, GPU lock/digests,
   bucket.set(liveLockKey, origLock);
   assert.equal(badLiveRes.status, 1, badLiveRes.out);
   assert.match(badLiveRes.out, /gpu\.lock\.json lock identity fields are missing or invalid/);
+});
+await check("transient R2 502 on HEAD and PUT retries safely (including 502 after commit -> 412) without retrying 403", async () => {
+  const { version } = stage(dir, { version: "0.7.0-retry" });
+  const keyA = `playground/${version}/a.wasm.gz`;
+  const keyB = `playground/${version}/b.mjs`;
+  let headFails = 0;
+  let putFailsA = 0;
+  let putCommitDropB = 0;
+  hooks.onHead = (key, _req, res) => {
+    if (key === keyA && headFails < 1) {
+      headFails++;
+      res.writeHead(502).end("transient head 502");
+      return true;
+    }
+  };
+  hooks.onPut = (key, body, req, res) => {
+    if (key === keyA && putFailsA < 2) {
+      putFailsA++;
+      res.writeHead(502).end("<Error><Code>InternalError</Code></Error>");
+      return true;
+    }
+    if (key === keyB && putCommitDropB < 1) {
+      putCommitDropB++;
+      // Simulate R2 committing the object then dropping the reply with 502.
+      bucket.set(key, {
+        body,
+        headers: { "content-type": req.headers["content-type"], "cache-control": req.headers["cache-control"] },
+      });
+      res.writeHead(502).end("<Error><Code>InternalError</Code></Error>");
+      return true;
+    }
+  };
+  try {
+    const res = await cli("--dir", dir);
+    assert.equal(res.status, 0, res.out);
+    assert.equal(headFails, 1);
+    assert.equal(putFailsA, 2);
+    assert.equal(putCommitDropB, 1);
+    assert.match(res.out, /present\s+playground\/0\.7\.0-retry\/b\.mjs \(created concurrently\)/);
+  } finally {
+    hooks.onHead = null;
+    hooks.onPut = null;
+  }
+  // 403 Forbidden must fail immediately without retrying.
+  stage(dir, { version: "0.7.0-retry-403" });
+  let put403Calls = 0;
+  hooks.onPut = (_key, _body, _req, res) => {
+    put403Calls++;
+    res.writeHead(403).end("AccessDenied");
+    return true;
+  };
+  try {
+    const res = await cli("--dir", dir);
+    assert.equal(res.status, 1, res.out);
+    assert.match(res.out, /HTTP 403/);
+    assert.ok(put403Calls <= 4, `expected no retries on 403, saw ${put403Calls}`);
+  } finally {
+    hooks.onPut = null;
+  }
 });
 s3.close();
 cdn.close();

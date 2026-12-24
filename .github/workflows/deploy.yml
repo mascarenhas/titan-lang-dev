@@ -165,6 +165,10 @@ jobs:
         if: env.PLAYGROUND_VERIFY == 'true'
         run: node scripts/multi-provider.check.mjs
 
+      - name: Check the TIR graph layout and dump tokens (no browser)
+        if: env.PLAYGROUND_VERIFY == 'true'
+        run: node scripts/tir-visualizer.check.mjs
+
       - name: Checkout titan-cui at the pinned revision (examples sync check)
         if: env.PLAYGROUND_VERIFY == 'true'
         uses: actions/checkout@v7
@@ -638,6 +642,9 @@ jobs:
 
       - name: Check multi-provider closure, shadowing, and grants (no network)
         run: node scripts/multi-provider.check.mjs
+
+      - name: Check the TIR graph layout and dump tokens (no browser)
+        run: node scripts/tir-visualizer.check.mjs
 
       - name: Stage the playground version
         run: |

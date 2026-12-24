@@ -1,9 +1,11 @@
-// Inspect: ABI 3 TLB\1 IR unit sizes and provider links emitted by titanc,
-// plus the linked image's real Wasm section sizes.
+// Inspect: on wide layouts the project's SSA TIR graphs, and everywhere the
+// ABI 3 TLB\1 IR unit sizes and provider links emitted by titanc, plus the
+// linked image's real Wasm section sizes.
 import { copy } from "../content/copy";
-import type { Build, Emit } from "../types";
+import type { Build, Emit, EngineRequestError, Span, TirInspectResult, TirSpan } from "../types";
 import { el, part } from "./dom";
 import { formatBytes, formatMiB } from "./format";
+import type { TirVisualizer } from "./tir-visualizer";
 
 const SECTION_COLORS = [
   "var(--pg-seg-compile)",
@@ -15,15 +17,40 @@ const SECTION_COLORS = [
   "var(--ink-faint)",
 ];
 
+type InspectView = "tir" | "units";
+
 export interface InspectHooks {
   download(): void;
+  /** Narrow layouts have only the units view. */
+  compact(): boolean;
+  revision(): number;
+  /** Lowers `module` of the current project; null while the compiler is still loading. */
+  inspectTir(module: string | undefined): Promise<{ revision: number; result: TirInspectResult } | null>;
+  openSpan(span: TirSpan): void;
+  locate(at: Span): TirSpan;
+  hasFile(path: string): boolean;
+  viewChanged(): void;
 }
 
 export interface InspectController {
   showEmit(emit: Emit | null): void;
   showBuild(build: Build | null): void;
-  /** Labels the shown emit summary and Wasm image as coming from an earlier revision. */
+  /** Labels the shown graph or emit summary, and the Wasm image, as coming from an earlier revision. */
   setStale(emit: boolean, build: boolean): void;
+  view(): InspectView;
+  /** Brings the graph to the current revision; call only while it is on screen. */
+  refreshTir(): void;
+  /** Like `refreshTir`, but leaves a graph that is already shown for the user to refresh. */
+  replaceMissingTir(): void;
+  /** Drops the graph and the chosen module of a project that is being replaced. */
+  clearTir(): void;
+}
+
+/** What the visualizer shows, and the revision it was lowered from. */
+interface ShownTir {
+  revision: number;
+  module: string;
+  graph: boolean;
 }
 
 export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectController {
@@ -31,11 +58,107 @@ export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectCo
   const empty = part(root, "inspect-empty");
   const unitsEl = part(root, "inspect-units");
   const wasm = part(root, "inspect-wasm");
-  const staleEmit = part(root, "inspect-stale");
+  const stale = part(root, "inspect-stale");
+  const refresh = part<HTMLButtonElement>(root, "inspect-refresh");
+  const tirHost = part(root, "inspect-tir");
+  let chosenView: InspectView = "tir";
+  let emitStale = false;
   let buildStale = false;
   let emit: Emit | null = null;
 
+  let visualizer: TirVisualizer | null = null;
+  let module: string | undefined;
+  let shown: ShownTir | null = null;
+  let request: { revision: number } | null = null;
+
+  const view = (): InspectView => (hooks.compact() ? "units" : chosenView);
+
+  function renderStale() {
+    const tirStale = shown !== null && shown.graph && shown.revision !== hooks.revision();
+    stale.hidden = view() === "tir" ? !tirStale : !emitStale || emit === null;
+    refresh.toggleAttribute("data-stale", tirStale);
+  }
+
+  async function loadTir() {
+    const current = { revision: hooks.revision() };
+    request = current;
+    try {
+      if (!visualizer) {
+        // A separate chunk: first load and narrow layouts never pay for the graph.
+        const { createTirVisualizer } = await import("./tir-visualizer");
+        visualizer ??= createTirVisualizer(tirHost, {
+          selectModule(name) {
+            module = name;
+            void loadTir();
+          },
+          openSpan: hooks.openSpan,
+          locate: hooks.locate,
+          hasFile: hooks.hasFile,
+        });
+      }
+      // The layout may have become narrow, or a newer request may have started, meanwhile.
+      if (request !== current || view() !== "tir") return;
+      visualizer.setBusy(true);
+      const answer = await hooks.inspectTir(module);
+      // Without an answer the compiler is still loading; its first check asks again.
+      if (request !== current || !answer) return;
+      const { revision, result } = answer;
+      if (module !== undefined && result.module_name === "") {
+        // The chosen module was deleted or renamed; go back to the default one, which names no module.
+        module = undefined;
+        return void loadTir();
+      }
+      shown = { revision, module: result.module_name, graph: result.tlb !== null && result.semantic.length > 0 };
+      visualizer.show(result);
+    } catch (error) {
+      if (request !== current) return;
+      const { code, diagnostics, message } = error as EngineRequestError;
+      if (code === "stale") {
+        // Clearing the cache interrupts a request without an edit; an edit brings another check.
+        if (current.revision === hooks.revision()) return void loadTir();
+        if (shown?.graph && (module ?? shown.module) === shown.module) visualizer?.setBusy(false);
+        else shown = null;
+        return;
+      }
+      shown = null;
+      if (visualizer) visualizer.fail(diagnostics ? copy.inspect.tir.failed(module ?? "main") : message, diagnostics);
+      else tirHost.replaceChildren(el("p", { class: "pg-tir-first", role: "alert" }, copy.inspect.tirUnavailable(message)));
+    } finally {
+      if (request === current) request = null;
+      renderStale();
+    }
+  }
+
+  for (const button of root.querySelectorAll<HTMLElement>("[data-inspect-view]")) {
+    button.addEventListener("click", () => {
+      chosenView = button.dataset.inspectView as InspectView;
+      root.dataset.view = chosenView;
+      for (const other of root.querySelectorAll<HTMLElement>("[data-inspect-view]")) {
+        other.setAttribute("aria-selected", String(other === button));
+      }
+      renderStale();
+      hooks.viewChanged();
+    });
+  }
+  refresh.addEventListener("click", () => void loadTir());
+
   return {
+    view,
+    refreshTir() {
+      const revision = hooks.revision();
+      if (shown?.revision !== revision && request?.revision !== revision) void loadTir();
+    },
+    replaceMissingTir() {
+      if (!shown?.graph) this.refreshTir();
+    },
+    clearTir() {
+      request = null;
+      module = undefined;
+      shown = null;
+      visualizer?.clear();
+      visualizer?.setBusy(true);
+      renderStale();
+    },
     showEmit(next) {
       emit = next;
       root.toggleAttribute("data-empty", next === null);
@@ -143,9 +266,10 @@ export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectCo
         ),
       );
     },
-    setStale(emitStale, nextBuildStale) {
-      staleEmit.hidden = !emitStale || emit === null;
+    setStale(nextEmitStale, nextBuildStale) {
+      emitStale = nextEmitStale;
       buildStale = nextBuildStale;
+      renderStale();
       const badge = wasm.querySelector<HTMLElement>("[data-pg=wasm-stale]");
       if (badge) badge.hidden = !buildStale;
     },

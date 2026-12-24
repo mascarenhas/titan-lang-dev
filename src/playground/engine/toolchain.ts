@@ -12,7 +12,7 @@
 import type {
   Build, Completion, Cursor, Diagnostic, Emit, EmittedProvider, EmittedUnit, Files, GeneratedBindings,
   GeneratedDts, Hover, Image, ImageCapabilities, PlaygroundManifest, PlaygroundProviderDescriptor, ProfileKey,
-  ProviderId, Stage,
+  ProviderId, Stage, TirInspectResult,
 } from '../types.ts';
 import type { BuildStore } from './build-cache.ts';
 import {
@@ -60,6 +60,8 @@ export interface Compiler {
   complete(files: Files, at: Cursor): Promise<Completion | null>;
   emit(files: Files, identity: string): Promise<Emit>;
   generate_dts(files: Files): Promise<GeneratedDts>;
+  /** Absent from toolchains before Titan 0.7.2. */
+  inspect_tir?(files: Files, moduleName?: string): Promise<TirInspectResult>;
   prepare_trace(linked: Uint8Array): Promise<PreparedTrace>;
   build_trace(input: BuildTraceInput): Promise<Image>;
   dispose(): Promise<void>;
