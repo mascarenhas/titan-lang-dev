@@ -269,11 +269,11 @@ export function startPlayground(app: HTMLElement): void {
     download: () => void download(),
     compact: () => app.dataset.compact === "true",
     revision: () => project.revision,
-    async inspectTir(moduleName) {
+    async inspectTir(moduleName, optimize) {
       if (tier1 === "failed") throw new Error(copy.pipeline.toolchainFailed(toolchainError ?? ""));
       if (!engine || tier1 !== "ready") return null;
       const revision = await ensureSynced();
-      return { revision, result: await engine.request("inspect_tir", { moduleName }, revision) };
+      return { revision, result: await engine.request("inspect_tir", { moduleName, optimize }, revision) };
     },
     openSpan: (span) => void openSpan(span),
     locate(at) {

@@ -227,6 +227,24 @@ export interface TirInspectResult {
   timings: TirTimings;
 }
 
+/** How often one kind of rewrite applied; toolchains may add kinds. */
+export interface TirOptStat {
+  name: string;
+  count: number;
+}
+
+/** An inspection before or after Titan's own optimizer, which changes both graphs. */
+export interface TirInspectOptResult extends TirInspectResult {
+  optimized: boolean;
+  opt_ms: number;
+  opt_stats: TirOptStat[];
+}
+
+/** `can_optimize` is false for toolchains before Titan 0.7.3, which show only unoptimized TIR. */
+export interface TirInspection extends TirInspectOptResult {
+  can_optimize: boolean;
+}
+
 export interface ImageCapabilities {
   storage: 'vfs' | 'sql' | null;
   process: boolean;
@@ -355,7 +373,7 @@ export interface Operations {
   complete: [Cursor, Completion | null];
   emit: [null, Emit];
   generate_dts: [null, GeneratedDts];
-  inspect_tir: [{ moduleName?: string }, TirInspectResult];
+  inspect_tir: [{ moduleName?: string; optimize?: boolean }, TirInspection];
   cachedBuild: [null, Build | null];
   build: [null, Build];
   stdlib: [null, Files];

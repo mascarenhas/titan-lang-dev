@@ -2,7 +2,7 @@
 // ABI 3 TLB\1 IR unit sizes and provider links emitted by titanc, plus the
 // linked image's real Wasm section sizes.
 import { copy } from "../content/copy";
-import type { Build, Emit, EngineRequestError, Span, TirInspectResult, TirSpan } from "../types";
+import type { Build, Emit, EngineRequestError, Span, TirInspection, TirSpan } from "../types";
 import { el, part } from "./dom";
 import { formatBytes, formatMiB } from "./format";
 import type { TirVisualizer } from "./tir-visualizer";
@@ -25,7 +25,7 @@ export interface InspectHooks {
   compact(): boolean;
   revision(): number;
   /** Lowers `module` of the current project; null while the compiler is still loading. */
-  inspectTir(module: string | undefined): Promise<{ revision: number; result: TirInspectResult } | null>;
+  inspectTir(module: string | undefined, optimize: boolean): Promise<{ revision: number; result: TirInspection } | null>;
   openSpan(span: TirSpan): void;
   locate(at: Span): TirSpan;
   hasFile(path: string): boolean;
@@ -50,6 +50,8 @@ export interface InspectController {
 interface ShownTir {
   revision: number;
   module: string;
+  /** The choice it was requested with, even if the toolchain cannot optimize. */
+  optimize: boolean;
   graph: boolean;
 }
 
@@ -68,8 +70,9 @@ export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectCo
 
   let visualizer: TirVisualizer | null = null;
   let module: string | undefined;
+  let optimize = true;
   let shown: ShownTir | null = null;
-  let request: { revision: number } | null = null;
+  let request: { revision: number; optimize: boolean } | null = null;
 
   const view = (): InspectView => (hooks.compact() ? "units" : chosenView);
 
@@ -80,7 +83,7 @@ export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectCo
   }
 
   async function loadTir() {
-    const current = { revision: hooks.revision() };
+    const current = { revision: hooks.revision(), optimize };
     request = current;
     try {
       if (!visualizer) {
@@ -91,6 +94,11 @@ export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectCo
             module = name;
             void loadTir();
           },
+          selectOptimize(next) {
+            if (next === optimize) return;
+            optimize = next;
+            void loadTir();
+          },
           openSpan: hooks.openSpan,
           locate: hooks.locate,
           hasFile: hooks.hasFile,
@@ -99,7 +107,7 @@ export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectCo
       // The layout may have become narrow, or a newer request may have started, meanwhile.
       if (request !== current || view() !== "tir") return;
       visualizer.setBusy(true);
-      const answer = await hooks.inspectTir(module);
+      const answer = await hooks.inspectTir(module, current.optimize);
       // Without an answer the compiler is still loading; its first check asks again.
       if (request !== current || !answer) return;
       const { revision, result } = answer;
@@ -108,7 +116,8 @@ export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectCo
         module = undefined;
         return void loadTir();
       }
-      shown = { revision, module: result.module_name, graph: result.tlb !== null && result.semantic.length > 0 };
+      const graph = result.tlb !== null && result.semantic.length > 0;
+      shown = { revision, module: result.module_name, optimize: current.optimize, graph };
       visualizer.show(result);
     } catch (error) {
       if (request !== current) return;
@@ -116,7 +125,8 @@ export function createInspect(root: HTMLElement, hooks: InspectHooks): InspectCo
       if (code === "stale") {
         // Clearing the cache interrupts a request without an edit; an edit brings another check.
         if (current.revision === hooks.revision()) return void loadTir();
-        if (shown?.graph && (module ?? shown.module) === shown.module) visualizer?.setBusy(false);
+        const wanted = shown?.graph && (module ?? shown.module) === shown.module && optimize === shown.optimize;
+        if (wanted) visualizer?.setBusy(false);
         else shown = null;
         return;
       }
