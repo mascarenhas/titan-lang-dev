@@ -7,6 +7,16 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.7.3
+
+*Tag: [`v0.7.3`](https://github.com/mascarenhas/titan/releases/tag/v0.7.3)*
+
+- **Direct hot-path dispatch, inline Map/string/equality fast paths, and reduced GC root traffic (`titan#503`, `titan#504`, `titan#507`, `titan#508`, `titan#511`):** Interface methods, closures, bound methods, callable adapters, and captured cells dispatch directly without per-call table lookups (`39.9×` native / `109×` browser on monomorphic Interface dispatch). Hot Map reads (`-69.0% / -73.1%`), `#s` (`-55.5% / -47.8%`), `titan_map_store` on existing keys (`-31.3%` to `-39.0%`), and typed `==`/`~=` (preserving Lua 5.5.1 external-short-string semantics) are compiled inline. Physical root-slot elision writes Lua stack roots only across collecting/suspending/raising safepoints (`-6%` compiler machine code), and `items as const {T}` freezes newly constructed builder Arrays in place via `titan_array_freeze`.
+- **Self-hosted SSA TIR optimizer (`titan#505`, `titan#509`):** Adds an immutable, verified middle end (`src/titan-compiler/opt/`) enabled by default in `production` builds (override with `--opt` / `--no-opt`; off by default for `--test`, `--coverage`, and `validation`): constant folding, DCE, 4-class guard elimination, GVN, intra-module inlining with `DIInlinedAt` debug frames, closure/bound-method/Interface devirtualization, escape analysis, and scalar SROA (`record_vec3_temp` `60.5 → 2.47 ns` native / `49.9 → 1.22 ns` browser; `titan.json` `-17.0%` to `-21.8%`; `titan.protobuf` `-11.3%` to `-25.2%`).
+- **Cross-module and prebuilt-provider inlining (`titan#512`, `titan#513`):** Specializes fixed-tail variadic calls (`titan.math.imin`/`imax`/`min`/`max`) and inlines small functions plus Class V value-record constructors and methods both across modules in a build and across prebuilt libraries via optional detached `<library>.ttin` (`TTIN\1`) sidecars bound to triple, `abi_key`, and carrier SHA-256 (`imin` `-88.0% / -90.7%`, cross-provider `Vec3` `-98.1% / -98.5%`, `Mat4` vector `-90.8% / -96.6%`). Replacing a library later stays safe through split private startup activation checks.
+- **Pre-opt / post-opt TIR visualizer toggle in Browser Playground (`/play/`, `titan#505`):** Adds `Service:inspect_tir_opt` in `titanc.wasm` and an **Unoptimized / Optimized** toggle with optimizer timing and rewrite counts in the desktop Playground's **Inspect** tab (`> 760 px`), refreshing `/play/` to Titan `0.7.3-1` and `vscode-titan` `0.2.1` (keeping `titan-cui` `0.5.0` and `titan-gpu` `0.3.0`).
+- **ABI 3 compatibility:** ABI `3`, library series `0.7`, `TPK\1`, `TTMD`, and all runtime symbols are unchanged from `0.7.2` (`0` runtime functions added or removed; `TAK\1` `removed=0, changed=0`). Libraries built with `0.7.0`–`0.7.2` keep working on `0.7.3`, and `0.7.2` ↔ `0.7.3` objects mix in either direction.
+
 ## v0.7.2
 
 *Tag: [`v0.7.2`](https://github.com/mascarenhas/titan/releases/tag/v0.7.2)*

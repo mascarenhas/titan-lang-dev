@@ -6,7 +6,7 @@
 // background `check`/`hover`/`complete`, and at most one pending `inspect_tir`,
 // `complete`, `hover`, and `check` stay queued.
 
-import type { Files, Op, Operations, ProfileKey, Progress, ProviderId, Reply, Request, Snapshot } from '../types.ts';
+import type { Files, Op, Operations, ProfileKey, Progress, ProviderId, Reply, Request, Snapshot, TirInspection } from '../types.ts';
 import { AssetManager, validateManifestStructure } from './assets.ts';
 import { clearBuildStore, openBuildStore } from './build-cache.ts';
 import { analysisProfile, buildProfile, detectProviderConflicts } from './providers.ts';
@@ -190,8 +190,13 @@ async function perform(request: Request): Promise<unknown> {
       if (conflicts.length > 0) throw new DiagnosticsError(conflicts);
       // The profile of `check`, so an unchanged project reuses its checked snapshot.
       const compiler = await compilerForProfile(analysisProfile(rawFiles));
+      const { moduleName, optimize = true } = request.args;
+      if (compiler.inspect_tir_opt) {
+        return { ...(await compiler.inspect_tir_opt(files, moduleName, optimize)), can_optimize: true } satisfies TirInspection;
+      }
       if (!compiler.inspect_tir) throw new Error('This toolchain cannot show TIR; it needs Titan 0.7.2 or later.');
-      return compiler.inspect_tir(files, request.args.moduleName);
+      const result = await compiler.inspect_tir(files, moduleName);
+      return { ...result, optimized: false, opt_ms: 0, opt_stats: [], can_optimize: false } satisfies TirInspection;
     }
     case 'cachedBuild': {
       const startEpoch = clearEpoch;

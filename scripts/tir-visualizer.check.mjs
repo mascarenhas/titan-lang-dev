@@ -4,11 +4,12 @@
  *
  * Modes:
  *   node scripts/tir-visualizer.check.mjs
- *     Runs the graph layout and dump tokenizer checks (no browser, no network).
+ *     Runs the graph layout, dump tokenizer and optimizer view checks (no browser, no network).
  *   node scripts/tir-visualizer.check.mjs --assets <staged-dir> [--chrome <path>] [--shots <dir>]
  *     Also drives the built `dist/` in headless Chromium with the staged toolchain
  *     (Titan 0.7.2 or later) in place of the CDN: lazy loading, selection, zoom,
  *     source jumps, stale and error states, themes, widths and the compact layout.
+ *     With Titan 0.7.3 or later it also switches between unoptimized and optimized TIR.
  */
 
 import assert from "node:assert/strict";
@@ -17,6 +18,8 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { copy } from "../src/playground/content/copy.ts";
+import { appliedRewrites, matchBlock } from "../src/playground/ui/tir-compare.ts";
 import { tirTokens } from "../src/playground/ui/tir-dump.ts";
 import { BLOCK_HEIGHT, BLOCK_WIDTH, layoutFunction } from "../src/playground/ui/tir-layout.ts";
 
@@ -112,7 +115,35 @@ assert.equal(layoutFunction(graph(0, [])).nodes.length, 0);
   assert.deepEqual(of("number"), ["-0x1.9p+1"]);
   assert.deepEqual(of("slot"), ["h4"]);
 }
-console.log("tir-visualizer: layout and dump checks passed");
+
+// ---------------------------------------------------------------------------
+// Before and after the optimizer
+
+{
+  const labels = copy.inspect.tir.rewrites;
+  const stats = (counts) => Object.entries(counts).map(([name, count]) => ({ name, count }));
+  assert.deepEqual(
+    appliedRewrites(stats({ const_folded: 12, branches_folded: 0, calls_inlined: 4, allocations_removed: 3 }), labels),
+    [[12, "folded"], [4, "inlined"], [3, "allocs removed"]],
+  );
+  assert.deepEqual(appliedRewrites(stats({ const_folded: 0, dead_removed: 0 }), labels), []);
+  assert.deepEqual(appliedRewrites([], labels), []);
+  assert.deepEqual(
+    appliedRewrites(stats({ variadics_specialized_twice: 2, constructor: 1 }), labels),
+    [[2, "variadics specialized twice"], [1, "constructor"]],
+    "a kind this page does not know shows its own name",
+  );
+}
+{
+  const block = (id, line, term_kind = "jump") => ({ id, term_kind, span: line && { path: "main.titan", from: line * 10, to: line * 10 + 5, line, col: 1 } });
+  const id = (from, blocks) => matchBlock(from, blocks)?.id;
+  assert.equal(id(block(6, 9), [block(4, 9), block(6, 3)]), 4, "the source decides, not the number");
+  assert.equal(id(block(6, 9), [block(1, 9), block(5, 9), block(12, 9)]), 5, "of several copies, the nearest number");
+  assert.equal(id(block(6, 9), [block(6, 9, "ret"), block(7, 9)]), 7, "the terminator must be of the same kind");
+  assert.equal(id(block(6, 9), [block(6, 3), block(2, 9, "ret")]), undefined, "a removed block has no match");
+  assert.equal(id(block(6, null), [block(6, 3), block(5, null)]), 5, "code without a source matches only its like");
+}
+console.log("tir-visualizer: layout, dump and optimizer view checks passed");
 if (!options.assets) process.exit(0);
 
 // ---------------------------------------------------------------------------
@@ -122,6 +153,9 @@ const { chromium } = await import("playwright-core");
 const { mimeOf } = await import("./build-playground-assets.mjs");
 const CDN = "https://cdn.titan-lang.dev/playground/";
 const staged = path.resolve(options.assets);
+const toolchain = JSON.parse(fs.readFileSync(path.join(staged, "playground-assets.json"), "utf8")).version;
+/** Titan 0.7.2 has no optimizer to show. */
+const optimizes = fs.readFileSync(path.join(staged, toolchain, "titanc.mjs"), "utf8").includes("inspect_tir_opt");
 const dist = path.join(ROOT, "dist");
 assert(fs.existsSync(path.join(dist, "play/index.html")), "build the site first (npm run build:site)");
 
@@ -215,6 +249,14 @@ async function openPlayground(example, { width = 1280, height = 800, theme = "da
       await page.selectOption(FUNCTION, value);
     },
     selected: () => page.$eval(".pg-tir-block[aria-selected=true]", (element) => element.dataset.block),
+    /** The pressed optimizer choice, or null when there is none to make. */
+    policy: () => page.$eval(POLICY, (group) => (group.checkVisibility() ? group.querySelector("[aria-pressed=true]").textContent : null)),
+    optimize: (on) => view.lowers(() => page.click(`${POLICY} button:${on ? "last" : "first"}-child`)),
+    /** Blocks and instructions of the shown function. */
+    async size() {
+      const option = await page.$eval(FUNCTION, (select) => select.selectedOptions[0].textContent);
+      return /(\d+) blocks? · (\d+) inst/.exec(option).slice(1).map(Number);
+    },
     scale: () => page.$eval(".pg-tir-canvas > g", (g) => Number(/scale\((.+)\)/.exec(g.getAttribute("transform"))[1])),
     source: () => view.text(".pg-tir-source"),
     cursor: async () => /Ln (\d+)/.exec(await view.text("[data-pg=editor-status]"))[1],
@@ -241,7 +283,7 @@ async function openPlayground(example, { width = 1280, height = 800, theme = "da
     /** Waits until the compiler has checked the last edit. */
     checked: () => page.waitForTimeout(500),
     async noOverflow() {
-      const rows = ".pg-strip, .pg-pane-tabs, .pg-subtabs, .pg-tir-controls, .pg-tir-rail-head, .pg-tir-homes, .pg-tir-telemetry, .pg-tir-status";
+      const rows = ".pg-strip, .pg-pane-tabs, .pg-subtabs, .pg-tir-controls, .pg-tir-views, .pg-tir-rail-head, .pg-tir-homes, .pg-tir-telemetry, .pg-tir-rewrites, .pg-tir-status";
       const wide = await page.$$eval(rows, (all) => all.filter((e) => e.offsetParent && e.scrollWidth > e.clientWidth + 1).map((e) => e.className));
       check(wide.length === 0, `${label}: ${wide.join(", ")} overflows`);
     },
@@ -255,6 +297,8 @@ async function openPlayground(example, { width = 1280, height = 800, theme = "da
 const MODULE = ".pg-tir-select:not(.pg-tir-select--function)";
 const FUNCTION = ".pg-tir-select--function";
 const PHYSICAL = ".pg-tir-controls .pg-tir-toggle button:last-child";
+const POLICY = ".pg-tir-views .pg-tir-toggle:last-child";
+const REWRITES = ".pg-tir-rewrites";
 const WHOLE_FUNCTION = ".pg-tir-rail .pg-tir-toggle button:last-child";
 const chunkRequests = () => requested.filter((pathname) => pathname.includes("tir-visualizer")).length;
 if (options.shots) fs.mkdirSync(options.shots, { recursive: true });
@@ -292,7 +336,7 @@ console.log("tir-visualizer: graph, dump, keyboard and source");
   check((await view.text(".pg-tir-homes")).startsWith("4 homes"), "semantic homes");
   await page.click(".pg-tir-block[data-block='6']");
   await page.click(PHYSICAL);
-  check((await view.text(".pg-tir-homes")).startsWith("17 homes"), "physical homes");
+  check((await view.text(".pg-tir-homes")).startsWith(optimizes ? "10 homes" : "17 homes"), "physical homes");
   check((await view.selected()) === "6" && (await view.ops("inspect_tir")) === 1, "the phase keeps the block and lowers nothing");
 
   const block = await view.text(".pg-tir-dump");
@@ -337,7 +381,6 @@ console.log("tir-visualizer: graph, dump, keyboard and source");
   check(await view.expanded(), "Expand");
   await page.waitForFunction(() => document.querySelector(".pg-tir-canvas").clientWidth > 700);
   await page.waitForFunction((s) => Number(/scale\((.+)\)/.exec(document.querySelector(".pg-tir-canvas > g").getAttribute("transform"))[1]) > s, fitted);
-  await view.shot("expanded-dark");
   await page.click(".pg-tir-source");
   check(!(await view.expanded()), "a source jump uncovers the editor");
 
@@ -354,6 +397,76 @@ console.log("tir-visualizer: graph, dump, keyboard and source");
   await view.settled();
   check((await page.$eval(MODULE, (select) => select.value)) === "main", "the last of several quick choices wins");
   await view.close();
+}
+
+console.log("tir-visualizer: before and after the optimizer");
+if (!optimizes) {
+  const view = await openPlayground("saturns-moons");
+  await view.inspect();
+  check((await view.policy()) === null && (await view.page.$(REWRITES)) === null, "Titan 0.7.2 offers no optimizer choice");
+  check(!(await view.text(".pg-tir-telemetry")).includes("opt "), "nor an optimizer stage");
+  await view.close();
+} else {
+  for (const [example, module, name, theme] of [["saturns-moons", "main", "main", "dark"], ["gravity-assist-gpu", "scene", "Scene:render", "light"]]) {
+    const view = await openPlayground(example, { theme });
+    const { page } = view;
+    await view.inspect();
+    if (module !== "main") await view.module(module);
+    check((await view.policy()) === "Optimized", `${example}: opens optimized`);
+    await view.pickFunction(name);
+    const after = await view.size();
+    const telemetry = await view.text(".pg-tir-telemetry");
+    check(/verify [\d.]+opt [\d.]+physical/.test(telemetry), `${example}: the optimizer is timed between verify and physical`);
+    check(/^[1-9]/.test(await view.text(REWRITES)), `${example}: counts the rewrites`);
+    await view.noOverflow();
+    await view.shot(`${example}-optimized-${theme}`);
+    const height = () => page.$eval(".pg-tir-canvas", (canvas) => canvas.clientHeight);
+    const drawn = await height();
+
+    await view.optimize(false);
+    const before = await view.size();
+    console.log(`  ${example} ${module}.${name}: ${before.join(" blocks, ")} instructions before, ${after.join(" blocks, ")} after`);
+    check(before[1] > after[1], `${example}: the optimizer removes instructions`);
+    check((await view.policy()) === "Unoptimized" && (await view.text(REWRITES)) === "optimizer off", `${example}: says that the optimizer is off`);
+    check(!/opt [\d.]/.test(await view.text(".pg-tir-telemetry")), `${example}: and does not time it`);
+    check((await page.$eval(MODULE, (select) => select.value)) === module, `${example}: keeps the module`);
+    check(example !== "saturns-moons" || (await height()) === drawn, "switching keeps the size of the graph");
+    await view.shot(`${example}-unoptimized-${theme}`);
+
+    // The same source and terminator on both sides, whatever the number.
+    await page.click(".pg-tir-zoom button:last-child");
+    const place = async () => [await view.source(), await page.$eval(".pg-tir-block[aria-selected=true]", (block) => block.dataset.term)].join();
+    const ids = await page.$$eval(".pg-tir-block", (all) => all.map((block) => block.dataset.block));
+    await page.focus(".pg-tir-canvas");
+    await page.click(`.pg-tir-block[data-block='${ids[Math.floor(ids.length / 2)]}']`, { force: true });
+    const chosen = await place();
+    await view.optimize(true);
+    const kept = await place();
+    check(kept === chosen, `${example}: the selection follows the block (${chosen} became ${kept})`);
+    check((await view.size()).join() === after.join(), `${example}: switching back shows the same function again`);
+    const lowered = await view.ops("inspect_tir");
+    await page.click(PHYSICAL);
+    await page.click(`${POLICY} button:last-child`);
+    check((await view.policy()) === "Optimized" && (await view.ops("inspect_tir")) === lowered, `${example}: the phase is a separate choice, and choosing the shown side again lowers nothing`);
+
+    if (example === "saturns-moons") {
+      await page.$eval(POLICY, (group) => {
+        for (const button of [...group.children, ...group.children, group.firstChild]) button.click();
+      });
+      await page.waitForFunction((selector) => document.querySelector(selector)?.textContent === "optimizer off", REWRITES);
+      await view.settled();
+      check((await view.policy()) === "Unoptimized", "the last of several quick choices wins");
+      await view.module("moons");
+      check((await view.policy()) === "Unoptimized" && (await view.text(REWRITES)) === "optimizer off", "another module keeps the choice");
+      await view.type('local bad: integer = "x"\n');
+      await view.checked();
+      await view.optimize(true);
+      check((await view.text(".pg-tir-status")).includes("moons") || (await page.$(".pg-tir-block")) !== null, "switching works beside a broken module");
+      await view.lowers(() => view.deleteFirstLine().then(() => page.click("[data-pg=inspect-refresh]")));
+      check((await view.policy()) === "Optimized" && /[1-9]/.test(await view.text(REWRITES)), "and the choice survives the fix");
+    }
+    await view.close();
+  }
 }
 
 console.log("tir-visualizer: edits and errors");
@@ -496,15 +609,22 @@ for (const [example, theme, modules] of [
 }
 
 console.log("tir-visualizer: widths");
-for (const width of [1280, 1024, 900, 761]) {
-  const view = await openPlayground("saturns-moons", { width });
+for (const [width, theme] of [1280, 1024, 900, 761].flatMap((width) => [[width, "dark"], [width, "light"]])) {
+  const view = await openPlayground("saturns-moons", { width, theme });
   await view.inspect();
+  check(await view.page.$eval(".pg-tir-views", (group) => new Set([...group.children].filter((e) => e.offsetParent).map((e) => e.offsetTop)).size === 1), `${width}px: the toggles share a row`);
   await view.pickFunction("main");
   await view.page.click(PHYSICAL);
   await view.type("-- edit\n");
   check(await view.stale(), `${width}px: the stale badge shows`);
   await view.noOverflow();
-  await view.shot(`width-${width}`);
+  await view.shot(`width-${width}-${theme}`);
+  if (width === 1280) {
+    await view.page.click("[data-pg=inspect-expand]");
+    await view.page.waitForFunction(() => document.querySelector(".pg-tir-canvas").clientWidth > 700);
+    await view.noOverflow();
+    await view.shot(`expanded-${theme}`);
+  }
   await view.close();
 }
 {

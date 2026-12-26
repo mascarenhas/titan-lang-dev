@@ -8,11 +8,12 @@ import type {
   TirEdgeKind,
   TirFuncGraph,
   TirHomeCounts,
-  TirInspectResult,
+  TirInspection,
   TirSpan,
 } from "../types";
 import { el } from "./dom";
 import { formatBytes } from "./format";
+import { appliedRewrites, matchBlock } from "./tir-compare";
 import { tirTokens } from "./tir-dump";
 import { BLOCK_HEIGHT, BLOCK_WIDTH, layoutFunction, type LayoutEdge, type LayoutNode, type TirLayout } from "./tir-layout";
 
@@ -34,16 +35,18 @@ const LABEL_LENGTH = 24;
 
 type Phase = "semantic" | "physical";
 type DumpScope = "block" | "function";
+type Policy = "unoptimized" | "optimized";
 
 export interface TirVisualizerHooks {
   selectModule(name: string): void;
+  selectOptimize(optimize: boolean): void;
   openSpan(span: TirSpan): void;
   locate(at: Span): TirSpan;
   hasFile(path: string): boolean;
 }
 
 export interface TirVisualizer {
-  show(result: TirInspectResult): void;
+  show(result: TirInspection): void;
   /** Marks a request in flight; the graph on screen, if any, stays readable. */
   setBusy(busy: boolean): void;
   fail(message: string, diagnostics?: readonly Diagnostic[]): void;
@@ -88,7 +91,7 @@ export function defaultFunction(functions: readonly TirFuncGraph[]): TirFuncGrap
 }
 
 export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks): TirVisualizer {
-  let result: TirInspectResult | null = null;
+  let result: TirInspection | null = null;
   let phase: Phase = "semantic";
   let scope: DumpScope = "block";
   let fn: TirFuncGraph | null = null;
@@ -120,6 +123,15 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
     if (result?.tlb) showFunction(sameFunction(), true);
   });
 
+  // The current choice, which the graph on screen may not show yet.
+  const policies = toggle<Policy>(text.optimizer, [["unoptimized", text.unoptimized], ["optimized", text.optimized]], (next) => {
+    policies.set(next);
+    hooks.selectOptimize(next === "optimized");
+  });
+  policies.set("optimized");
+  policies.element.title = text.optimizer;
+  policies.element.hidden = true;
+
   const scene = svg("g", {});
   const canvas = svg(
     "svg",
@@ -149,7 +161,13 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
   const telemetry = el("div", { class: "pg-tir-telemetry" });
 
   host.replaceChildren(
-    el("div", { class: "pg-tir-controls" }, modulePicker, functionPicker, phases.element),
+    el(
+      "div",
+      { class: "pg-tir-controls" },
+      modulePicker,
+      functionPicker,
+      el("div", { class: "pg-tir-views" }, phases.element, policies.element),
+    ),
     el(
       "div",
       { class: "pg-tir-body" },
@@ -211,9 +229,13 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
     modulePicker.disabled = names.length === 0;
   }
 
-  function showFunction(next: TirFuncGraph | undefined, keepView: boolean): void {
+  /** `keptBlock` is the block to select, by default the one with the ID of the selected block. */
+  function showFunction(
+    next: TirFuncGraph | undefined,
+    keepView: boolean,
+    keptBlock = keepView && next && fn ? selected?.info.id : undefined,
+  ): void {
     const functions = result?.[phase] ?? [];
-    const keptBlock = keepView && next && fn ? selected?.info.id : undefined;
     if (keptBlock === undefined) view.keep = "frame";
     fn = next ?? defaultFunction(functions) ?? null;
     chosen = fn;
@@ -594,10 +616,12 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
       telemetry.replaceChildren();
       return;
     }
-    const { timings, tlb, diagnostics } = result;
+    const { timings, tlb, diagnostics, can_optimize, optimized, opt_ms, opt_stats } = result;
+    const stages = { ...timings, opt_ms };
+    const rewrites = appliedRewrites(opt_stats, text.rewrites);
     telemetry.replaceChildren(
-      ...(["snapshot", "lower", "verify", "physical", "llvm"] as const).map((stage) => {
-        const ms = timings[`${stage}_ms`];
+      ...(["snapshot", "lower", "verify", ...(optimized ? ["opt" as const] : []), "physical", "llvm"] as const).map((stage) => {
+        const ms = stages[`${stage}_ms`];
         const value = el("b", {}, ms < 10 ? ms.toFixed(1) : String(Math.round(ms)));
         return el("span", {}, `${text.stages[stage]} `, value, stage === "llvm" ? " ms" : "");
       }),
@@ -608,6 +632,19 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
       ),
       // The graph is good, but another module did not check.
       ...(diagnostics.length > 0 ? [el("span", { class: "pg-tir-elsewhere" }, text.elsewhere(diagnostics.length))] : []),
+      // Present in both views, so that switching keeps the size of the graph.
+      ...(can_optimize
+        ? [
+            el("span", { class: "pg-tir-telemetry-break", "aria-hidden": "true" }),
+            el(
+              "span",
+              { class: "pg-tir-rewrites", title: text.rewritesHint },
+              ...(rewrites.length > 0
+                ? rewrites.map(([count, label]) => el("span", { class: "pg-tir-home" }, el("b", {}, count.toLocaleString("en")), ` ${label}`))
+                : [optimized ? text.noRewrites : text.optimizerOff]),
+            ),
+          ]
+        : []),
     );
   }
 
@@ -646,9 +683,11 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
 
   return {
     show(next) {
+      const before = result?.module_name === next.module_name && result.optimized !== next.optimized ? selected?.info : undefined;
       if (result?.module_name !== next.module_name) chosen = null;
       result = next;
       renderModules();
+      policies.element.hidden = !next.can_optimize;
       if (!next.tlb) {
         const errors = next.diagnostics.filter((diagnostic) => diagnostic.severity === "error");
         showProblems(errors.length > 0 ? text.failed(next.module_name) : text.empty, errors);
@@ -659,7 +698,14 @@ export function createTirVisualizer(host: HTMLElement, hooks: TirVisualizerHooks
         return;
       }
       setStatus(null);
-      showFunction(sameFunction(), true);
+      const same = sameFunction();
+      if (before && same) {
+        showFunction(same, true, matchBlock(before, same.blocks)?.id ?? same.entry_id);
+        // The rewritten graph has another shape, so the user's own view may miss the block.
+        if (view.keep === "place" && selected) reveal(selected);
+      } else {
+        showFunction(same, true);
+      }
       renderTelemetry();
     },
     setBusy(busy) {
