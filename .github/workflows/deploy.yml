@@ -37,8 +37,8 @@ env:
   # Toolchains for rebuilding a playground version (same pins as mascarenhas/titan CI).
   WASI_SDK_VERSION: "34.0"
   WASI_SDK_SHA256: "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4"
-  BINARYEN_VERSION: "133"
-  BINARYEN_SHA256: "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+  BINARYEN_VERSION: "134.a"
+  BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
   TITAN_LLVM_SRC_VERSION: "23.1.7"
   TITAN_LLVM_SRC_SHA256: "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c"
   # scripts/build-wasm-opt.sh refuses any other Emscripten.
@@ -396,7 +396,7 @@ jobs:
             rm -f "$archive"
           fi
           test "$(head -n 1 "$wasi/VERSION")" = "$WASI_SDK_VERSION"
-          test "$("$binaryen/bin/wasm-opt" --version)" = "wasm-opt version $BINARYEN_VERSION (version_$BINARYEN_VERSION)"
+          [[ "$("$binaryen/bin/wasm-opt" --version)" =~ ^wasm-opt\ version\ ${BINARYEN_VERSION%%.*}([[:space:]]|$) ]]
           {
             echo "WASI_SDK_PATH=$wasi"
             echo "BINARYEN_ROOT=$binaryen"
@@ -545,7 +545,7 @@ jobs:
             process.stdout.write(p.manifest);
           ')"
           node scripts/seed_integrity.mjs verify bootstrap/verified/bundle bootstrap/verified/manifest.json "$seed_sha"
-          make lua luarocks luarocks-deps luarocks-browser-deps distfiles \
+          make lua luarocks distfiles \
             PREFIX="$prefix" DISTFILES="$distfiles"
           make all PREFIX="$prefix" SEED_SHA256="$seed_sha"
           make install PREFIX="$prefix"
