@@ -1,13 +1,13 @@
 {
   "playground": {
-    "version": "0.7.3-1"
+    "version": "0.7.4-1"
   },
   "titan": {
     "repo": "mascarenhas/titan",
-    "ref": "v0.7.3",
-    "sha": "446d0f1f02d31be12e7e89eb8ad85568c96356d0",
-    "docsSha": "446d0f1f02d31be12e7e89eb8ad85568c96356d0",
-    "version": "0.7.3",
+    "ref": "v0.7.4",
+    "sha": "848bac1f6b23f83f530fdc73c1d3adeb8da98ef4",
+    "docsSha": "848bac1f6b23f83f530fdc73c1d3adeb8da98ef4",
+    "version": "0.7.4",
     "paths": [
       "doc/language",
       "doc/style-guide.md",
@@ -30,8 +30,8 @@
   },
   "vscodeTitan": {
     "repo": "mascarenhas/vscode-titan",
-    "ref": "v0.2.1",
-    "sha": "f2136d27959b296d056c338ebbb2e36c3e58d010",
+    "ref": "v0.2.2",
+    "sha": "0ca3fbc2b8ff0900d93b00ede566ed6d7d938d04",
     "paths": [
       "README.md",
       "docs",

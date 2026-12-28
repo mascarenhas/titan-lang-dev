@@ -7,6 +7,16 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.7.4
+
+*Tag: [`v0.7.4`](https://github.com/mascarenhas/titan/releases/tag/v0.7.4)*
+
+- **Zero external Lua rock dependencies (`titan#521`, `titan#524`):** Ported `titan-installer` and `titan-dts-gen` to compiled Titan executables (with vendored LPegLabel) and restored LuaRocks-owned `titan-compiler/dts.lua` plus isolated `titan_dts_lpeglabel.{so,dll}` for `vscode-titan` / `titan-language-server` with distinct LPegLabel registry keys. `titan` now depends solely on `lua ~> 5.5` (`luafilesystem` and `luv` removed), and `titan-browser` depends solely on `lua ~> 5.5` and `titan == 0.7.4-1` (`lpeglabel` and `argparse` removed).
+- **Live progress reporter & SDK bootstrap progress (`titan#515`):** Eliminated multi-second cooperative-loop spinner stalls (`titan-mk -j4` longest silence `6.8 s → 0.24 s`, mid-build `SIGINT`/`SIGTERM` stop `5–7 s → 0.15 s`) with non-suspending TTY pulses and a dedicated signal-watcher thread, and added live worker-thread TTY progress and deduplicated output during initial `luarocks install` SDK builds.
+- **Automatic browser toolchain provisioning & Binaryen `134.a` (`titan#522`):** `luarocks install titan-browser` fails fast with actionable diagnostics, detects `/opt/wasi-sdk` (Arch Linux AUR), upgrades Binaryen `133 → 134.a` (holding `wasi-sdk 34.0`), and automatically downloads and SHA-256-verifies missing `wasi-sdk 34.0` / Binaryen `134.a` into prefix-local versioned directories (`TITAN_OFFLINE=1` opts out).
+- **`2.1×–3.0×` faster cold compilation & `−31%` smaller driver (`titan#516`–`titan#520`, `titan#523`):** Direct native `TLB\1` command buffer with per-module scalar constant deduplication (`−93.4%` emission CPU), zero-raise `ENOENT` and normal watcher shutdown (`hello -c` `121 → 75 ms`), zero-`defer` `titan.iteration.{next,nominal}` (`5.35×` faster integer-key Map iteration), compact bitset physical-storage verification, zero-allocation `sha256` / object hashing, and unreachable private entry wrapper elision (`titan-compiler -j4` `133.0 → 44.9 s`, `titan` stdlib `69.2 → 30.8 s`, `titan-mk` `17.3 → 8.1 s`; `titanc-driver` `58.6 → 40.1 MB`, full-SDK `.wasm` `6.2 → 4.9 MB`) with zero codegen or optimizer regressions.
+- **Browser Playground v3 (`0.7.4-1`), `vscode-titan` `0.2.2`, and ABI 3 compatibility:** Refreshes `/play/` to Titan `0.7.4-1` and `vscode-titan` `0.2.2` (keeping `titan-cui` `0.5.0` and `titan-gpu` `0.3.0`). ABI `3`, library series `0.7`, `TPK\1`, `TTMD`, and all runtime symbols are unchanged from `0.7.3` (`0` runtime functions added or removed; `TAK\1` `removed=0, changed=0`).
+
 ## v0.7.3
 
 *Tag: [`v0.7.3`](https://github.com/mascarenhas/titan/releases/tag/v0.7.3)*
