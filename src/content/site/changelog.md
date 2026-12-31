@@ -7,6 +7,14 @@ description: "Release notes and milestones for the Titan programming language."
 
 Release highlights for the [Titan programming language](https://github.com/mascarenhas/titan/releases). See the [Installation Guide](/book/installation/) for prefix layout and upgrade rules.
 
+## v0.7.5
+
+*Tag: [`v0.7.5`](https://github.com/mascarenhas/titan/releases/tag/v0.7.5)*
+
+- **Gradual element consistency in Array qualifier casts (`titan#510`, `titan#526`):** Aligned the TIR verifier (`array_freeze` and `array_check`) with the type checker so qualifier-changing Array casts (`as`), tests (`is`), and implicit fresh-helper freezes accept gradually consistent element types such as `{integer} as const {value}` and `const? {value} as {integer}`, while preserving existing runtime proxy-element and ownership invariants.
+- **Native foreign worker owner rooting across state close (`titan#506`, `titan#527`):** Added ABI-3-additive `async.run_foreign_with_owner(f, arg, owner, abandoned)` (leaving `async.run_foreign` unchanged) to root traced worker owners through `uv.queue_work` and `Runtime` abandonment drains even if Lua 5.5.1 triggers an emergency full GC during `lua_close` finalizers, fixing both `titan.lua` (`LuaCall:run_worker`) and `titan.sqlite3` (`Connection:run_worker`).
+- **Browser Playground v3 (`0.7.5-1`), `vscode-titan` `0.2.3`, and ABI 3 compatibility:** Refreshes `/play/` to Titan `0.7.5-1` and `vscode-titan` `0.2.3` (keeping `titan-cui` `0.5.0` and `titan-gpu` `0.3.0`). ABI `3`, library series `0.7`, `TPK\1`, `TTMD`, and all runtime C symbols are unchanged from `0.7.4` (`0` runtime functions added or removed; `TAK\1` `removed=0, changed=0`).
+
 ## v0.7.4
 
 *Tag: [`v0.7.4`](https://github.com/mascarenhas/titan/releases/tag/v0.7.4)*
